@@ -36,6 +36,14 @@ fn default_embedding_url(provider: &str) -> Option<&'static str> {
     }
 }
 
+fn add_input_type(provider: &str, body: &Value, request: &mut Value) {
+    if provider == "nvidia" {
+        if let Some(input_type) = body.get("input_type") {
+            request["input_type"] = input_type.clone();
+        }
+    }
+}
+
 pub async fn create_embeddings(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let input = &body["input"];
     if input.is_null() || (input.as_str().is_some_and(str::is_empty)) {
@@ -235,6 +243,7 @@ pub async fn create_embeddings(State(state): State<AppState>, headers: HeaderMap
                 if let Some(dim) = body["dimensions"].as_u64() {
                     req_body["dimensions"] = json!(dim);
                 }
+                add_input_type(provider, body, &mut req_body);
 
                 let mut req = http_client().post(target_url).json_body(&req_body);
                 if let Some(t) = token {
@@ -289,4 +298,20 @@ pub async fn create_embeddings(State(state): State<AppState>, headers: HeaderMap
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_embedding_input_type_is_forwarded() {
+        let mut request = json!({});
+        add_input_type("nvidia", &json!({"input_type":"query"}), &mut request);
+        assert_eq!(request["input_type"], "query");
+        let registry: Value = serde_json::from_str(include_str!("../../providers/registry.json")).unwrap();
+        let models = registry.as_array().unwrap().iter().find(|p| p["id"] == "nvidia").unwrap()["models"].as_array().unwrap();
+        assert!(models.iter().any(|m| m["id"] == "nvidia/nemotron-3.5-embed-8b"));
+        assert!(!models.iter().any(|m| m["id"] == "nvidia/nv-embedqa-e5-v5"));
+    }
 }
