@@ -101,6 +101,38 @@ mod tests {
             assert_eq!(provider.models.iter().find(|m| m.id == id).and_then(|m| m.name.as_deref()), Some(name), "{id}");
         }
     }
+
+    #[test]
+    fn antigravity_and_gemini_catalogs_include_latest_upstream_models() {
+        let ag = lookup("ag").unwrap();
+        assert_eq!(ag.id, "antigravity");
+        for expected in [
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+            "gemini-4-argon-high",
+            "gemini-4-argon-medium",
+            "gemini-4-argon-low",
+            "gemini-3.8-flash-high",
+            "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-low",
+            "gemini-3.8-flash",
+        ] {
+            assert!(ag.models.iter().any(|m| m.id == expected), "missing ag model: {expected}");
+        }
+
+        let gemini = lookup("gemini").unwrap();
+        assert_eq!(gemini.id, "gemini");
+        for expected in [
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+        ] {
+            assert!(gemini.models.iter().any(|m| m.id == expected), "missing gemini model: {expected}");
+        }
+    }
     #[test]
     fn aliases_and_model_counts_match_snapshot() {
         let source: Vec<serde_json::Value> =

@@ -13,6 +13,9 @@ static WEEKLY: OnceLock<Mutex<HashMap<String, (Instant, WeeklyResult)>>> = OnceL
 static WEEKLY_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
+pub const ANTIGRAVITY_VERSION: &str = "2.24.0";
+pub const ANTIGRAVITY_UA: &str = "antigravity/hub/2.24.0 darwin/arm64";
+
 async fn fetch_weekly(
     client: &reqwest::Client,
     url: &str,
@@ -61,7 +64,7 @@ async fn fetch_weekly(
     result
 }
 
-fn metadata() -> Value {
+pub fn metadata() -> Value {
     let platform = if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { 2 } else { 1 }
     } else if cfg!(target_os = "linux") {
@@ -139,9 +142,9 @@ async fn post(
         .body(body.to_string());
     if antigravity {
         req = req
-            .header("user-agent", "antigravity/hub/2.24.0 darwin/arm64")
+            .header("user-agent", ANTIGRAVITY_UA)
             .header("x-client-name", "antigravity")
-            .header("x-client-version", "2.24.0");
+            .header("x-client-version", ANTIGRAVITY_VERSION);
     }
     req.send().await
 }
@@ -252,6 +255,8 @@ pub async fn antigravity(
                 }
                 // Upstream google.js importantModels: exact ids, not prefixes (e.g. *-flash-tiered is excluded).
                 const IMPORTANT: &[&str] = &[
+                    "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+                    "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
                     "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
                     "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
                     "gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low",
@@ -339,5 +344,72 @@ mod tests {
         .await;
         t.await.unwrap();
         assert_eq!(v["quotas"]["gemini"]["used"], 500.0);
+    }
+
+    #[test]
+    fn metadata_contains_ide_type_and_platform() {
+        let meta = metadata();
+        assert_eq!(meta["ideType"], 9);
+        assert_eq!(meta["pluginType"], 2);
+        let platform = meta["platform"].as_i64().unwrap();
+        assert!((0..=5).contains(&platform));
+    }
+
+    #[tokio::test]
+    async fn antigravity_usage_sends_client_identity_headers() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let t = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0; 4096];
+            let n = s.read(&mut b).await.unwrap();
+            let req = String::from_utf8_lossy(&b[..n]);
+            assert!(req.contains("user-agent: antigravity/hub/2.24.0 darwin/arm64"));
+            assert!(req.contains("x-client-name: antigravity"));
+            assert!(req.contains("x-client-version: 2.24.0"));
+            let body = r#"{"cloudaicompanionProject":"proj","currentTier":{"name":"Pro"},"paidTier":{"id":"paid"}}"#;
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let _ = post(&client, &format!("http://{a}"), "tok", json!({"metadata": metadata()}), true).await;
+        t.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_quota_filters_important_models_including_hydrogen_and_carbon() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let t = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut b = [0; 4096];
+                let _ = s.read(&mut b).await.unwrap();
+                let body = match step {
+                    0 => r#"{"cloudaicompanionProject":"proj","currentTier":{"name":"Pro"},"paidTier":{"id":"paid"}}"#,
+                    1 => r#"{"models":{
+                        "gemini-4-hydrogen-xhigh":{"quotaInfo":{"remainingFraction":0.9}},
+                        "gemini-4-carbon-high":{"quotaInfo":{"remainingFraction":0.8}},
+                        "gemini-4-argon-high":{"quotaInfo":{"remainingFraction":0.7}},
+                        "unimportant-model":{"quotaInfo":{"remainingFraction":0.5}},
+                        "internal-model":{"isInternal":true,"quotaInfo":{"remainingFraction":0.5}}
+                    }}"#,
+                    _ => r#"{"groups":[]}"#,
+                };
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{a}");
+        let v = antigravity(&client, &url, &url, &url, "tok").await;
+        t.await.unwrap();
+        let quotas = &v["quotas"];
+        assert!(quotas.get("gemini-4-hydrogen-xhigh").is_some());
+        assert_eq!(quotas["gemini-4-hydrogen-xhigh"]["remainingPercentage"], 90.0);
+        assert!(quotas.get("gemini-4-carbon-high").is_some());
+        assert_eq!(quotas["gemini-4-carbon-high"]["remainingPercentage"], 80.0);
+        assert!(quotas.get("gemini-4-argon-high").is_some());
+        assert_eq!(quotas["gemini-4-argon-high"]["remainingPercentage"], 70.0);
+        assert!(quotas.get("unimportant-model").is_none());
+        assert!(quotas.get("internal-model").is_none());
     }
 }

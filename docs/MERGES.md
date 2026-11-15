@@ -16,3 +16,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #9 | `NRR-004/fix-upstream-providers` | fix: upstream kiro, qoder and kimi issues | 2026-11-15 |
 | #10 | `NRR-009/feat-claude-code-latest` | Claude Code latest headers/models + quota stale fallback | 2026-11-15 |
 | #11 | `NRR-010/feat-codex-latest` | Codex 0.167.1 + upstream catalog | 2026-11-15 |
+| #12 | `NRR-011/feat-antigravity-gemini-latest` | feat: antigravity and gemini latest identity and catalogs | 2026-11-15 |

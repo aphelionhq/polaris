@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // Upstream ANTIGRAVITY_IDE_BASE_URL (production). The sandbox host answers the
 // Hub client with a 403 "disabled for violation of Terms of Service" block.
 const DEFAULT_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_UA: &str = "antigravity/hub/2.24.0 darwin/arm64";
+pub(crate) const ANTIGRAVITY_VERSION: &str = "2.24.0";
+pub(crate) const ANTIGRAVITY_UA: &str = "antigravity/hub/2.24.0 darwin/arm64";
 const MAX_ANTIGRAVITY_OUTPUT_TOKENS: i64 = 64_000;
 
 const DEFAULT_THINKING_AG_SIGNATURE: &str = "EuwGCukGAXLI2nxwZIq54WWSoL/YN0P3TsDZ7zRnLi8g0S4aVr2HUGxvaHKySuY6HAVzcE0GPGjXrytLIldxthSvfxgUlJh6Qa9Z+Oj5QZBlYdg6HaJ6yuY5R7waE6rdwBsRf7Ft2j3DJ9rMi9qhWFqApewYtPhls3VHtuvND3l8Rm09+lbAXQs6KKWEWrxNLKTBkfpMgXhRERc/TQRMZu1twAablm6/Zk1tsYRvfWKLsNbeKF+CCojJdXJKvnR/8Ouuoa+Y2Ti20hcW7aZIIjZDFYPU//k6Ybmhg69J/imbFai2ckhfLaisqdDkdoIiBJScTOUvYqP6AE9d4MsydSC+UlhIMk4hoP76R8vUSCZRMkjOaDXstf/QoVZKbt94wyRZgAJ1G0BqI8L5ow86kLpA4wJEtxsRGymOE4bKUvApveBakYDNM9APkf+LbtbzWSseGjoZcSlycF9iN8Q2XNYKRrHbv3Lr5Y8JjdH/5y/6SHkNehTEZugaeGnSPSyCTWto1kQgHpxdWmhkLfJGNUGLmue7Mesj4TSms4J33mRpYVhNB/J333FCqIP0hr/E7BkkjEn7yZ4X7SQlh+xKPurapsnHRwiKmtsilmEFrnTE9iQr+pMr6M29qqFNv1tr5yumbaJw8JW9sB15tNsRv+dW6BjNanbsKz7HCgKUBc8tGy+7YuhXzAfViyRefcjK7eZW0Fbyt7AbybJTKz78W8NH7ye6LAwzOebXpeZ4D43fNIt8bKh26qgduSQv/7o+pAflkuqHZ99YWgHQ8h8OkZFi3eOiSYjsjhdZ/czWOdoPI/OnqIldzMPF5YlrKBLFX8VhRKVmqgsmWf5PHGulHhMkVlS+XG2UIseGy69ARa93D78Gsa+1n1kJr7EEB7Rh+27vUMxVYLdz1yMSvE5nalTAlg/ZeG8+XQ0cHuAI3KbQpHW2Q++RdXfm5JzD5WdJZUU+Zn8t8UUn85BH4RxZLeE0qJikgSsKoYVBc6YhiMjhPgkR95ReimY4Z0xCJdRo1gjexOFeODZMpQF6Yxnoic7IrdgsFA3iePTbFnPp3IAM1fAThWhXJUn3QInUOTd5o1qmTmn6REbL15g/JQNl+dqUoPkhleeb2V3kjqp1okmO3wMZbPknR3S1LZNmlS72/iBQUm+n2b/RCn4PjmM2";
@@ -409,12 +410,13 @@ pub(super) fn prepare(
     }
 
     if model.starts_with("gemini-3") || model.starts_with("gemini-4") {
-        let level = ["minimal", "low", "medium", "high"].into_iter().find(|level| model.ends_with(&format!("-{level}")));
+        let level = ["minimal", "low", "medium", "high", "xhigh"].into_iter().find(|level| model.ends_with(&format!("-{level}")));
         if let Some(level) = level {
             let config = inner.entry("generationConfig").or_insert_with(|| json!({}));
             if let Some(config) = config.as_object_mut() {
+                let wire_level = if level == "xhigh" { "high" } else { level };
                 let floor = match level { "minimal" => 4096, "low" => 8192, "medium" => 16384, _ => 65535 };
-                config.insert("thinkingConfig".into(), json!({"thinkingLevel":level,"includeThoughts":level != "minimal"}));
+                config.insert("thinkingConfig".into(), json!({"thinkingLevel":wire_level,"includeThoughts":wire_level != "minimal"}));
                 let current = config.get("maxOutputTokens").and_then(Value::as_i64).unwrap_or(0);
                 config.insert("maxOutputTokens".into(), json!(current.max(floor)));
             }
@@ -481,5 +483,54 @@ mod endpoint_tests {
         assert_eq!(default_endpoint(), "https://daily-cloudcode-pa.googleapis.com");
         let url = url(default_endpoint(), "gemini-4-hydrogen-high", true).unwrap();
         assert_eq!(url.as_str(), "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
+    }
+
+    #[test]
+    fn antigravity_client_identity_matches_upstream() {
+        assert_eq!(ANTIGRAVITY_VERSION, "2.24.0");
+        assert_eq!(ANTIGRAVITY_UA, "antigravity/hub/2.24.0 darwin/arm64");
+    }
+
+    #[test]
+    fn antigravity_gemini_4_hydrogen_xhigh_thinking_level_clamps_to_high() {
+        let mut body = json!({
+            "request": {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "generationConfig": {}
+            }
+        });
+        let headers = prepare("gemini-4-hydrogen-xhigh", &mut body, true, None).unwrap();
+        assert_eq!(headers, vec![("user-agent", ANTIGRAVITY_UA.to_string())]);
+        let gen_cfg = &body["request"]["generationConfig"];
+        assert_eq!(gen_cfg["thinkingConfig"]["thinkingLevel"], "high");
+        assert_eq!(gen_cfg["thinkingConfig"]["includeThoughts"], true);
+        assert_eq!(gen_cfg["maxOutputTokens"], MAX_ANTIGRAVITY_OUTPUT_TOKENS);
+    }
+
+    #[test]
+    fn antigravity_gemini_4_tiers_preserve_thinking_level() {
+        for (model, expected_level) in [
+            ("gemini-4-hydrogen-high", "high"),
+            ("gemini-4-hydrogen-medium", "medium"),
+            ("gemini-4-hydrogen-low", "low"),
+            ("gemini-4-carbon-high", "high"),
+            ("gemini-4-carbon-medium", "medium"),
+            ("gemini-4-carbon-low", "low"),
+            ("gemini-4-argon-high", "high"),
+            ("gemini-4-argon-medium", "medium"),
+            ("gemini-4-argon-low", "low"),
+        ] {
+            let mut body = json!({
+                "request": {
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                    "generationConfig": {}
+                }
+            });
+            let headers = prepare(model, &mut body, true, None).unwrap();
+            assert_eq!(headers, vec![("user-agent", ANTIGRAVITY_UA.to_string())]);
+            let gen_cfg = &body["request"]["generationConfig"];
+            assert_eq!(gen_cfg["thinkingConfig"]["thinkingLevel"], expected_level, "{model}");
+            assert_eq!(gen_cfg["thinkingConfig"]["includeThoughts"], true, "{model}");
+        }
     }
 }
