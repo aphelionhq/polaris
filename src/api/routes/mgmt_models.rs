@@ -1109,108 +1109,65 @@ fn classify_test_stage(status: Option<u16>, error: Option<&str>) -> &'static str
 }
 
 async fn models_test(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
-    let Some(model_raw) = body["model"].as_str().filter(|s| !s.is_empty()) else {
+    // Upstream api/models/test/ping.js: ping through the router itself (/v1/chat/completions with an
+    // internal API key), so combos, connection rotation, locks and per-provider auth all apply.
+    let Some(model) = body["model"].as_str().filter(|s| !s.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "Model required");
     };
-    let _kind = body["kind"].as_str().unwrap_or("llm");
-    let (provider_part, model_id) = match model_raw.split_once('/') {
-        Some((p, m)) if !p.is_empty() && !m.is_empty() => (p.to_string(), m.to_string()),
-        _ => {
-            return Json(json!({
-                "ok": false,
-                "stage": "model",
-                "error": "Model must be in provider/model format",
-            }))
-            .into_response();
-        }
-    };
-    let provider_id = crate::providers::lookup(&provider_part)
-        .map(|p| p.id.clone())
-        .unwrap_or_else(|| provider_part.clone());
-    let creds: Option<(Option<String>, Option<String>, Value)> = {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-        };
+    let key: Option<String> = s.db.lock().ok().and_then(|db| {
         db.query_row(
-            "SELECT apiKey,accessToken,data FROM providerConnections WHERE (provider=?1 OR provider=?2) AND isActive=1 ORDER BY priority LIMIT 1",
-            params![provider_id, provider_part],
-            |r| {
-                let raw: String = r.get(2)?;
-                let data: Value = crate::crypto::parse_data(&raw).unwrap_or(json!({}));
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    data["providerSpecificData"].clone(),
-                ))
-            },
+            "SELECT key FROM apiKeys WHERE isActive=1 ORDER BY COALESCE(accessRestricted,0), createdAt LIMIT 1",
+            [],
+            |r| r.get(0),
         )
         .optional()
         .ok()
         .flatten()
-    };
-    let Some((api_key, access_token, psd)) = creds else {
-        return Json(json!({
-            "ok": false,
-            "stage": "auth",
-            "error": "No active connection for provider",
-        }))
-        .into_response();
-    };
-    let base_url = psd["baseUrl"].as_str().map(str::to_owned);
+    });
+    let port = crate::config::port();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_default();
-    let started = std::time::Instant::now();
-    let req = crate::executors::ExecutorRequest {
-        provider: provider_id,
-        model: model_id,
-        body: json!({
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
-            "stream": false
-        }),
-        stream: false,
-        api_key,
-        access_token,
-        base_url,
-        provider_specific_data: Some(psd),
-    };
-    match crate::executors::execute(&client, req).await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let latency_ms = started.elapsed().as_millis() as u64;
-            if resp.status().is_success() {
-                Json(json!({
-                    "ok": true,
-                    "stage": "ok",
-                    "status": status,
-                    "latencyMs": latency_ms,
-                }))
-                .into_response()
-            } else {
-                let text = resp.text().await.unwrap_or_default();
-                let snippet: String = text.chars().take(200).collect();
-                Json(json!({
-                    "ok": false,
-                    "stage": classify_test_stage(Some(status), Some(&snippet)),
-                    "status": status,
-                    "latencyMs": latency_ms,
-                    "error": snippet,
-                }))
-                .into_response()
-            }
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            Json(json!({
-                "ok": false,
-                "stage": classify_test_stage(None, Some(&msg)),
-                "error": msg,
-            }))
-            .into_response()
-        }
+    let mut req = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(json!({"model": model, "max_tokens": 1024, "stream": false, "messages": [{"role": "user", "content": "hi"}]}).to_string());
+    if let Some(k) = key {
+        req = req.bearer_auth(k);
     }
+    let started = std::time::Instant::now();
+    let res = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let timeout = e.is_timeout();
+            let msg = if timeout {
+                "Test timed out after 15s — the provider may simply be slow; this is not proof the model is dead.".to_string()
+            } else {
+                e.to_string()
+            };
+            return Json(json!({"ok": false, "stage": if timeout { "timeout" } else { classify_test_stage(None, Some(&msg)) }, "error": msg})).into_response();
+        }
+    };
+    let status = res.status().as_u16();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let text = res.text().await.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let detail = |v: &Value| -> String {
+        let d = &v["error"]["message"];
+        let s = d.as_str().or(v["msg"].as_str()).or(v["message"].as_str()).or(v["error"].as_str()).map(str::to_owned);
+        s.unwrap_or_else(|| text.clone())
+    };
+    if !(200..300).contains(&status) {
+        let d: String = detail(&parsed).chars().take(500).collect();
+        let error = if d.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {d}") };
+        return Json(json!({"ok": false, "stage": classify_test_stage(Some(status), Some(&error)), "status": status, "latencyMs": latency_ms, "error": error})).into_response();
+    }
+    if !parsed["error"].is_null() {
+        let d: String = detail(&parsed).chars().take(240).collect();
+        return Json(json!({"ok": false, "stage": classify_test_stage(Some(status), Some(&d)), "status": status, "latencyMs": latency_ms, "error": d})).into_response();
+    }
+    Json(json!({"ok": true, "stage": "ok", "status": status, "latencyMs": latency_ms, "error": null})).into_response()
 }
 
 #[cfg(test)]
@@ -1563,6 +1520,5 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 10000).await.unwrap()).unwrap();
         assert_eq!(body["ok"], false);
-        assert_eq!(body["stage"], "auth");
     }
 }
