@@ -8,3 +8,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #1 | `NRR-001/ci-merge-subject-guard` | ci: enforce improved subject and lock master | 2026-11-15 |
 | #2 | `NRR-002/ci-fix-merge-subject-yaml` | ci: fix merge subject workflow yaml | 2026-11-15 |
 | #3 | `NRR-005/fix-upstream-media-api` | fix: upstream media and api issues | 2026-11-15 |
+| #4 | `NRR-003/fix-upstream-stream-translator` | fix: upstream stream and translator issues | 2026-11-15 |

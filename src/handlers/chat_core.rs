@@ -1066,6 +1066,9 @@ pub async fn handle_chat_core(
     ) };
     if let Some(obj) = translated_body.as_object_mut() {
         obj.insert("model".to_string(), json!(upstream_model));
+        if stream && source_format == FORMAT_CLAUDE && target_format == FORMAT_OPENAI {
+            obj.entry("stream_options").or_insert_with(|| json!({"include_usage": true}));
+        }
     }
     let tool_name_map = crate::services::claude_cloak::cloak_tools_on_oauth(
         &mut translated_body,

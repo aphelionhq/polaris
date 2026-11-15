@@ -29,6 +29,21 @@ pub fn compress_messages(body: &mut Value, enabled: bool) -> Option<RtkStats> {
         return Some(compress_kiro_format(body));
     }
 
+    if body.get("contents").is_some_and(Value::is_array) || body.pointer("/request/contents").is_some_and(Value::is_array) {
+        let mut stats = RtkStats::default();
+        let contents = if body.get("contents").is_some_and(Value::is_array) { &mut body["contents"] } else { &mut body["request"]["contents"] };
+        for message in contents.as_array_mut().unwrap() {
+            if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if let Some(response) = part.pointer_mut("/functionResponse/response") {
+                        compress_gemini_response(response, &mut stats, 0);
+                    }
+                }
+            }
+        }
+        return Some(stats);
+    }
+
     let items = if body.get("messages").is_some_and(Value::is_array) {
         body.get_mut("messages").and_then(Value::as_array_mut)
     } else if body.get("input").is_some_and(Value::is_array) {
@@ -109,6 +124,19 @@ pub fn compress_messages(body: &mut Value, enabled: bool) -> Option<RtkStats> {
     }
 
     Some(stats)
+}
+
+fn compress_gemini_response(value: &mut Value, stats: &mut RtkStats, depth: usize) {
+    if depth >= 16 { return; }
+    if value.get("error").is_some() || value.get("status").and_then(Value::as_str) == Some("error") || value.get("is_error").and_then(Value::as_bool) == Some(true) { return; }
+    match value {
+        Value::String(s) if serde_json::from_str::<Value>(s).is_err() => *s = compress_text(s, stats, "gemini-tool-result"),
+        Value::Object(obj) => for key in ["result", "output", "content", "text"] {
+            if let Some(child) = obj.get_mut(key) { compress_gemini_response(child, stats, depth + 1); }
+        },
+        Value::Array(items) => for item in items { compress_gemini_response(item, stats, depth + 1); },
+        _ => {}
+    }
 }
 
 fn compress_kiro_format(body: &mut Value) -> RtkStats {
@@ -206,6 +234,24 @@ pub fn format_rtk_log(stats: &RtkStats) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compresses_gemini_tool_results_without_touching_errors_or_json() {
+        let log = "INFO repeated line\n".repeat(40);
+        for wrapped in [false, true] {
+            let contents = json!([{"parts":[
+                {"functionResponse":{"response":{"result":log}}},
+                {"functionResponse":{"response":{"status":"error","result":log}}},
+                {"functionResponse":{"response":{"result":"{\"ok\":true}"}}}
+            ]}]);
+            let mut body = if wrapped { json!({"request":{"contents":contents}}) } else { json!({"contents":contents}) };
+            let stats = compress_messages(&mut body, true).unwrap();
+            assert_eq!(stats.hits.len(), 1);
+            let contents = if wrapped { &body["request"]["contents"] } else { &body["contents"] };
+            assert_eq!(contents[0]["parts"][1]["functionResponse"]["response"]["result"], log);
+            assert_eq!(contents[0]["parts"][2]["functionResponse"]["response"]["result"], "{\"ok\":true}");
+        }
+    }
 
     #[test]
     fn compresses_openai_and_claude_tool_results() {
