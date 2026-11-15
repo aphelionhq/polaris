@@ -2,12 +2,7 @@
 # CSS lives in src/app/nav-polish.css (copied from this overlay's src/).
 SIDEBAR = "src/shared/components/Sidebar.js"
 
-# 1. Remove the macOS traffic-light dots. "Built with Rust" + GitHub link stay.
-sub(SIDEBAR, '''          <div className="w-3 h-3 rounded-full bg-[#FF5F56]" />
-          <div className="w-3 h-3 rounded-full bg-[#FFBD2E]" />
-          <div className="w-3 h-3 rounded-full bg-[#27C93F]" />
-
-''', "")
+# 1. macOS traffic-light dots stay (upstream look, matches prod).
 
 # 2. Uniform 36px rows, quiet hover transition (class defined in nav-polish.css).
 sub(SIDEBAR, "flex items-center gap-3 px-3 py-2 rounded-lg transition-all group", "nav-row flex items-center gap-3 px-3 rounded-lg transition-colors group")
