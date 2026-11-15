@@ -333,8 +333,78 @@ pub fn usage_summary(conn: &Connection, since: &str) -> Result<serde_json::Value
 
 // ---- settings repo ----
 
-/// Settings row `id = 1`. Missing row reads as an empty object.
+/// Upstream settingsRepo.js DEFAULT_SETTINGS. Merged under stored settings on every read, so a key
+/// the user never saved (e.g. `rtkEnabled`, default on) behaves exactly like upstream.
+fn default_settings() -> serde_json::Value {
+    let headroom = std::env::var("HEADROOM_URL").unwrap_or_else(|_| "http://localhost:8787".into());
+    serde_json::json!({
+        "cloudEnabled": false, "tunnelEnabled": false, "tunnelUrl": "", "tunnelProvider": "cloudflare",
+        "tailscaleEnabled": false, "tailscaleUrl": "", "stickyRoundRobinLimit": 3,
+        "fallbackStrategy": "balanced", "providerStrategies": {}, "quotaVisibility": {},
+        "comboStrategy": "auto", "comboStickyRoundRobinLimit": 1, "comboStrategies": {},
+        "comboMemberPins": {}, "comboMemberAttemptCapOverrides": {},
+        "capacityAdapter": {
+            "vision": {"enabled": true, "roundRobin": false, "models": []},
+            "pdf": {"enabled": false, "roundRobin": false, "models": []},
+            "audioInput": {"enabled": true, "roundRobin": false, "models": []},
+            "videoInput": {"enabled": false, "roundRobin": false, "models": []}
+        },
+        "requireLogin": true, "requireApiKey": true, "tunnelDashboardAccess": true,
+        "authMode": "password", "ssoType": "oidc", "oidcIssuerUrl": "", "oidcClientId": "",
+        "oidcClientSecret": "", "oidcScopes": "openid profile email", "oidcLoginLabel": "Sign in with OIDC",
+        "samlEntryPoint": "", "samlIssuer": "urn:9router:sp", "samlCert": "",
+        "samlLoginLabel": "Sign in with SAML SSO", "samlAttributeEmail": "email", "samlAttributeName": "name",
+        "autoBackupEnabled": true, "autoBackupKeep": 7, "lastBackupAt": null,
+        "enableObservability": true, "observabilityMaxRecords": 5000, "observabilityBatchSize": 20,
+        "observabilityFlushIntervalMs": 5000, "observabilityMaxJsonSize": 5,
+        "outboundProxyEnabled": false, "outboundProxyUrl": "", "outboundNoProxy": "",
+        "mitmRouterBaseUrl": "http://localhost:20127", "dnsToolEnabled": {},
+        "rtkEnabled": true, "headroomEnabled": false, "headroomUrl": headroom,
+        "headroomCompressUserMessages": false, "headroomTimeoutMs": 3000,
+        "cavemanEnabled": false, "cavemanLevel": "full", "ponytailEnabled": false, "ponytailLevel": "full",
+        "pxpipeEnabled": false, "pxpipeAutoInstall": true, "pxpipeMinChars": 25000, "pxpipeTimeoutMs": 15000,
+        "providerOverrides": {},
+        "responseCache": {"enabled": false, "ttlSeconds": 3600, "maxEntries": 1000,
+            "semantic": {"enabled": false, "threshold": 0.8, "ttlSeconds": 3600}},
+        "dbMaintenance": {"enabled": true, "retentionDays": 90, "lastRunAt": null, "lastResult": null}
+    })
+}
+
+/// Upstream mergeWithDefaults: stored keys win; missing keys take the default
+/// (`outboundProxyEnabled` turns on when a proxy URL is already stored).
+fn merge_with_defaults(stored: serde_json::Value) -> serde_json::Value {
+    let mut merged = default_settings();
+    let (Some(m), Some(raw)) = (merged.as_object_mut(), stored.as_object()) else { return stored };
+    if !raw.contains_key("outboundProxyEnabled")
+        && raw.get("outboundProxyUrl").and_then(|v| v.as_str()).is_some_and(|u| !u.trim().is_empty())
+    {
+        m.insert("outboundProxyEnabled".into(), serde_json::json!(true));
+    }
+    for (k, v) in raw {
+        m.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+#[test]
+fn settings_defaults_fill_missing_keys_only() {
+    let m = merge_with_defaults(serde_json::json!({"cavemanEnabled": true, "lastBackupAt": null, "outboundProxyUrl": "http://p:1"}));
+    assert_eq!(m["rtkEnabled"], true);
+    assert_eq!(m["cavemanEnabled"], true);
+    assert_eq!(m["cavemanLevel"], "full");
+    assert!(m["lastBackupAt"].is_null());
+    assert_eq!(m["outboundProxyEnabled"], true);
+    assert_eq!(merge_with_defaults(serde_json::json!({"rtkEnabled": false}))["rtkEnabled"], false);
+}
+
+/// Settings row `id = 1`, merged over the upstream defaults. Missing row reads as the defaults.
 pub fn settings_get(conn: &Connection) -> Result<serde_json::Value> {
+    Ok(merge_with_defaults(settings_get_raw(conn)?))
+}
+
+/// Stored settings only (no defaults). Upstream updateSettings writes `{...current, ...updates}`,
+/// so write paths must start from this, never from the merged view.
+pub fn settings_get_raw(conn: &Connection) -> Result<serde_json::Value> {
     let data: Option<String> = conn
         .query_row("SELECT data FROM settings WHERE id = 1", [], |r| r.get(0))
         .optional()?;
@@ -464,10 +534,11 @@ mod tests {
     #[test]
     fn settings_roundtrip_and_default() {
         let c = mem();
-        assert_eq!(settings_get(&c).unwrap(), serde_json::json!({}));
+        assert_eq!(settings_get(&c).unwrap(), default_settings());
         settings_put(&c, &serde_json::json!({"a": 1})).unwrap();
         settings_put(&c, &serde_json::json!({"a": 2})).unwrap();
-        assert_eq!(settings_get(&c).unwrap(), serde_json::json!({"a": 2}));
+        assert_eq!(settings_get_raw(&c).unwrap(), serde_json::json!({"a": 2}));
+        assert_eq!(settings_get(&c).unwrap()["a"], 2);
     }
 
     #[test]

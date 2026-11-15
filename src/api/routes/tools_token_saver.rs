@@ -277,61 +277,6 @@ async fn get_stats(
     .into_response()
 }
 
-fn compress_preview(text: &str) -> (String, Vec<&'static str>) {
-    // ponytail: full 12-filter RTK suite lives in JS; Rust test bench runs dedup-log + smart-truncate
-    if text.len() < 500 {
-        return (text.to_owned(), vec![]);
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut filters = Vec::new();
-
-    // Dedup consecutive identical lines
-    let mut deduped: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while i < lines.len() {
-        let cur = lines[i];
-        let mut count = 1usize;
-        while i + count < lines.len() && lines[i + count] == cur {
-            count += 1;
-        }
-        deduped.push(cur.to_owned());
-        if count > 1 {
-            deduped.push(format!("... (repeated {} more times)", count - 1));
-        }
-        i += count;
-    }
-    let mut out = deduped.join("\n");
-    if out.len() < text.len() {
-        filters.push("dedup-log");
-    } else {
-        out = text.to_owned();
-    }
-
-    // Smart truncate if still >= 250 lines
-    let out_lines: Vec<&str> = out.lines().collect();
-    if out_lines.len() >= 250 {
-        let mut truncated = Vec::with_capacity(181);
-        truncated.extend_from_slice(&out_lines[..120]);
-        truncated.push(&"");
-        let omitted = out_lines.len() - 180;
-        let marker = format!("... ({omitted} lines omitted)");
-        let mut result = truncated[..120].join("\n");
-        result.push('\n');
-        result.push_str(&marker);
-        result.push('\n');
-        result.push_str(&out_lines[out_lines.len() - 60..].join("\n"));
-        if result.len() < out.len() {
-            out = result;
-            filters.push("smart-truncate");
-        }
-    }
-
-    if out.is_empty() || out.len() >= text.len() {
-        (text.to_owned(), vec![])
-    } else {
-        (out, filters)
-    }
-}
 
 async fn post_test(Json(body): Json<Value>) -> Response {
     let Some(text) = body.get("text").and_then(|v| v.as_str()) else {
@@ -344,10 +289,18 @@ async fn post_test(Json(body): Json<Value>) -> Response {
         return err(StatusCode::BAD_REQUEST, "Text too large (max 2 MB)");
     }
 
-    let (output, filters) = compress_preview(text);
+    // Upstream test route: run the exact RTK pipeline a chat request would hit, on one tool message.
+    let mut msg_body = json!({ "messages": [{ "role": "tool", "content": text }] });
+    let stats = crate::services::rtk_index::compress_messages(&mut msg_body, true);
+    let output = msg_body["messages"][0]["content"].as_str().unwrap_or(text).to_owned();
+    let mut filters: Vec<&'static str> = Vec::new();
+    for h in stats.as_ref().map(|s| s.hits.as_slice()).unwrap_or(&[]) {
+        if !filters.contains(&h.filter) { filters.push(h.filter); }
+    }
+    let hits = stats.as_ref().map_or(0, |s| s.hits.len());
     let before = text.len();
     let after = output.len();
-    let est = |n: usize| (n + 3) / 4;
+    let est = |n: usize| n.div_ceil(4);
     let saved_pct = if before > 0 {
         (((before - after) as f64 / before as f64) * 1000.0).round() / 10.0
     } else {
@@ -355,9 +308,9 @@ async fn post_test(Json(body): Json<Value>) -> Response {
     };
 
     Json(json!({
-        "applied": !filters.is_empty(),
+        "applied": hits > 0,
         "filters": filters,
-        "hits": filters.len(),
+        "hits": hits,
         "before": { "chars": before, "tokens": est(before) },
         "after": { "chars": after, "tokens": est(after) },
         "saved": { "chars": before - after, "tokens": est(before) - est(after) },
