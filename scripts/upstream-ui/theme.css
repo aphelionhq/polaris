@@ -1,0 +1,77 @@
+/* ============================================================
+   9Router (Rust build) theme: dark + blue.
+   Appended after upstream globals.css by scripts/upstream-ui/patch.py,
+   so it wins on equal specificity. Upstream components stay untouched.
+   Neutral ink ramp for surfaces, one blue accent, no hue gradients/glows.
+   ============================================================ */
+.dark,
+:root[data-accent] .dark,
+html.dark[data-accent] {
+  --color-brand-50: #EFF6FF; --color-brand-100: #DBEAFE; --color-brand-200: #BFDBFE;
+  --color-brand-300: #93C5FD; --color-brand-400: #60A5FA; --color-brand-500: #3B82F6;
+  --color-brand-600: #2563EB; --color-brand-700: #1D4ED8; --color-brand-800: #1E40AF;
+  --color-brand-900: #1E3A8A;
+  --color-brand-base: #3B82F6;
+  --color-primary: #3B82F6;
+  --color-primary-hover: #2563EB;
+
+  --color-bg: #0B0F17;
+  --color-bg-alt: #080B12;
+  --color-surface: #111723;
+  --color-surface-2: #161D2B;
+  --color-surface-3: #1D2535;
+  --color-sidebar: #0A0E16;
+  --color-border: #222B3B;
+  --color-border-subtle: #1A2130;
+
+  --color-text: #E8EDF5;
+  --color-text-main: #E8EDF5;
+  --color-text-muted: #94A0B4;
+  --color-text-subtle: #64708A;
+
+  --shadow-warm: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 12px 28px rgba(0, 0, 0, 0.45);
+  --shadow-focus: 0 0 0 3px rgba(59, 130, 246, 0.35);
+}
+
+/* Primary actions: solid blue, no violet→pink blend. */
+html.dark .bg-brand-500,
+html.dark .bg-primary,
+html.dark[data-accent] .bg-brand-500,
+html.dark[data-accent] .bg-primary {
+  background-image: none;
+  background-color: #2563EB;
+}
+html.dark .bg-brand-500:hover,
+html.dark .bg-primary:hover {
+  background-color: #1D4ED8;
+}
+html.dark button[role="switch"][aria-checked="true"],
+html.dark[data-accent] button[role="switch"][aria-checked="true"] {
+  background-image: none;
+  background-color: #2563EB;
+}
+html.dark progress::-webkit-progress-value { background-image: none; background-color: #3B82F6; }
+html.dark progress::-moz-progress-bar { background-image: none; background-color: #3B82F6; }
+
+/* Featured overview card: deep blue tone step instead of the violet glow slab. */
+html.dark .overview-hero {
+  background-image: linear-gradient(150deg, #1E3A8A, #172554);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 32px rgba(0, 0, 0, 0.45);
+}
+
+/* Stray hardcoded violet/fuchsia/pink utilities in upstream components → blue family. */
+html.dark .bg-purple-500, html.dark .bg-violet-500, html.dark .bg-fuchsia-500, html.dark .bg-pink-500 { background-color: #3B82F6; }
+html.dark .text-violet-300, html.dark .text-violet-400, html.dark .text-purple-400, html.dark .text-purple-500, html.dark .text-pink-400 { color: #93C5FD; }
+html.dark .border-pink-500 { border-color: #3B82F6; }
+/* Gradient bars (monitoring RAM/disk) → solid blue; donate pill → quiet blue. */
+html.dark .bg-gradient-to-r.from-violet-500 { background-image: none; background-color: #3B82F6; }
+html.dark .bg-pink-500\/10 { background-color: rgba(59, 130, 246, 0.10); }
+html.dark .border-pink-500\/30 { border-color: rgba(59, 130, 246, 0.30); }
+html.dark .dark\:text-pink-400 { color: #93C5FD; }
+html.dark .hover\:bg-pink-500\/20:hover { background-color: rgba(59, 130, 246, 0.20); }
+
+/* Keyboard focus stays visible on the darker ink surfaces. */
+html.dark :focus-visible { outline: 2px solid #60A5FA; outline-offset: 2px; }
+
+/* Upstream pins `.dark body { background: #121214 }`; use the ink ramp instead. */
+html.dark body { background: var(--color-bg); }

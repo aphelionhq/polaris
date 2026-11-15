@@ -1,0 +1,38 @@
+# Appends one line per merged PR into docs/MERGES.md on develop.
+name: "Merge log"
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [develop]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merge-log
+  cancel-in-progress: false
+
+jobs:
+  log:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+      - name: Append entry
+        env:
+          NUM: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          MERGED: ${{ github.event.pull_request.merged_at }}
+        run: |
+          title=$(printf '%s' "$TITLE" | tr '|' '/')
+          printf '| #%s | `%s` | %s | %s |\n' "$NUM" "$BRANCH" "$title" "${MERGED%%T*}" >> docs/MERGES.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add docs/MERGES.md
+          git commit -m "docs: merge log #$NUM [skip ci]"
+          for i in 1 2 3; do git pull --rebase -q origin develop && git push -q origin HEAD:develop && exit 0; sleep 3; done
+          exit 1
