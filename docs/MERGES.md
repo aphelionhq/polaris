@@ -6,3 +6,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | PR | Branch | Title | Merged |
 |----|--------|-------|--------|
 | #1 | `NRR-001/ci-merge-subject-guard` | ci: enforce improved subject and lock master | 2026-11-15 |
+| #2 | `NRR-002/ci-fix-merge-subject-yaml` | ci: fix merge subject workflow yaml | 2026-11-15 |
