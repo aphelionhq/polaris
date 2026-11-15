@@ -1,4 +1,9 @@
 //! OAuth authorization, device grants and persistent token refresh.
+pub mod device;
+pub mod authorize_custom;
+mod device_kiro_buddy;
+mod device_glm;
+pub mod identity;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -164,6 +169,11 @@ pub fn authorization_url(
     challenge: Option<&str>,
 ) -> Result<String> {
     ensure!(!state.is_empty(), "OAuth state is required");
+    if config.client_id == "10009311001" {
+        let mut url = reqwest::Url::parse(&config.authorize_url)?;
+        url.query_pairs_mut().extend_pairs([("loginMethod","phone"),("type","phone"),("redirect",redirect_uri),("state",state),("client_id",config.client_id.as_str())]);
+        return Ok(url.into());
+    }
     let mut url =
         reqwest::Url::parse(&config.authorize_url).context("invalid authorization URL")?;
     {
@@ -191,6 +201,9 @@ pub fn authorization_url(
             q.append_pair("id_token_add_organizations", "true")
                 .append_pair("codex_cli_simplified_flow", "true")
                 .append_pair("originator", "codex_cli_rs");
+        }
+        if config.authorize_url == "https://accounts.google.com/o/oauth2/v2/auth" {
+            q.append_pair("access_type","offline").append_pair("prompt","consent");
         }
     }
     Ok(url.into())
@@ -241,12 +254,13 @@ async fn post_with_client(config: &Config, url: &str, mut fields: Vec<(&str, &st
         .await
         .map_err(|_| anyhow::anyhow!("OAuth request failed"))?;
     let status = response.status();
-    ensure!(status.is_success(), "OAuth endpoint returned HTTP {status}");
     let bytes = response
         .bytes()
         .await
         .map_err(|_| anyhow::anyhow!("invalid OAuth response"))?;
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid OAuth response"))
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid OAuth response"))?;
+    ensure!(status.is_success() || matches!(value["error"].as_str(),Some("authorization_pending"|"slow_down"|"expired_token")), "OAuth endpoint returned HTTP {status}");
+    Ok(value)
 }
 
 fn tokens(value: Value) -> Result<Tokens> {

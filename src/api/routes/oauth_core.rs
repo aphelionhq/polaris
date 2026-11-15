@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -26,6 +26,7 @@ struct OAuthSession {
     code_verifier: String,
     redirect_uri: String,
     created_at: Instant,
+    config: Option<crate::oauth::Config>,
 }
 
 static OAUTH_SESSIONS: OnceLock<Mutex<HashMap<String, OAuthSession>>> = OnceLock::new();
@@ -35,7 +36,10 @@ fn sessions() -> &'static Mutex<HashMap<String, OAuthSession>> {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/oauth/{provider}/{action}", get(oauth_get).post(oauth_post))
+    Router::new().route(
+        "/api/oauth/{provider}/{action}",
+        get(oauth_get).post(oauth_post),
+    )
 }
 
 pub fn public_router() -> Router<AppState> {
@@ -61,8 +65,10 @@ fn pkce_challenge(verifier: &str) -> String {
 }
 
 fn now_iso(db: &Connection) -> String {
-    db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))
-        .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".to_string())
+    db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+        r.get(0)
+    })
+    .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".to_string())
 }
 
 fn store_session(state: String, session: OAuthSession) {
@@ -94,20 +100,44 @@ pub(crate) fn save_oauth_connection(
 ) -> rusqlite::Result<Value> {
     let id = format!("conn-{}", random_b64(9));
     let now = now_iso(db);
-    let expires_at = expires_in.map(|secs| {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-            + secs;
-        ts.to_string()
+    let expires_at = expires_in.and_then(|secs| {
+        db.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('%+d seconds',?1))",
+            [secs],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
     });
+    let pool_size: i64 = db.query_row(
+        "SELECT COUNT(*) FROM providerConnections WHERE provider=?1",
+        [provider],
+        |r| r.get(0),
+    )?;
+    let fallback_name = format!("Account {}", pool_size + 1);
+    let name = if provider == "github" {
+        provider_specific["githubLogin"]
+            .as_str()
+            .or(provider_specific["githubEmail"].as_str())
+            .or(email)
+    } else {
+        email
+    }
+    .filter(|s| !s.is_empty())
+    .unwrap_or(&fallback_name);
+    let priority: i64 = db.query_row(
+        "SELECT COALESCE(MAX(priority),0)+1 FROM providerConnections WHERE provider=?1",
+        [provider],
+        |r| r.get(0),
+    )?;
     let mut data = json!({
         "id": id,
         "provider": provider,
         "authType": auth_type,
         "testStatus": "active",
         "isActive": true,
+        "name": name,
+        "priority": priority,
         "providerSpecificData": provider_specific,
     });
     if let Some(at) = access_token {
@@ -128,16 +158,17 @@ pub(crate) fn save_oauth_connection(
 
     crate::crypto::encrypt_fields(&mut data);
     db.execute(
-        "INSERT INTO providerConnections(id, provider, authType, name, email, isActive, createdAt, updatedAt, data)
-         VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, ?7)",
+        "INSERT INTO providerConnections(id, provider, authType, name, email, isActive, createdAt, updatedAt, data, priority)
+         VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, ?7, ?8)",
         params![
             id,
             provider,
             auth_type,
-            display_name.unwrap_or(provider),
+            name,
             email,
             now,
-            data.to_string()
+            data.to_string(),
+            priority
         ],
     )?;
 
@@ -201,27 +232,15 @@ async fn oauth_callback(
             .into_response();
     };
     let verifier = cfg.pkce.then_some(session.code_verifier.as_str());
-    match crate::oauth::exchange_code(&cfg, code, &session.redirect_uri, verifier, state_val).await {
+    match crate::oauth::exchange_code(&cfg, code, &session.redirect_uri, verifier, state_val).await
+    {
         Ok(tokens) => {
-            let db = state_app.db.lock().unwrap();
-            match save_oauth_connection(
-                &db,
+            finish_tokens(
+                &state_app,
                 &provider,
-                "oauth",
-                Some(&tokens.access_token),
-                tokens.refresh_token.as_deref(),
-                tokens.expires_in,
-                None,
-                None,
-                json!({}),
-            ) {
-                Ok(conn) => Json(json!({ "success": true, "connection": conn })).into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response(),
-            }
+                serde_json::to_value(tokens).unwrap_or(json!({})),
+            )
+            .await
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -238,7 +257,12 @@ async fn oauth_get(
 ) -> Response {
     match action.as_str() {
         "authorize" => {
-            let Some(cfg) = crate::oauth::provider(&provider) else {
+            let cfg = if matches!(provider.as_str(), "cline" | "gitlab") {
+                crate::oauth::authorize_custom::config(&provider, &json!(params)).ok()
+            } else {
+                crate::oauth::provider(&provider)
+            };
+            let Some(cfg) = cfg else {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": format!("Unknown or unconfigured OAuth provider: {provider}") })),
@@ -252,15 +276,27 @@ async fn oauth_get(
             let state = random_b64(24);
             let verifier = random_b64(32);
             let challenge = pkce_challenge(&verifier);
-            match crate::oauth::authorization_url(&cfg, &redirect_uri, &state, Some(&challenge)) {
+            let result = if matches!(provider.as_str(), "cline" | "gitlab") {
+                crate::oauth::authorize_custom::authorize(
+                    &cfg,
+                    &provider,
+                    &redirect_uri,
+                    &state,
+                    &challenge,
+                )
+            } else {
+                crate::oauth::authorization_url(&cfg, &redirect_uri, &state, Some(&challenge))
+            };
+            match result {
                 Ok(authorize_url) => {
                     store_session(
                         state.clone(),
                         OAuthSession {
                             provider,
-                            code_verifier: verifier,
+                            code_verifier: verifier.clone(),
                             redirect_uri: redirect_uri.clone(),
                             created_at: Instant::now(),
+                            config: Some(cfg.clone()),
                         },
                     );
                     Json(json!({
@@ -268,6 +304,7 @@ async fn oauth_get(
                         "authUrl": authorize_url,
                         "state": state,
                         "codeChallenge": challenge,
+                        "codeVerifier": verifier,
                         "redirectUri": redirect_uri,
                     }))
                     .into_response()
@@ -280,6 +317,16 @@ async fn oauth_get(
             }
         }
         "device-code" => {
+            if crate::oauth::device::supports(&provider) {
+                return match crate::oauth::device::start(&provider, &json!(params)).await {
+                    Ok(v) => Json(v).into_response(),
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error":e.to_string()})),
+                    )
+                        .into_response(),
+                };
+            }
             let Some(cfg) = crate::oauth::provider(&provider) else {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -365,6 +412,92 @@ fn decode_jwt_payload(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
+fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
+    if let Some(error) = v["error"].as_str() {
+        return Json(json!({"success":false,"error":error,"errorDescription":v["error_description"],"pending":matches!(error,"authorization_pending"|"slow_down")})).into_response();
+    }
+    let Some(access) = v["access_token"].as_str().filter(|s| !s.is_empty()) else {
+        return Json(json!({"success":false,"error":"no_access_token","pending":false}))
+            .into_response();
+    };
+    let db = app.db.lock().unwrap();
+    let pid = if provider == "kimi-coding" {
+        "kimi"
+    } else {
+        provider
+    };
+    match save_oauth_connection(
+        &db,
+        pid,
+        "oauth",
+        Some(access),
+        v["refresh_token"].as_str(),
+        v["expires_in"].as_i64(),
+        v["email"].as_str().filter(|s| !s.is_empty()),
+        v["displayName"].as_str().filter(|s| !s.is_empty()),
+        v["providerSpecificData"]
+            .as_object()
+            .map(|m| Value::Object(m.clone()))
+            .unwrap_or(json!({})),
+    ) {
+        Ok(connection) => {
+            let result = (|| -> rusqlite::Result<()> {
+                let id = connection["id"].as_str().unwrap();
+                let raw: String = db.query_row(
+                    "SELECT data FROM providerConnections WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                let mut data = crate::crypto::parse_data(&raw).unwrap_or(json!({}));
+                for (from, to) in [
+                    ("projectId", "projectId"),
+                    ("apiKey", "apiKey"),
+                    ("scope", "scope"),
+                    ("id_token", "idToken"),
+                    ("token_type", "tokenType"),
+                    ("expires_in", "expiresIn"),
+                ] {
+                    if !v[from].is_null() {
+                        data[to] = v[from].clone();
+                    }
+                }
+                if provider == "codex" {
+                    data["lastRefreshAt"] = json!(now_iso(&db));
+                }
+                crate::crypto::encrypt_fields(&mut data);
+                db.execute(
+                    "UPDATE providerConnections SET data=?1 WHERE id=?2",
+                    params![data.to_string(), id],
+                )?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => Json(json!({"success":true,"connection":connection})).into_response(),
+                Err(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":"OAuth metadata save failed"})),
+                )
+                    .into_response(),
+            }
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"OAuth connection save failed"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn finish_tokens(app: &AppState, provider: &str, v: Value) -> Response {
+    if v["error"].is_string() {
+        return save_device_result(app, provider, v);
+    }
+    match crate::oauth::identity::enrich(provider,v).await {
+        Ok(v) => save_device_result(app,provider,v),
+        Err(e) => (StatusCode::BAD_GATEWAY,Json(json!({"success":false,"error":"exchange_failed","errorDescription":e.to_string(),"fatal":true}))).into_response(),
+    }
+}
+
 async fn oauth_post(
     State(state_app): State<AppState>,
     Path((provider, action)): Path<(String, String)>,
@@ -403,7 +536,9 @@ async fn oauth_post(
                     None,
                     psd,
                 ) {
-                    Ok(conn) => Json(json!({ "success": true, "connection": conn })).into_response(),
+                    Ok(conn) => {
+                        Json(json!({ "success": true, "connection": conn })).into_response()
+                    }
                     Err(e) => (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": e.to_string() })),
@@ -416,13 +551,18 @@ async fn oauth_post(
             let session = match state_val {
                 Some(st) if !st.is_empty() => match take_verified_session(st, &provider) {
                     Some(s) => Some(s),
-                    None => {
+                    None if sessions()
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.get(st).is_some_and(|s| s.provider != provider)) =>
+                    {
                         return (
                             StatusCode::BAD_REQUEST,
                             Json(json!({ "error": "Invalid or expired OAuth state" })),
                         )
                             .into_response();
                     }
+                    None => None,
                 },
                 _ => None,
             };
@@ -449,10 +589,21 @@ async fn oauth_post(
                 )
                     .into_response();
             }
-            let Some(cfg) = crate::oauth::provider(&provider) else {
+            let cfg = session.as_ref().and_then(|s| s.config.clone()).or_else(|| {
+                if matches!(provider.as_str(), "cline" | "gitlab") {
+                    crate::oauth::authorize_custom::config(
+                        &provider,
+                        payload.get("meta").unwrap_or(&payload),
+                    )
+                    .ok()
+                } else {
+                    crate::oauth::provider(&provider)
+                }
+            });
+            let Some(cfg) = cfg else {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("Unknown or unconfigured OAuth provider: {provider}") })),
+                    Json(json!({"error":"Unknown or unconfigured OAuth provider"})),
                 )
                     .into_response();
             };
@@ -464,30 +615,41 @@ async fn oauth_post(
                     .into_response();
             }
             let state_str = state_val.unwrap_or("");
-            match crate::oauth::exchange_code(&cfg, code, &redirect_uri, verifier.as_deref(), state_str).await
+            if matches!(provider.as_str(), "cline" | "gitlab") {
+                return match crate::oauth::authorize_custom::exchange(
+                    &provider,
+                    &cfg,
+                    code,
+                    &redirect_uri,
+                    verifier.as_deref(),
+                    state_str,
+                )
+                .await
+                {
+                    Ok(v) => save_device_result(&state_app, &provider, v),
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error":e.to_string()})),
+                    )
+                        .into_response(),
+                };
+            }
+            match crate::oauth::exchange_code(
+                &cfg,
+                code,
+                &redirect_uri,
+                verifier.as_deref(),
+                state_str,
+            )
+            .await
             {
                 Ok(tokens) => {
-                    let db = state_app.db.lock().unwrap();
-                    match save_oauth_connection(
-                        &db,
+                    finish_tokens(
+                        &state_app,
                         &provider,
-                        "oauth",
-                        Some(&tokens.access_token),
-                        tokens.refresh_token.as_deref(),
-                        tokens.expires_in,
-                        None,
-                        None,
-                        json!({}),
-                    ) {
-                        Ok(conn) => {
-                            Json(json!({ "success": true, "connection": conn })).into_response()
-                        }
-                        Err(e) => (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "error": e.to_string() })),
-                        )
-                            .into_response(),
-                    }
+                        serde_json::to_value(tokens).unwrap_or(json!({})),
+                    )
+                    .await
                 }
                 Err(e) => (
                     StatusCode::BAD_GATEWAY,
@@ -497,13 +659,25 @@ async fn oauth_post(
             }
         }
         "poll" => {
-            let device_code = payload.get("deviceCode").and_then(Value::as_str).unwrap_or("");
+            let device_code = payload
+                .get("deviceCode")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if device_code.is_empty() {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "Missing device code" })),
                 )
                     .into_response();
+            }
+            if crate::oauth::device::supports(&provider) {
+                return match crate::oauth::device::poll(&provider, &payload).await {
+                    Ok(v) => finish_tokens(&state_app, &provider, v).await,
+                    Err(e) => {
+                        let fatal = e.to_string().contains("exchange_failed");
+                        Json(json!({"success":false,"error":if fatal {"exchange_failed"} else {"poll_failed"},"errorDescription":e.to_string(),"pending":false,"fatal":fatal})).into_response()
+                    }
+                };
             }
             let Some(cfg) = crate::oauth::provider(&provider) else {
                 return (
@@ -514,36 +688,17 @@ async fn oauth_post(
             };
             match crate::oauth::poll_device(&cfg, device_code).await {
                 Ok(tokens) => {
-                    let pid = if provider == "kimi-coding" {
-                        "kimi"
-                    } else {
-                        &provider
-                    };
-                    let db = state_app.db.lock().unwrap();
-                    match save_oauth_connection(
-                        &db,
-                        pid,
-                        "oauth",
-                        Some(&tokens.access_token),
-                        tokens.refresh_token.as_deref(),
-                        tokens.expires_in,
-                        None,
-                        None,
-                        json!({}),
-                    ) {
-                        Ok(conn) => {
-                            Json(json!({ "success": true, "connection": conn })).into_response()
-                        }
-                        Err(e) => (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "error": e.to_string() })),
-                        )
-                            .into_response(),
-                    }
+                    finish_tokens(
+                        &state_app,
+                        &provider,
+                        serde_json::to_value(tokens).unwrap_or(json!({})),
+                    )
+                    .await
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let pending = msg.contains("authorization_pending") || msg.contains("slow_down");
+                    let pending =
+                        msg.contains("authorization_pending") || msg.contains("slow_down");
                     Json(json!({
                         "success": false,
                         "error": msg,
@@ -557,7 +712,9 @@ async fn oauth_post(
             if !matches!(provider.as_str(), "trae" | "windsurf" | "zed") {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "register-session only supported for trae/windsurf/zed" })),
+                    Json(
+                        json!({ "error": "register-session only supported for trae/windsurf/zed" }),
+                    ),
                 )
                     .into_response();
             }
@@ -615,6 +772,60 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn cline_exchange_survives_missing_session_and_keeps_identity() {
+        let (app, db) = test_app();
+        let code = base64::engine::general_purpose::STANDARD.encode(r#"{"accessToken":"test-token","refreshToken":"test-refresh","email":"u@example.com","firstName":"User"}"#);
+        let response = app.oneshot(Request::post("/api/oauth/cline/exchange").header("content-type","application/json").body(Body::from(json!({"code":code,"state":"session-lost-after-restart","redirectUri":"http://localhost/callback"}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let db = db.lock().unwrap();
+        let (name, email, priority, raw): (String, String, i64, String) = db
+            .query_row(
+                "SELECT name,email,priority,data FROM providerConnections",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "u@example.com");
+        assert_eq!(email, "u@example.com");
+        assert_eq!(priority, 1);
+        let data = crate::crypto::parse_data(&raw).unwrap();
+        assert_eq!(data["providerSpecificData"]["firstName"], "User");
+        assert!(data["expiresAt"].as_str().unwrap().contains('T'));
+    }
+
+    #[test]
+    fn mapped_project_api_key_and_priority_are_persisted() {
+        let (_, db) = test_app();
+        let state = AppState {
+            db: db.clone(),
+            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
+            jwt_secret: None,
+        };
+        for _ in 0..2 {
+            let response = save_device_result(
+                &state,
+                "antigravity",
+                json!({"access_token":"test-token","email":"u@example.com","projectId":"project","apiKey":"test-key","expires_in":3600,"scope":"scope","providerSpecificData":{"tierId":"tier"}}),
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let db = db.lock().unwrap();
+        let (priority, raw): (i64, String) = db
+            .query_row(
+                "SELECT priority,data FROM providerConnections ORDER BY priority DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(priority, 2);
+        let v = crate::crypto::parse_data(&raw).unwrap();
+        assert_eq!(v["projectId"], "project");
+        assert_eq!(v["apiKey"], "test-key");
+        assert_eq!(v["scope"], "scope");
+        assert_eq!(v["providerSpecificData"]["tierId"], "tier");
+    }
+
     fn test_app() -> (Router, Arc<Mutex<Connection>>) {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
@@ -646,7 +857,12 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let v: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
-        assert!(v["authorizeUrl"].as_str().unwrap().contains("code_challenge="));
+        assert!(
+            v["authorizeUrl"]
+                .as_str()
+                .unwrap()
+                .contains("code_challenge=")
+        );
         assert!(!v["state"].as_str().unwrap().is_empty());
 
         let bad_cb = app
