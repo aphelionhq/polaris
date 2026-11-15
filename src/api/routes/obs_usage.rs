@@ -365,7 +365,7 @@ fn build_usage_stats(db: &Connection, start: Option<&str>, end: Option<&str>) ->
         "byApiKey": by_api_key,
         "byEndpoint": by_endpoint,
         "activeRequests": active,
-        "recentRequests": [],
+        "recentRequests": recent_requests(db),
         "errorProvider": error_provider,
         "pending": pending
     })
@@ -999,6 +999,25 @@ async fn usage_request_details(
 
 // ---- /api/usage/stream ----
 
+/// Upstream getActiveRequests recentRequests: newest 20 completed requests, deduped per minute
+/// on (model, provider, prompt, completion). Status "200" maps to "ok" like the ring writes it.
+fn recent_requests(db: &Connection) -> Value {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Ok(mut st) = db.prepare("SELECT timestamp, COALESCE(model,''), COALESCE(provider,''), COALESCE(promptTokens,0), COALESCE(completionTokens,0), COALESCE(status,''), meta FROM usageHistory ORDER BY timestamp DESC LIMIT 200") else { return json!([]) };
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?)));
+    let Ok(rows) = rows else { return json!([]) };
+    for (ts, model, provider, pt, ct, status, meta) in rows.flatten() {
+        let minute: String = ts.chars().take(16).collect();
+        if !seen.insert(format!("{model}|{provider}|{pt}|{ct}|{minute}")) { continue; }
+        let latency = meta.and_then(|m| serde_json::from_str::<Value>(&m).ok()).and_then(|m| m["latencyMs"].as_f64()).map(|v| json!(v)).unwrap_or(Value::Null);
+        let status = if status == "200" || status.is_empty() { "ok".to_string() } else { status };
+        out.push(json!({"timestamp": ts, "model": model, "provider": provider, "promptTokens": pt, "completionTokens": ct, "status": status, "latencyMs": latency}));
+        if out.len() == 20 { break; }
+    }
+    json!(out)
+}
+
 async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
     // Upstream pushes on every pending/usage change; we push the live fields every second instead.
     struct Ticker {
@@ -1026,7 +1045,7 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
                         }
                     }
                     let (active, pending, err) = crate::services::pending::snapshot(&names);
-                    json!({"activeRequests": active, "recentRequests": [], "errorProvider": err, "pending": pending})
+                    json!({"activeRequests": active, "recentRequests": recent_requests(&db), "errorProvider": err, "pending": pending})
                 }
             };
             Poll::Ready(Some(Ok(Event::default().data(data.to_string()))))
