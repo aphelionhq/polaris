@@ -44,6 +44,26 @@ pub fn lookup(id_or_alias: &str) -> Option<&'static Provider> {
 mod tests {
     use super::*;
     #[test]
+    fn claude_catalog_includes_both_upstream_snapshots() {
+        let provider = lookup("cc").unwrap();
+        assert_eq!(provider.id, "claude");
+        let expected = [
+            ("claude-fable-5-2", "Claude Fable 5.2"),
+            ("claude-fable-5-1", "Claude Fable 5.1"),
+            ("claude-fable-5", "Claude Fable 5"),
+            ("claude-opus-5-5", "Claude Opus 5.5"),
+            ("claude-opus-5", "Claude Opus 5"),
+            ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            ("claude-sonnet-5", "Claude Sonnet 5"),
+            ("claude-haiku-5-5", "Claude Haiku 5.5"),
+            ("claude-haiku-4-5-20251001", "Claude 4.5 Haiku"),
+        ];
+        assert_eq!(provider.models.len(), expected.len());
+        for (id, name) in expected {
+            assert_eq!(provider.models.iter().find(|m| m.id == id).and_then(|m| m.name.as_deref()), Some(name), "{id}");
+        }
+    }
+    #[test]
     fn aliases_and_model_counts_match_snapshot() {
         let source: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("registry.json")).unwrap();

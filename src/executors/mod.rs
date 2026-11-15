@@ -931,6 +931,9 @@ mod tests {
         let result: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         assert_eq!(result["uri"], "/v1/messages?beta=true");
         let headers = &result["headers"];
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert_eq!(headers["x-app"], "cli");
+        assert_eq!(headers["anthropic-dangerous-direct-browser-access"], "true");
         for (key, value) in [("user-agent", "claude-cli/2.1.322 (external, sdk-cli)"), ("x-stainless-helper-method", "stream"), ("x-stainless-retry-count", "0"), ("x-stainless-runtime-version", "v24.14.0"), ("x-stainless-package-version", "0.80.0"), ("x-stainless-runtime", "node"), ("x-stainless-lang", "js"), ("x-stainless-arch", "arm64"), ("x-stainless-os", "MacOS"), ("x-stainless-timeout", "600"), ("accept-language", "*"), ("sec-fetch-mode", "cors")] { assert_eq!(headers[key], value, "{key}"); }
         let metadata: Value = serde_json::from_str(result["body"]["metadata"]["user_id"].as_str().unwrap()).unwrap();
         assert_eq!(headers["x-claude-code-session-id"], metadata["session_id"]);

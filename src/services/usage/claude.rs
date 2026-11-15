@@ -18,7 +18,7 @@ fn headers(request: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBui
         .bearer_auth(token)
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("anthropic-version", "2023-06-01")
-        .header("user-agent", "claude-cli/2.1.280 (external, cli)")
+        .header("user-agent", format!("claude-cli/{} (external, cli)", crate::services::claude_cloak::CLAUDE_CLI_VERSION))
 }
 fn grants(block: &Value) -> Value {
     let Some(all) = block["grants"]
@@ -107,7 +107,8 @@ pub async fn get_usage(
         }
     };
     let _guard = lock.lock().await;
-    let stale = cache().lock().unwrap().get(token).cloned();
+    // Upstream manual force opts out of both fresh and stale cache reads.
+    let stale = cache().lock().unwrap().get(token).cloned().filter(|_| !force);
     if !force {
         if let Some((at, value)) = &stale {
             if at.elapsed() < Duration::from_secs(300) {
@@ -226,7 +227,10 @@ mod tests {
             let (mut s, _) = l.accept().await.unwrap();
             let mut b = [0; 2048];
             let n = s.read(&mut b).await.unwrap();
-            assert!(String::from_utf8_lossy(&b[..n]).contains("cedar_ember=1"));
+            let request = String::from_utf8_lossy(&b[..n]);
+            for expected in ["cedar_ember=1", "anthropic-beta: oauth-2025-04-20", "anthropic-version: 2023-06-01", "user-agent: claude-cli/2.1.322 (external, cli)"] {
+                assert!(request.contains(expected), "missing {expected}");
+            }
             let body = r#"{"five_hour":{"utilization":60},"cedar_ember":{"eligible":true,"grants":[{"id":"g1","resets_left":2}]}}"#;
             s.write_all(
                 format!(
@@ -251,5 +255,106 @@ mod tests {
         t.await.unwrap();
         assert_eq!(result["quotas"]["session (5h)"]["remaining"], 40.0);
         assert_eq!(result["resetCredits"]["availableCount"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn oauth_failures_fall_back_and_only_429_cools_down() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::UNAUTHORIZED, StatusCode::INTERNAL_SERVER_ERROR] {
+            let oauth_calls = Arc::new(AtomicUsize::new(0));
+            let settings_calls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new()
+                .route("/oauth", get({
+                    let calls = oauth_calls.clone();
+                    move || async move { calls.fetch_add(1, Ordering::SeqCst); status }
+                }))
+                .route("/settings", get({
+                    let calls = settings_calls.clone();
+                    move || async move { calls.fetch_add(1, Ordering::SeqCst); StatusCode::FORBIDDEN }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = reqwest::Client::new();
+            let token = format!("failure-{base}");
+            let good = json!({"plan":"Claude Code","quotas":{"session (5h)":{"remaining":42}}});
+            cache().lock().unwrap().insert(token.clone(), (Instant::now() - Duration::from_secs(301), good.clone()));
+            for _ in 0..2 {
+                assert_eq!(get_usage(&client, &format!("{base}/oauth"), &format!("{base}/settings"), "", &token, false).await, good);
+            }
+            assert_eq!(oauth_calls.load(Ordering::SeqCst), if status == StatusCode::TOO_MANY_REQUESTS { 1 } else { 2 });
+            assert_eq!(settings_calls.load(Ordering::SeqCst), 2);
+            // Manual force skips stale data, but never bypasses the 429 cooldown.
+            let forced = get_usage(&client, &format!("{base}/oauth"), &format!("{base}/settings"), "", &token, true).await;
+            assert_eq!(forced["message"], "Claude connected. Usage API requires admin permissions.");
+            assert_eq!(oauth_calls.load(Ordering::SeqCst), if status == StatusCode::TOO_MANY_REQUESTS { 1 } else { 3 });
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_oauth_parse_error_does_not_serve_stale() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().fallback(axum::routing::get(|| async { "not json" }))).await.unwrap();
+        });
+        let token = format!("parse-error-{base}");
+        cache().lock().unwrap().insert(token.clone(), (Instant::now(), json!({"quotas":{}})));
+        let result = get_usage(&reqwest::Client::new(), &base, "", "", &token, true).await;
+        assert!(result["message"].as_str().unwrap().starts_with("Claude connected. Unable to fetch usage:"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cached_oauth_quota_survives_429_until_legacy_recovers() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let settings_calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/oauth", get({
+                let calls = calls.clone();
+                move || async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::OK, Json(json!({"five_hour":{"utilization":60}})))
+                    } else {
+                        (StatusCode::TOO_MANY_REQUESTS, Json(json!({})))
+                    }
+                }
+            }))
+            .route("/settings", get({
+                let calls = settings_calls.clone();
+                move || async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::FORBIDDEN, Json(json!({})))
+                    } else {
+                        (StatusCode::OK, Json(json!({"organization_id":"org","organization_name":"Test","plan":"Pro"})))
+                    }
+                }
+            }))
+            .route("/org/usage", get(|| async { Json(json!({"requests":42})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let token = format!("recovery-{base}");
+        let oauth = format!("{base}/oauth");
+        let settings = format!("{base}/settings");
+        let org = format!("{base}/{{org_id}}/usage");
+        let good = get_usage(&client, &oauth, &settings, &org, &token, false).await;
+        assert_eq!(good["quotas"]["session (5h)"]["remaining"], 40.0);
+        assert_eq!(get_usage(&client, &oauth, &settings, &org, &token, false).await, good);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        cache().lock().unwrap().get_mut(&token).unwrap().0 = Instant::now() - Duration::from_secs(301);
+        assert_eq!(get_usage(&client, &oauth, &settings, &org, &token, false).await, good);
+        let recovered = get_usage(&client, &oauth, &settings, &org, &token, false).await;
+        assert_eq!(recovered, json!({"plan":"Pro","organization":"Test","quotas":{"requests":42}}));
+        assert_eq!(get_usage(&client, &oauth, &settings, &org, &token, false).await, recovered);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(settings_calls.load(Ordering::SeqCst), 2);
+        task.abort();
     }
 }

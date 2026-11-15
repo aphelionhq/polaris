@@ -14,3 +14,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #7 | `NRR-008/feat-ui-remove-donate` | feat(ui): no donate, reset color, own changelog | 2026-11-15 |
 | #8 | `NRR-012/fix-token-saver-parity` | fix: token saver parity (rtk default on, real test bench) | 2026-11-15 |
 | #9 | `NRR-004/fix-upstream-providers` | fix: upstream kiro, qoder and kimi issues | 2026-11-15 |
+| #10 | `NRR-009/feat-claude-code-latest` | Claude Code latest headers/models + quota stale fallback | 2026-11-15 |
