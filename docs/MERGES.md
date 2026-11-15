@@ -24,3 +24,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #17 | `NRR-016/fix-conn-search-empty` | fix: provider search box survives empty results | 2026-11-15 |
 | #18 | `NRR-017/fix-model-test-via-router` | fix: model Test pings through the router like Node | 2026-11-15 |
 | #19 | `NRR-018/fix-upstream-model-id` | fix: antigravity sends upstream model id like Node | 2026-11-15 |
+| #20 | `NRR-019/feat-usage-live-active` | feat: usage page live in-flight requests | 2026-11-15 |

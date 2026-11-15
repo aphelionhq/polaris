@@ -30,6 +30,7 @@ pub mod minimax_code_usage;
 pub mod model_markers;
 pub mod nous;
 pub mod notify;
+pub mod pending;
 pub mod process_supervisor;
 pub mod qoder_models;
 pub mod responses_stream_helpers;

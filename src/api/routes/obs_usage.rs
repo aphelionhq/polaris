@@ -352,6 +352,7 @@ fn build_usage_stats(db: &Connection, start: Option<&str>, end: Option<&str>) ->
         }
     }
 
+    let (active, pending, error_provider) = crate::services::pending::snapshot(&conn_map);
     json!({
         "totalRequests": total_requests,
         "totalPromptTokens": total_prompt,
@@ -363,10 +364,10 @@ fn build_usage_stats(db: &Connection, start: Option<&str>, end: Option<&str>) ->
         "byAccount": by_account,
         "byApiKey": by_api_key,
         "byEndpoint": by_endpoint,
-        "activeRequests": [],
+        "activeRequests": active,
         "recentRequests": [],
-        "errorProvider": Value::Null,
-        "pending": {}
+        "errorProvider": error_provider,
+        "pending": pending
     })
 }
 
@@ -998,22 +999,42 @@ async fn usage_request_details(
 
 // ---- /api/usage/stream ----
 
-struct OnceStream(Option<Result<Event, Infallible>>);
-
-impl Stream for OnceStream {
-    type Item = Result<Event, Infallible>;
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.0.take())
-    }
-}
-
 async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
-    let stats = {
-        let db = state.db.lock().unwrap();
-        build_usage_stats(&db, None, None)
-    };
-    let ev = Event::default().data(stats.to_string());
-    Sse::new(OnceStream(Some(Ok(ev)))).keep_alive(
+    // Upstream pushes on every pending/usage change; we push the live fields every second instead.
+    struct Ticker {
+        state: AppState,
+        interval: tokio::time::Interval,
+        first: bool,
+    }
+    impl Stream for Ticker {
+        type Item = Result<Event, Infallible>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if !self.first && self.interval.poll_tick(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let full = self.first;
+            self.first = false;
+            let data = {
+                let db = self.state.db.lock().unwrap_or_else(|e| e.into_inner());
+                if full {
+                    build_usage_stats(&db, None, None)
+                } else {
+                    let mut names: HashMap<String, String> = HashMap::new();
+                    if let Ok(mut st) = db.prepare("SELECT id, COALESCE(NULLIF(email,''), name, id) FROM providerConnections") {
+                        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                            names.extend(rows.flatten());
+                        }
+                    }
+                    let (active, pending, err) = crate::services::pending::snapshot(&names);
+                    json!({"activeRequests": active, "recentRequests": [], "errorProvider": err, "pending": pending})
+                }
+            };
+            Poll::Ready(Some(Ok(Event::default().data(data.to_string()))))
+        }
+    }
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Sse::new(Ticker { state, interval, first: true }).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(25))
             .text("ping"),
