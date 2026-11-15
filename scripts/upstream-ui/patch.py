@@ -77,3 +77,34 @@ f = "src/shared/components/Footer.js"; s = open(f).read()
 write(f, s.replace('href="https://github.com/giienew"', f'href="{REPO}"'))
 # Prompt Injection is free here: drop the PRO badge.
 sub("src/shared/components/Sidebar.js", ', color: "#C084FC", badge: "PRO" }', ', color: "#C084FC" }')
+# No Donate button in the header (and its modal is never opened).
+f = "src/shared/components/Header.js"; s = open(f).read()
+a = s.index('        <button\n          onClick={() => setDonateOpen(true)}'); b = s.index('</button>', a) + len('</button>\n')
+s = s[:a] + s[b:]
+s = s.replace('      <DonateModal isOpen={donateOpen} onClose={() => setDonateOpen(false)} />\n', '')
+assert 'setDonateOpen(true)' not in s
+write(f, s)
+# Custom color: "Reset color" returns to our default (dark + blue). Default accent is not "custom".
+f = "src/shared/components/HeaderMenu.js"; s = open(f).read()
+anchor = '              Custom color\n            </p>'
+assert anchor in s
+s = s.replace(anchor, '''              Custom color
+            </p>
+            <div className="px-4 pb-2">
+              <button
+                type="button"
+                onClick={() => {
+                  try { localStorage.setItem(ACCENT_STORAGE_KEY, "azure"); localStorage.removeItem("9rp-accent-custom"); } catch {}
+                  document.documentElement.style.removeProperty("--color-brand-base");
+                  document.documentElement.setAttribute("data-accent", "azure");
+                  setAccent("azure");
+                  setCustomHex("#3B82F6");
+                }}
+                className="w-full rounded-lg border border-border-subtle px-3 py-1.5 text-xs text-text-main transition-colors hover:bg-surface-2"
+              >
+                Reset color (default blue)
+              </button>
+            </div>''', 1)
+write(f, s)
+# Changelog: read our own merge log, served by the Rust backend from the UI dir.
+sub("src/shared/constants/config.js", 'changelogUrl: "https://raw.githubusercontent.com/giienew/9router-pro/refs/heads/master/CHANGELOG-PRO.md",', 'changelogUrl: "/CHANGELOG.md",')
