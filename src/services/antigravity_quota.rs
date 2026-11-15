@@ -13,6 +13,9 @@ fn candidates<'a>(quotas: &'a Value, model: &str) -> Vec<&'a Value> {
     match clean {
         "claude-sonnet-5-5" => keys.push("claude-sonnet-5-5-high"),
         "claude-opus-5-5" => keys.push("claude-opus-5-5-high"),
+        "gemini-4-hydrogen" => keys.push("gemini-4-hydrogen-medium"),
+        "gemini-4-carbon" => keys.push("gemini-4-carbon-medium"),
+        "gemini-4-argon" => keys.push("gemini-4-argon-high"),
         "gemini-3.8-flash" => keys.push("gemini-3.8-flash-medium"),
         "gemini-3.7-flash" => keys.push("gemini-3.7-flash-medium"),
         "gemini-3.6-flash" => keys.push("gemini-3.6-flash-medium"),
@@ -95,5 +98,17 @@ mod tests {
         assert!(blocked(id, "gemini-3.8-flash"));
         clear(id, "gemini-3.8-flash");
         assert!(!blocked(id, "gemini-3.8-flash"));
+    }
+
+    #[test]
+    fn candidates_resolve_gemini_4_aliases() {
+        let quotas = json!({
+            "gemini-4-hydrogen-medium": {"remainingPercentage": 50},
+            "gemini-4-carbon-medium": {"remainingPercentage": 60},
+            "gemini-4-argon-high": {"remainingPercentage": 70},
+        });
+        assert_eq!(candidates(&quotas, "gemini-4-hydrogen")[0]["remainingPercentage"], 50);
+        assert_eq!(candidates(&quotas, "gemini-4-carbon")[0]["remainingPercentage"], 60);
+        assert_eq!(candidates(&quotas, "gemini-4-argon")[0]["remainingPercentage"], 70);
     }
 }

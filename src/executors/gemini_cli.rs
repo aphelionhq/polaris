@@ -1,8 +1,8 @@
 use anyhow::Context;
 use serde_json::{Value, json};
 
-const GEMINI_CLI_VERSION: &str = "0.34.0";
-const GEMINI_CLI_API_CLIENT: &str = "google-genai-sdk/1.41.0 gl-node/v22.19.0";
+pub(crate) const GEMINI_CLI_VERSION: &str = "0.34.0";
+pub(crate) const GEMINI_CLI_API_CLIENT: &str = "google-genai-sdk/1.41.0 gl-node/v22.19.0";
 
 fn platform() -> &'static str {
     match std::env::consts::OS {
@@ -93,6 +93,45 @@ pub(crate) fn parse_retry_info_ms(body: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_cli_version_and_api_client_constants() {
+        assert_eq!(GEMINI_CLI_VERSION, "0.34.0");
+        assert_eq!(GEMINI_CLI_API_CLIENT, "google-genai-sdk/1.41.0 gl-node/v22.19.0");
+    }
+
+    #[test]
+    fn gemini_cli_prepare_identity_headers() {
+        let mut body = json!({"contents": []});
+        let headers = prepare("gemini-3.1-pro-preview", &mut body, true, Some(&json!({"projectId": "my-project"})));
+        assert_eq!(body["project"], "my-project");
+        assert_eq!(body["model"], "gemini-3.1-pro-preview");
+
+        let ua = headers.iter().find(|(k, _)| *k == "user-agent").unwrap().1.as_str();
+        let expected_prefix = format!("GeminiCLI/0.34.0/gemini-3.1-pro-preview ({}; {}; terminal)", platform(), arch());
+        assert_eq!(ua, expected_prefix);
+
+        let client = headers.iter().find(|(k, _)| *k == "x-goog-api-client").unwrap().1.as_str();
+        assert_eq!(client, "google-genai-sdk/1.41.0 gl-node/v22.19.0");
+
+        let accept = headers.iter().find(|(k, _)| *k == "accept").unwrap().1.as_str();
+        assert_eq!(accept, "text/event-stream");
+    }
+
+    #[test]
+    fn gemini_cli_prepare_empty_model_and_non_streaming() {
+        let mut body = json!({"contents": []});
+        let headers = prepare("", &mut body, false, None);
+        assert_eq!(body["project"], Value::Null);
+        assert_eq!(body["model"], "");
+
+        let ua = headers.iter().find(|(k, _)| *k == "user-agent").unwrap().1.as_str();
+        let expected_prefix = format!("GeminiCLI/0.34.0/unknown ({}; {}; terminal)", platform(), arch());
+        assert_eq!(ua, expected_prefix);
+
+        let accept = headers.iter().find(|(k, _)| *k == "accept").unwrap().1.as_str();
+        assert_eq!(accept, "application/json");
+    }
 
     #[test]
     fn gemini_cli_retry_info_parses_seconds() {
