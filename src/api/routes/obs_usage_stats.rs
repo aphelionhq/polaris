@@ -8,7 +8,7 @@ use std::{
 };
 
 type Bounds = (Option<String>, Option<String>);
-type Cache = HashMap<(String, Bounds), (Instant, Value)>;
+type Cache = HashMap<(String, String, Bounds), (Instant, Value)>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
 fn names(db: &Connection, sql: &str) -> HashMap<String, String> {
@@ -21,15 +21,23 @@ fn names(db: &Connection, sql: &str) -> HashMap<String, String> {
     rows.flatten().collect()
 }
 
-pub(super) fn build_usage_stats(db: &Connection, start: Option<&str>, end: Option<&str>) -> Value {
+#[path = "obs_usage_daily.rs"]
+mod daily;
+
+pub(super) fn build_usage_stats(
+    db: &Connection,
+    period: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Value {
     let conn_names = names(
         db,
-        "SELECT id, COALESCE(name,email) FROM providerConnections WHERE COALESCE(name,email) IS NOT NULL",
+        "SELECT id, COALESCE(NULLIF(name,''),NULLIF(email,''),id) FROM providerConnections",
     );
     let bounds = (start.map(str::to_owned), end.map(str::to_owned));
     // File identity prevents leaking one database's usage into another. In-memory DBs bypass cache.
     let path = db.path().unwrap_or_default().to_owned();
-    let key = (path.clone(), bounds);
+    let key = (path.clone(), period.to_owned(), bounds);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached = if path.is_empty() {
         None
@@ -41,7 +49,11 @@ pub(super) fn build_usage_stats(db: &Connection, start: Option<&str>, end: Optio
         })
     };
     let mut out = cached.unwrap_or_else(|| {
-        let value = aggregate(db, start, end, &conn_names);
+        let value = if matches!(period, "today" | "24h") {
+            aggregate(db, start, end, &conn_names)
+        } else {
+            daily::aggregate_daily(db, start, end, &conn_names)
+        };
         if !path.is_empty()
             && let Ok(value) = &value
             && let Ok(mut c) = cache.lock()
@@ -62,7 +74,30 @@ pub(super) fn build_usage_stats(db: &Connection, start: Option<&str>, end: Optio
     out["pending"] = pending;
     out["errorProvider"] = error;
     out["recentRequests"] = recent_requests(db);
+    out["last10Minutes"] = last_ten_minutes(db);
     out
+}
+
+fn last_ten_minutes(db: &Connection) -> Value {
+    let mut buckets =
+        vec![json!({"requests":0,"promptTokens":0,"completionTokens":0,"cost":0.0}); 10];
+    let result = (|| -> rusqlite::Result<()> {
+        let mut stmt = db.prepare("SELECT (unixepoch(timestamp)/60)-(unixepoch('now')/60)+9, COUNT(*), COALESCE(SUM(promptTokens),0), COALESCE(SUM(completionTokens),0), COALESCE(SUM(cost),0) FROM usageHistory WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ',(unixepoch('now')/60-9)*60,'unixepoch') AND timestamp <= strftime('%Y-%m-%dT%H:%M:%fZ','now') GROUP BY 1")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let index: i64 = row.get(0)?;
+            if let Ok(index) = usize::try_from(index)
+                && let Some(bucket) = buckets.get_mut(index)
+            {
+                *bucket = json!({"requests":row.get::<_,i64>(1)?,"promptTokens":row.get::<_,i64>(2)?,"completionTokens":row.get::<_,i64>(3)?,"cost":row.get::<_,f64>(4)?});
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(%error, "live usage minute aggregation failed");
+    }
+    json!(buckets)
 }
 
 fn empty_stats() -> Value {

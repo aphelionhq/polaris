@@ -151,6 +151,30 @@ fn period_bounds(
     }
 }
 
+fn stats_bounds(
+    db: &Connection,
+    period: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Option<(Option<String>, Option<String>)> {
+    match period {
+        "7d" | "30d" | "60d" => {
+            let days = match period { "7d" => 7, "30d" => 30, _ => 60 };
+            let cutoff = db.query_row("SELECT date('now','localtime',?1)",
+                [format!("-{} days", days - 1)], |r| r.get(0)).ok()?;
+            Some((Some(cutoff), None))
+        }
+        "custom" => Some((Some(start?.to_owned()), Some(end?.to_owned()))),
+        "today" => {
+            let cutoff = db.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','localtime','start of day','utc')",
+                [], |r| r.get(0)).ok()?;
+            Some((Some(cutoff), None))
+        }
+        _ => period_bounds(db, period, start, end),
+    }
+}
+
 #[cfg(test)]
 fn build_usage_stats_old(db: &Connection, start: Option<&str>, end: Option<&str>) -> Value {
     let mut conds = Vec::new();
@@ -411,7 +435,7 @@ async fn usage_stats(
         }
     }
     let db = state.read.get().unwrap();
-    let Some((start, end)) = period_bounds(&db, period, q.start.as_deref(), q.end.as_deref())
+    let Some((start, end)) = stats_bounds(&db, period, q.start.as_deref(), q.end.as_deref())
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -419,12 +443,11 @@ async fn usage_stats(
         );
     };
     // Rolling windows share a three-second boundary, matching the aggregate cache TTL.
-    let start = if matches!(period, "24h" | "7d" | "30d" | "60d") {
-        let days = match period { "24h" => 1, "7d" => 7, "30d" => 30, _ => 60 };
-        db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', (unixepoch('now') / 3) * 3, 'unixepoch', ?1)",
-            [format!("-{days} days")], |r| r.get::<_, String>(0)).ok().or(start)
+    let start = if period == "24h" {
+        db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', (unixepoch('now') / 3) * 3, 'unixepoch', '-1 day')",
+            [], |r| r.get::<_, String>(0)).ok().or(start)
     } else { start };
-    let stats = build_usage_stats(&db, start.as_deref(), end.as_deref());
+    let stats = build_usage_stats(&db, period, start.as_deref(), end.as_deref());
     (StatusCode::OK, Json(stats))
 }
 
@@ -1028,7 +1051,7 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
             let data = {
                 let db = self.state.read.get().unwrap_or_else(|e| e.into_inner());
                 if full {
-                    build_usage_stats(&db, None, None)
+                    build_usage_stats(&db, "all", None, None)
                 } else {
                     let mut names: HashMap<String, String> = HashMap::new();
                     if let Ok(mut st) = db.prepare("SELECT id, COALESCE(NULLIF(email,''), name, id) FROM providerConnections") {

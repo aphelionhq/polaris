@@ -28,3 +28,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #21 | `NRR-020/feat-usage-recent-requests` | feat: usage Recent Requests live | 2026-11-15 |
 | #22 | `NRR-023/perf-db-read-pool-sol` | perf: read-only sqlite pool for dashboard reads | 2026-11-15 |
 | #23 | `NRR-024/perf-usage-stats` | perf: sql-aggregated usage stats with short cache | 2026-11-15 |
+| #24 | `NRR-025/perf-usage-daily-rollup` | perf: usage stats from daily rollups like Node | 2026-11-15 |
