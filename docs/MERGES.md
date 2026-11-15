@@ -19,3 +19,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #12 | `NRR-011/feat-antigravity-gemini-latest` | feat: antigravity and gemini latest identity and catalogs | 2026-11-15 |
 | #13 | `NRR-012/fix-token-saver-prod-layout` | fix: token saver layout matches prod | 2026-11-15 |
 | #14 | `NRR-013/fix-sidebar-mac-dots` | fix: restore macOS dots in sidebar | 2026-11-15 |
+| #15 | `NRR-015/feat-decolua-theme` | feat: decolua light/dark theme, neutral icons, header search fix | 2026-11-15 |
