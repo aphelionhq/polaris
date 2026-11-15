@@ -93,6 +93,24 @@ fn upstream_error_response(status: u16, message: &str, headers: &[(String, Strin
     response
 }
 
+/// Keep the in-flight tracker entry alive until the response body is fully sent (streams included).
+fn with_pending(response: Response, guard: crate::services::pending::PendingGuard) -> Response {
+    use futures_core::Stream;
+    use std::{pin::Pin, task::{Context, Poll}};
+    struct Guarded {
+        inner: axum::body::BodyDataStream,
+        _guard: crate::services::pending::PendingGuard,
+    }
+    impl Stream for Guarded {
+        type Item = Result<axum::body::Bytes, axum::Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, Body::from_stream(Guarded { inner: body.into_data_stream(), _guard: guard }))
+}
+
 async fn peek_combo_response(response: Response) -> (Response, bool) {
     use futures_core::Stream;
     use std::{collections::VecDeque, pin::Pin, task::{Context, Poll}};
@@ -590,8 +608,10 @@ async fn handle_chat_nested(
                 },
             };
 
+            let mut pending = crate::services::pending::start(&conn_id, &target.model, &target.provider);
             match handle_chat_core(options, executor, &core_hooks).await {
                 ChatCoreResult::Success(resp) => {
+                    let resp = with_pending(resp, pending);
                     cooldowns.clear(&conn_id);
                     let resp = if targets_len > 1 && body["stream"] == true {
                         let (resp, empty) = peek_combo_response(resp).await;
@@ -640,6 +660,8 @@ async fn handle_chat_nested(
                     headers,
                     retry_after,
                 } => {
+                    pending.fail();
+                    drop(pending);
                     if status >= 500 {
                         hooks.on_error(status, &message).await;
                     }
