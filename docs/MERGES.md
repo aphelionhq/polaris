@@ -1,8 +1,8 @@
 # Merge log
 
 Every feature branch merges into `develop` as a squash commit titled `improved: #<PR number>`.
-One line per merge, appended automatically by `.github/workflows/merge_log.yml`.
+One line per merge, added in the PR itself right before it is merged (`develop` only accepts PRs).
 
 | PR | Branch | Title | Merged |
 |----|--------|-------|--------|
-| #96 | `NRR-001/docs-merge-log-flow` | docs: readme merge log and built with rust | 2026-11-15 |
+| #1 | `NRR-001/ci-merge-subject-guard` | ci: enforce improved subject and lock master | 2026-11-15 |
