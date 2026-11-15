@@ -15,3 +15,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #8 | `NRR-012/fix-token-saver-parity` | fix: token saver parity (rtk default on, real test bench) | 2026-11-15 |
 | #9 | `NRR-004/fix-upstream-providers` | fix: upstream kiro, qoder and kimi issues | 2026-11-15 |
 | #10 | `NRR-009/feat-claude-code-latest` | Claude Code latest headers/models + quota stale fallback | 2026-11-15 |
+| #11 | `NRR-010/feat-codex-latest` | Codex 0.167.1 + upstream catalog | 2026-11-15 |

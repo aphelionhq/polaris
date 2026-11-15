@@ -43,6 +43,44 @@ pub fn lookup(id_or_alias: &str) -> Option<&'static Provider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_catalog_matches_upstream_0_5_119() {
+        let provider = lookup("cx").unwrap();
+        assert_eq!(provider.id, "codex");
+        let mut actual: Vec<_> = provider.models.iter().map(|m| m.id.as_str()).collect();
+        let mut expected = vec![
+            "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-astra[1m]",
+            "gpt-6-sol", "gpt-6-sol[1m]", "gpt-6-luna", "gpt-6-luna[1m]",
+            "gpt-5.6-sol", "gpt-5.6-sol[1m]", "gpt-5.6-sol-review",
+            "gpt-5.6-terra", "gpt-5.6-terra[1m]", "gpt-5.6-terra-review",
+            "gpt-5.6-luna", "gpt-5.6-luna[1m]", "gpt-5.6-luna-review",
+            "gpt-daybreak-blue-latest", "gpt-reserve", "codex-auto-review",
+            "gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2",
+            "gpt-image-1.5", "gpt-6-sol-image", "transcribe",
+            // ponytail: kept for prod (9router-pro) parity; drop when prod drops them.
+            "gpt-5.6-sol-image", "gpt-5.6-terra-image", "gpt-5.6-luna-image",
+        ];
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+
+        for id in ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"] {
+            let model = provider.models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(model.name.as_deref(), Some(if id.ends_with("flare") {
+                "GPT Image 2.6 Flare"
+            } else {
+                "GPT Image 2.6 Sunburst"
+            }));
+            assert_eq!(model.metadata["kind"], "image");
+            assert_eq!(model.metadata["capabilities"], serde_json::json!(["text2img", "edit", "multiImage"]));
+            assert_eq!(model.metadata["params"], serde_json::json!([
+                "size", "quality", "background", "image_detail", "output_format"
+            ]));
+        }
+    }
+
     #[test]
     fn claude_catalog_includes_both_upstream_snapshots() {
         let provider = lookup("cc").unwrap();
