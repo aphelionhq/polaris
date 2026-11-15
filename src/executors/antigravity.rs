@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // Upstream ANTIGRAVITY_IDE_BASE_URL (production). The sandbox host answers the
 // Hub client with a 403 "disabled for violation of Terms of Service" block.
 const DEFAULT_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
+#[cfg(test)]
 pub(crate) const ANTIGRAVITY_VERSION: &str = "2.24.0";
 pub(crate) const ANTIGRAVITY_UA: &str = "antigravity/hub/2.24.0 darwin/arm64";
 const MAX_ANTIGRAVITY_OUTPUT_TOKENS: i64 = 64_000;

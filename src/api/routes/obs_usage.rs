@@ -17,9 +17,8 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     pin::Pin,
-    sync::{Mutex, OnceLock},
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub fn router() -> Router<AppState> {
@@ -152,7 +151,8 @@ fn period_bounds(
     }
 }
 
-fn build_usage_stats(db: &Connection, start: Option<&str>, end: Option<&str>) -> Value {
+#[cfg(test)]
+fn build_usage_stats_old(db: &Connection, start: Option<&str>, end: Option<&str>) -> Value {
     let mut conds = Vec::new();
     let mut sql_params: Vec<String> = Vec::new();
     if let Some(s) = start {
@@ -371,6 +371,10 @@ fn build_usage_stats(db: &Connection, start: Option<&str>, end: Option<&str>) ->
     })
 }
 
+#[path = "obs_usage_stats.rs"]
+mod stats;
+use stats::build_usage_stats;
+
 // ---- /api/usage/stats ----
 
 #[derive(Deserialize)]
@@ -379,8 +383,6 @@ struct PeriodQuery {
     start: Option<String>,
     end: Option<String>,
 }
-
-static STATS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
 
 async fn usage_stats(
     State(state): State<AppState>,
@@ -408,19 +410,6 @@ async fn usage_stats(
             );
         }
     }
-    let cache_key = format!(
-        "{}|{}|{}",
-        period,
-        q.start.as_deref().unwrap_or(""),
-        q.end.as_deref().unwrap_or("")
-    );
-    let cache = STATS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some((ts, data)) = guard.get(&cache_key)
-        && ts.elapsed() < Duration::from_secs(5)
-    {
-        return (StatusCode::OK, Json(data.clone()));
-    }
     let db = state.read.get().unwrap();
     let Some((start, end)) = period_bounds(&db, period, q.start.as_deref(), q.end.as_deref())
     else {
@@ -429,10 +418,13 @@ async fn usage_stats(
             Json(json!({ "error": "Invalid period" })),
         );
     };
+    // Rolling windows share a three-second boundary, matching the aggregate cache TTL.
+    let start = if matches!(period, "24h" | "7d" | "30d" | "60d") {
+        let days = match period { "24h" => 1, "7d" => 7, "30d" => 30, _ => 60 };
+        db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', (unixepoch('now') / 3) * 3, 'unixepoch', ?1)",
+            [format!("-{days} days")], |r| r.get::<_, String>(0)).ok().or(start)
+    } else { start };
     let stats = build_usage_stats(&db, start.as_deref(), end.as_deref());
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key, (Instant::now(), stats.clone()));
-    }
     (StatusCode::OK, Json(stats))
 }
 
