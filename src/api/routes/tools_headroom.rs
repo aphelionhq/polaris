@@ -207,19 +207,13 @@ async fn extras_get(Query(params): Query<HashMap<String, String>>) -> Response {
     if params.get("log").is_some_and(|v| v == "1") {
         return Json(json!({ "log": read_install_log_tail(15) })).into_response();
     }
-    let python_ok = process_supervisor::ProcessSupervisor::run_once(
-        FixedCommand::new("python3", vec!["--version".to_owned()]),
-        None,
-        None,
-        Duration::from_secs(2),
-    )
-    .await
-    .is_ok_and(|o| o.status.success());
-
+    // Upstream: { available, installed: bool, version, extras: { code, ml } }.
+    let local = local_install().await;
     Json(json!({
         "available": HEADROOM_EXTRAS,
-        "installed": [],
-        "python": if python_ok { Value::String("python3".to_owned()) } else { Value::Null },
+        "installed": local.installed,
+        "version": local.version,
+        "extras": local.extras,
     }))
     .into_response()
 }
@@ -369,13 +363,58 @@ async fn status(State(s): State<AppState>) -> Response {
     let rec = process_supervisor::global()
         .status(&s.db, HEADROOM_PROCESS_ID)
         .await;
+    // Upstream detect.js getHeadroomStatus shape: the Token Saver card reads installed/canStart/extras.
+    let local = local_install().await;
+    let local_url = is_loopback_url(&url);
     Json(json!({
+        "installed": local.installed,
+        "path": local.path,
         "running": healthy || rec.status == "running",
-        "healthy": healthy,
+        "python": local.python,
+        "localUrl": local_url,
+        "canStart": local.installed && local_url,
+        "version": local.version,
+        "extras": local.extras,
         "url": url,
         "managedPid": rec.pid,
     }))
     .into_response()
+}
+
+struct LocalInstall {
+    installed: bool,
+    path: Option<String>,
+    python: Option<String>,
+    version: Option<String>,
+    extras: Value,
+}
+
+/// Upstream getInstalledHeadroomExtras: one `pip list` answers installed, version and extras.
+async fn local_install() -> LocalInstall {
+    let none = |python: Option<String>| LocalInstall { installed: false, path: None, python, version: None, extras: json!({"code": false, "ml": false}) };
+    let pip = process_supervisor::ProcessSupervisor::run_once(
+        FixedCommand::new("python3", vec!["-m".into(), "pip".into(), "list".into(), "--format=json".into(), "--disable-pip-version-check".into()]),
+        None,
+        None,
+        Duration::from_secs(10),
+    )
+    .await;
+    let Ok(out) = pip else { return none(None) };
+    if !out.status.success() { return none(Some("python3".into())); }
+    let Ok(pkgs) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else { return none(Some("python3".into())) };
+    let names: std::collections::HashSet<String> = pkgs.iter().filter_map(|p| p["name"].as_str().map(str::to_lowercase)).collect();
+    let Some(version) = pkgs.iter().find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("headroom-ai"))).map(|p| p["version"].as_str().unwrap_or("").to_owned()) else {
+        return none(Some("python3".into()));
+    };
+    // Upstream EXTRA_MARKERS: tree-sitter grammars mean [code]; torch/transformers mean [ml].
+    let has = |m: &[&str]| m.iter().any(|x| names.contains(*x));
+    LocalInstall {
+        installed: true,
+        path: Some("headroom".into()),
+        python: Some("python3".into()),
+        version: Some(version),
+        extras: json!({"code": has(&["tree-sitter", "tree-sitter-language-pack"]), "ml": has(&["torch", "huggingface-hub"])}),
+    }
 }
 
 async fn proxy_root(State(s): State<AppState>, req: Request) -> Response {

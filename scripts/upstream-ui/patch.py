@@ -75,3 +75,5 @@ for name in sorted(os.listdir(OV)) if os.path.isdir(OV) else []:
 sub("src/shared/components/Sidebar.js", 'href="https://github.com/giienew/9router-pro#-quick-start-pro"', f'href="{REPO}#readme"')
 f = "src/shared/components/Footer.js"; s = open(f).read()
 write(f, s.replace('href="https://github.com/giienew"', f'href="{REPO}"'))
+# Prompt Injection is free here: drop the PRO badge.
+sub("src/shared/components/Sidebar.js", ', color: "#C084FC", badge: "PRO" }', ', color: "#C084FC" }')
