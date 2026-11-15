@@ -519,6 +519,26 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
         return Json(json!({ "variant": saved })).into_response();
     }
 
+    if let Some(combo) = obj.get("comboName").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let combo_exists: Option<i64> = db
+            .query_row("SELECT 1 FROM combos WHERE name = ?1", [combo], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        if combo_exists.is_none() {
+            return err(StatusCode::BAD_REQUEST, &format!("No combo named \"{combo}\""));
+        }
+        let Some(saved) = clean_entry(&body, true) else {
+            return err(StatusCode::BAD_REQUEST, "Injection needs a non-empty prompt");
+        };
+        let mut map = clean_map(read_json_kv(&db, SCOPE_INJECT, "prompts").as_ref());
+        map.insert(combo.to_owned(), saved.clone());
+        if kv_set(&db, SCOPE_INJECT, "prompts", &Value::Object(map).to_string()).is_err() {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save prompt injection");
+        }
+        return Json(json!({ "comboName": combo, "entry": saved })).into_response();
+    }
+
     let key_id = obj.get("keyId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     let model = obj.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
 
@@ -750,6 +770,43 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = serde_json::from_slice(&to_bytes(r.into_body(), 10_000).await.unwrap()).unwrap();
         assert_eq!(body["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn prompt_injection_targets_combo_name() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&db).unwrap();
+        db.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('c','fallback-combo','[]','now','now')", []).unwrap();
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
+            jwt_secret: None,
+        };
+        let app = router().with_state(state);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::put("/api/prompt-injection")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"comboName":"fallback-combo","content":"Be brief."}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        let r = app
+            .oneshot(
+                Request::get("/api/prompt-injection?preview=1&model=fallback-combo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&to_bytes(r.into_body(), 10_000).await.unwrap()).unwrap();
+        assert_eq!(body["stack"][0]["name"], "fallback-combo");
+        assert_eq!(body["stack"][0]["text"], "Be brief.");
     }
 
     #[tokio::test]

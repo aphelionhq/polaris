@@ -580,7 +580,14 @@ async fn handle_chat_nested(
                 provider_session_id: None,
                 first_response_timeout,
                 token_saver,
-                prompt_injections: hooks.prompt_injections(&member).await,
+                prompt_injections: {
+                    // Combo-name rule (giienew#2): a top-level combo can carry its own prompt, on top of its members'.
+                    let mut injections = hooks.prompt_injections(&member).await;
+                    if is_combo {
+                        injections.extend(hooks.prompt_injections(&model_str).await);
+                    }
+                    injections
+                },
             };
 
             match handle_chat_core(options, executor, &core_hooks).await {
@@ -951,7 +958,7 @@ mod tests {
             fn variant_backing<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Option<String>> { Box::pin(async { Some("openai/backing".into()) }) }
             fn settings<'a>(&'a self) -> BoxFuture<'a, Value> { Box::pin(async { json!({"comboStrategies":{"variant-combo":{"fallbackStrategy":"smart","smartPolicy":"per-turn"}}}) }) }
             fn smart_choice<'a>(&'a self, body: &'a Value) -> BoxFuture<'a, Option<Value>> { Box::pin(async move { assert!(body["questions"]["route"]["criteria"].get("custom-variant").is_some()); Some(json!({"answers":{"route":{"choice":"custom-variant","confidence":1.0}}})) }) }
-            fn prompt_injections<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Vec<Value>> { Box::pin(async move { assert_eq!(model, "custom-variant"); vec![] }) }
+            fn prompt_injections<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Vec<Value>> { Box::pin(async move { assert!(model == "custom-variant" || model == "variant-combo"); vec![] }) }
         }
         let executor = FakeExecutor::new(|req, _| { assert_eq!(req.model, "backing"); Ok(ExecutorResponse { status: 200, headers: vec![], body: ExecutorBody::Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})), url: None, response_format: None }) });
         let response = handle_chat(json!({"model":"variant-combo","messages":[{"role":"user","content":"hello"}]}), &HeaderMap::new(), Some("/v1/chat/completions"), &executor, Arc::new(Variant)).await;
