@@ -2894,12 +2894,24 @@
     "auth_type": "oauth",
     "models": [
       {
+        "id": "kimi-k3.1-pro",
+        "name": "Kimi K3.1 Pro",
+        "contextLength": 1048576
+      },
+      {
+        "id": "k3.1-pro",
+        "name": "Kimi K3.1 Pro",
+        "contextLength": 1048576
+      },
+      {
         "id": "kimi-k3",
-        "name": "Kimi K3"
+        "name": "Kimi K3",
+        "contextLength": 1048576
       },
       {
         "id": "k3",
-        "name": "Kimi K3 (Code)"
+        "name": "Kimi K3 (Code)",
+        "contextLength": 1048576
       },
       {
         "id": "kimi-for-coding",
@@ -5321,7 +5333,8 @@
         "name": "Kimi K3.1 Pro",
         "supportedFormats": [
           "openai"
-        ]
+        ],
+        "contextLength": 1048576
       },
       {
         "id": "deepseek-v4-pro",

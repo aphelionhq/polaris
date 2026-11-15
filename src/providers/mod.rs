@@ -76,4 +76,13 @@ mod tests {
         }
         assert_eq!(lookup("cmc").unwrap().id, "commandcode");
     }
+
+    #[test]
+    fn kimi_k3_1_pro_has_1m_context_window() {
+        let kimi = lookup("kimi").unwrap();
+        let k3_1 = kimi.models.iter().find(|m| m.id == "k3.1-pro").unwrap();
+        assert_eq!(k3_1.metadata.get("contextLength").unwrap(), 1048576);
+        let kimi_k3_1 = kimi.models.iter().find(|m| m.id == "kimi-k3.1-pro").unwrap();
+        assert_eq!(kimi_k3_1.metadata.get("contextLength").unwrap(), 1048576);
+    }
 }

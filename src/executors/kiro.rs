@@ -98,15 +98,35 @@ pub fn ordered_base_urls(base_override: Option<&str>, psd: Option<&Value>) -> Ve
     out
 }
 
+pub const KIRO_IDE_VERSION: &str = "1.4.154";
+pub const KIRO_SDK_VERSION: &str = "1.0.0";
+pub const KIRO_AGENT_OS: &str = "windows";
+pub const KIRO_AGENT_OS_VERSION: &str = "10.0.26200";
+pub const KIRO_NODE_VERSION: &str = "22.21.1";
+
 pub fn build_headers(request: &super::ExecutorRequest, url: &str) -> Vec<(String, String)> {
+    let psd = request.provider_specific_data.as_ref();
+    let seed = psd
+        .and_then(|v| v.get("clientId").and_then(Value::as_str))
+        .or_else(|| psd.and_then(|v| v.get("refreshToken").and_then(Value::as_str)))
+        .or_else(|| psd.and_then(|v| v.get("profileArn").and_then(Value::as_str)))
+        .or_else(|| request.api_key.as_deref())
+        .or_else(|| request.access_token.as_deref())
+        .unwrap_or("kiro-anonymous");
+    let machine_id = {
+        let hash = ring::digest::digest(&ring::digest::SHA256, seed.as_bytes());
+        hash.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let user_agent = format!(
+        "aws-sdk-js/{KIRO_SDK_VERSION} ua/2.1 os/{KIRO_AGENT_OS}#{KIRO_AGENT_OS_VERSION} lang/js md/nodejs#{KIRO_NODE_VERSION} api/codewhispererstreaming#{KIRO_SDK_VERSION} m/E KiroIDE-{KIRO_IDE_VERSION}-{machine_id}"
+    );
+    let x_amz_user_agent = format!("aws-sdk-js/{KIRO_SDK_VERSION} KiroIDE-{KIRO_IDE_VERSION}-{machine_id}");
+
     let mut headers = vec![
         ("Content-Type".into(), "application/json".into()),
         ("Accept".into(), "application/vnd.amazon.eventstream".into()),
-        ("User-Agent".into(), "AWS-SDK-JS/3.0.0 kiro-ide/1.0.0".into()),
-        (
-            "X-Amz-User-Agent".into(),
-            "aws-sdk-js/3.0.0 kiro-ide/1.0.0".into(),
-        ),
+        ("User-Agent".into(), user_agent),
+        ("X-Amz-User-Agent".into(), x_amz_user_agent),
         ("Amz-Sdk-Request".into(), "attempt=1; max=3".into()),
         ("Amz-Sdk-Invocation-Id".into(), random_uuid()),
     ];
@@ -1294,6 +1314,12 @@ mod tests {
         assert!(cw_headers
             .iter()
             .any(|(k, v)| k == "TokenType" && v == "API_KEY"));
+        assert!(cw_headers
+            .iter()
+            .any(|(k, v)| k == "User-Agent" && v.contains("KiroIDE-1.4.154-")));
+        assert!(cw_headers
+            .iter()
+            .any(|(k, v)| k == "X-Amz-User-Agent" && v.contains("KiroIDE-1.4.154-")));
         assert!(cw_headers
             .iter()
             .any(|(k, v)| k == "Authorization" && v == "Bearer tok-123"));

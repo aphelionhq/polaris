@@ -104,6 +104,7 @@ pub static MODEL_PRICING: &[(&str, Price)] = &[
     ("qwen3-coder-flash", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
     ("kimi-k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0) }),
     ("kimi-k3.1-pro", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.0) }),
+    ("k3.1-pro", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.0) }),
     ("k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0) }),
     ("kimi-k2.7-code", Price { input: 0.95, output: 4.0, cached: Some(0.19), reasoning: Some(4.0), cache_creation: Some(0.95) }),
     ("kimi-k2.7-code-highspeed", Price { input: 1.9, output: 8.0, cached: Some(0.38), reasoning: Some(8.0), cache_creation: Some(1.9) }),

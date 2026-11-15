@@ -238,6 +238,11 @@ fn kiro_requests_conversation_canonicalization_and_streams() {
         ]
     });
     let kiro_from_claude = claude_to_kiro_request("claude-sonnet-4", &claude_body, true, None);
+    assert_eq!(kiro_from_claude["profileArn"], "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX");
+    let kiro_social = claude_to_kiro_request("claude-sonnet-4", &claude_body, true, Some(&json!({"authMethod": "google"})));
+    assert_eq!(kiro_social["profileArn"], "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK");
+    let kiro_api_key = claude_to_kiro_request("claude-sonnet-4", &claude_body, true, Some(&json!({"authMethod": "api_key"})));
+    assert!(kiro_api_key.get("profileArn").is_none());
     let hist = kiro_from_claude["conversationState"]["history"].as_array().unwrap();
     assert_eq!(hist.len(), 2);
     assert!(hist[0]["userInputMessage"]["content"].as_str().unwrap().contains("<thinking_mode>enabled</thinking_mode>"));
