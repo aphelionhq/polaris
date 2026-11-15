@@ -23,3 +23,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #16 | `NRR-014/fix-oauth-start-flows` | fix: oauth start flows, identity and google params | 2026-11-15 |
 | #17 | `NRR-016/fix-conn-search-empty` | fix: provider search box survives empty results | 2026-11-15 |
 | #18 | `NRR-017/fix-model-test-via-router` | fix: model Test pings through the router like Node | 2026-11-15 |
+| #19 | `NRR-018/fix-upstream-model-id` | fix: antigravity sends upstream model id like Node | 2026-11-15 |
