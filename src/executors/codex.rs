@@ -3,6 +3,8 @@ const CODEX_DEFAULT_INSTRUCTIONS: &str = include_str!("codex_default_instruction
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+const CODEX_CLI_VERSION: &str = "0.167.1";
+
 const RESPONSES_API_ALLOWLIST: &[&str] = &[
     "model",
     "input",
@@ -236,8 +238,8 @@ pub fn prepare(
     let mut headers = vec![
         ("originator", "codex_cli_rs".to_string()),
         ("session_id", session),
-        ("user-agent", "codex_cli_rs/0.159.0".to_string()),
-        ("version", "0.159.0".to_string()),
+        ("user-agent", format!("codex_cli_rs/{CODEX_CLI_VERSION}")),
+        ("version", CODEX_CLI_VERSION.to_string()),
         ("accept-language", "*".to_string()),
         ("sec-fetch-mode", "cors".to_string()),
     ];
@@ -257,6 +259,25 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_identity_matches_upstream_for_standard_and_lite_requests() {
+        for model in ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra"] {
+            let mut body = json!({"model": model, "input": []});
+            let headers = prepare(&mut body, None).unwrap();
+            for (key, expected) in [
+                ("originator", "codex_cli_rs"),
+                ("version", "0.167.1"),
+                ("user-agent", "codex_cli_rs/0.167.1"),
+            ] {
+                let values: Vec<_> = headers.iter()
+                    .filter(|(name, _)| *name == key)
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                assert_eq!(values, [expected], "{model}: {key}");
+            }
+        }
+    }
 
     #[test]
     fn sol_uses_ordinary_responses_to_avoid_lite_argument_corruption() {
@@ -281,7 +302,7 @@ mod tests {
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert!(headers.iter().any(|(k,v)| *k == "session_id" && body["prompt_cache_key"] == *v));
         assert!(headers.iter().any(|(k,v)| *k == "x-openai-internal-codex-responses-lite" && v == "true"));
-        assert!(headers.iter().any(|(k,v)| *k == "user-agent" && v == "codex_cli_rs/0.159.0"));
+        assert!(headers.iter().any(|(k,v)| *k == "user-agent" && v == "codex_cli_rs/0.167.1"));
     }
 
     #[test]
