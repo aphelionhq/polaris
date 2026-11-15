@@ -87,6 +87,9 @@ pub fn classify_with_retry_after(
         }
         return Verdict::Backoff;
     }
+    if status == 403 && (lower.contains("105") || lower.contains("login expired")) {
+        return Verdict::Fixed(Duration::from_secs(1800));
+    }
     match status {
         401..=404 => Verdict::Fixed(LONG_COOLDOWN),
         _ => Verdict::Fixed(TRANSIENT_COOLDOWN),

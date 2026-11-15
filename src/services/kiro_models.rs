@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const KIRO_VERSION: &str = "0.10.32";
+pub const KIRO_VERSION: &str = "1.4.154";
 const KIRO_SDK_VERSION: &str = "1.0.0";
 
 fn cache() -> &'static Mutex<HashMap<String, (Instant, Vec<Value>)>> {
@@ -227,7 +227,7 @@ mod tests {
         let seen = handle.await.unwrap();
         assert!(seen[0].contains("Bearer stale"));
         assert!(seen[1].contains("Bearer fresh"));
-        assert!(seen[1].contains("KiroIDE-0.10.32-"));
+        assert!(seen[1].contains("KiroIDE-1.4.154-"));
         let again = resolve_kiro_models_at(&client, &url, "stale", "seed-kiro-test", None).await;
         assert_eq!(again.unwrap(), models);
     }

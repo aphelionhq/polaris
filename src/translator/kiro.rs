@@ -18,6 +18,40 @@ pub const KIRO_TOOL_RESULTS_PLACEHOLDER: &str = "Tool results provided.";
 pub const KIRO_EMPTY_USER_PLACEHOLDER: &str = "continue";
 pub const DEFAULT_KIRO_ORIGIN: &str = "AI_EDITOR";
 pub const KIRO_MAX_REASONING_EFFORT: &str = "high";
+pub const KIRO_DEFAULT_BUILDER_ID_PROFILE_ARN: &str =
+    "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
+pub const KIRO_DEFAULT_SOCIAL_PROFILE_ARN: &str =
+    "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK";
+
+pub fn resolve_default_profile_arn(auth_method: &str) -> &'static str {
+    match auth_method {
+        "google" | "github" => KIRO_DEFAULT_SOCIAL_PROFILE_ARN,
+        "api_key" | "idc" | "external_idp" => "",
+        _ => KIRO_DEFAULT_BUILDER_ID_PROFILE_ARN,
+    }
+}
+
+pub fn resolve_kiro_profile_arn(credentials: Option<&Value>) -> String {
+    let auth_method = credentials
+        .and_then(|c| {
+            c.get("authMethod")
+                .or_else(|| c.get("providerSpecificData").and_then(|p| p.get("authMethod")))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let explicit = credentials
+        .and_then(|c| {
+            c.get("profileArn")
+                .or_else(|| c.get("providerSpecificData").and_then(|p| p.get("profileArn")))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !explicit.is_empty() {
+        explicit.to_string()
+    } else {
+        resolve_default_profile_arn(auth_method).to_string()
+    }
+}
 
 pub fn get_kiro_origin(credentials: Option<&Value>) -> &'static str {
     let method = credentials
@@ -760,13 +794,7 @@ pub fn claude_to_kiro_request(
     credentials: Option<&Value>,
 ) -> Value {
     let origin = get_kiro_origin(credentials);
-    let profile_arn = credentials
-        .and_then(|c| {
-            c.get("profileArn")
-                .or_else(|| c.get("providerSpecificData").and_then(|p| p.get("profileArn")))
-        })
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let profile_arn = resolve_kiro_profile_arn(credentials);
 
     let mut sys_prompt = match body.get("system") {
         Some(Value::String(s)) => s.clone(),
@@ -971,13 +999,7 @@ pub fn openai_to_kiro_request(
     credentials: Option<&Value>,
 ) -> Value {
     let origin = get_kiro_origin(credentials);
-    let profile_arn = credentials
-        .and_then(|c| {
-            c.get("profileArn")
-                .or_else(|| c.get("providerSpecificData").and_then(|p| p.get("profileArn")))
-        })
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let profile_arn = resolve_kiro_profile_arn(credentials);
 
     let messages = body
         .get("messages")

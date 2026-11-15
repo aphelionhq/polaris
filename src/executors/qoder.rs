@@ -597,7 +597,8 @@ fn static_model_config(key: &str) -> Value {
         "display_name": display_name,
         "is_vl": true,
         "is_reasoning": is_reasoning,
-        "max_input_tokens": 180000
+        "max_input_tokens": 180000,
+        "context_config": ["200K", "400K", "1M"]
     })
 }
 
@@ -608,7 +609,7 @@ pub fn build_qoder_request_body(
     custom_model_config: Option<&Value>,
 ) -> Value {
     let qoder_key = model.strip_prefix("qoder/").unwrap_or(model);
-    let model_config = custom_model_config
+    let mut model_config = custom_model_config
         .cloned()
         .unwrap_or_else(|| static_model_config(qoder_key));
     let raw_msgs = body
@@ -617,6 +618,20 @@ pub fn build_qoder_request_body(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let (messages, system_text) = normalize_messages(raw_msgs);
+    let has_image = messages.iter().any(|m| {
+        m.get("content").and_then(Value::as_array).is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image_url"))
+        })
+    });
+    if let Some(obj) = model_config.as_object_mut() {
+        if has_image {
+            obj.insert("source".to_string(), json!("system"));
+        } else {
+            obj.remove("source");
+        }
+    }
     let tools = body
         .get("tools")
         .and_then(Value::as_array)
@@ -909,28 +924,56 @@ impl Decoder {
     }
 }
 
-pub async fn execute(
+pub fn is_login_expired(status: u16, inner: &str) -> bool {
+    if status == 401 {
+        return true;
+    }
+    if status == 403 {
+        if let Ok(v) = serde_json::from_str::<Value>(inner) {
+            if let Some(err) = v.get("error").and_then(Value::as_object) {
+                if let Some(msg) = err.get("message").and_then(Value::as_str) {
+                    if let Ok(parsed_msg) = serde_json::from_str::<Value>(msg) {
+                        if parsed_msg.get("code").and_then(Value::as_str) == Some("105") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some(code) = v.get("code") {
+                let s = code
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| code.as_i64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                if s == "105" {
+                    return true;
+                }
+            }
+        }
+        return inner.to_ascii_lowercase().contains("login expired");
+    }
+    false
+}
+
+fn rebuild_response(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    bytes: Vec<u8>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut rebuilt = axum::http::Response::builder().status(status);
+    for (name, value) in headers {
+        rebuilt = rebuilt.header(name, value);
+    }
+    Ok(reqwest::Response::from(rebuilt.body(reqwest::Body::from(bytes))?))
+}
+
+async fn execute_attempt(
     client: &reqwest::Client,
     request: &super::ExecutorRequest,
+    auth_token: &str,
+    user_id: &str,
+    machine_id: &str,
 ) -> anyhow::Result<reqwest::Response> {
-    let auth_token = request
-        .access_token
-        .as_deref()
-        .or(request.api_key.as_deref())
-        .context("qoder credential is missing accessToken")?;
-    let psd = request.provider_specific_data.as_ref();
-    let user_id = psd
-        .and_then(|d| d.get("userId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .context("qoder credential is missing userId")?;
-    let machine_id = psd
-        .and_then(|d| d.get("machineId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| derive_machine_id(user_id));
-
     let base = match request.base_url.as_deref() {
         Some(b) => b.trim_end_matches('/'),
         None if request.provider == "qoder-cn" => QODER_CHAT_BASE_CN,
@@ -951,8 +994,8 @@ pub async fn execute(
         .model
         .strip_prefix("qoder/")
         .unwrap_or(&request.model);
-    let credentials = json!({"accessToken": auth_token, "provider": request.provider, "providerSpecificData": psd});
-    let relay = psd.and_then(|d| d["vercelRelayUrl"].as_str()).is_some_and(|s| !s.trim().is_empty());
+    let credentials = json!({"accessToken": auth_token, "provider": request.provider, "providerSpecificData": request.provider_specific_data});
+    let relay = request.provider_specific_data.as_ref().and_then(|d| d["vercelRelayUrl"].as_str()).is_some_and(|s| !s.trim().is_empty());
     let custom = if request.base_url.is_none() && !relay {
         match crate::services::qoder_models::get_qoder_model_config(&credentials, qoder_key, false).await {
             Some(config) => Some(config),
@@ -961,7 +1004,7 @@ pub async fn execute(
     } else {
         None
     };
-    let custom_cfg = custom.as_ref().or_else(|| psd.and_then(|d| d.get("modelConfig")));
+    let custom_cfg = custom.as_ref().or_else(|| request.provider_specific_data.as_ref().and_then(|d| d.get("modelConfig")));
     let payload = build_qoder_request_body(qoder_key, &request.body, user_id, custom_cfg);
     let model_source = payload
         .pointer("/model_config/source")
@@ -977,7 +1020,7 @@ pub async fn execute(
         auth_token,
         "",
         "",
-        &machine_id,
+        machine_id,
     );
 
     let mut builder = client
@@ -993,6 +1036,78 @@ pub async fn execute(
         builder = builder.header(k, v);
     }
     super::send_request(client, builder.build()?, request.provider_specific_data.as_ref()).await
+}
+
+async fn resolve_auth(
+    client: &reqwest::Client,
+    request: &super::ExecutorRequest,
+    raw_auth: &str,
+    is_pat: bool,
+    region: &str,
+) -> (String, Option<String>) {
+    if is_pat {
+        let creds_val = json!({
+            "apiKey": raw_auth,
+            "provider": request.provider,
+            "providerSpecificData": request.provider_specific_data
+        });
+        let resolved = crate::services::qoder_models::resolve_qoder_credentials_with_client(
+            &creds_val,
+            region,
+            if region == "cn" { "https://openapi.qoder.com.cn" } else { "https://openapi.qoder.sh" },
+            client,
+        ).await.ok();
+        let token = resolved.as_ref().and_then(|c| c["accessToken"].as_str()).unwrap_or(raw_auth).to_string();
+        let uid = resolved.as_ref().and_then(|c| c["providerSpecificData"]["userId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        (token, uid)
+    } else {
+        (raw_auth.to_string(), None)
+    }
+}
+
+pub async fn execute(
+    client: &reqwest::Client,
+    request: &super::ExecutorRequest,
+) -> anyhow::Result<reqwest::Response> {
+    let raw_auth = request
+        .access_token
+        .as_deref()
+        .or(request.api_key.as_deref())
+        .context("qoder credential is missing accessToken")?;
+    let is_pat = crate::services::qoder_models::is_qoder_pat(raw_auth);
+    let region = crate::services::qoder_models::qoder_region_of(Some(&request.provider));
+
+    let (mut auth_token, resolved_uid) = resolve_auth(client, request, raw_auth, is_pat, region).await;
+    let psd = request.provider_specific_data.as_ref();
+    let mut user_id = resolved_uid
+        .or_else(|| psd.and_then(|d| d.get("userId")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+        .context("qoder credential is missing userId")?;
+    let mut machine_id = psd
+        .and_then(|d| d.get("machineId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_machine_id(&user_id));
+
+    let response = execute_attempt(client, request, &auth_token, &user_id, &machine_id).await?;
+    let status = response.status();
+    if is_pat && matches!(status.as_u16(), 401 | 403) {
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?;
+        let text = String::from_utf8_lossy(&bytes);
+        if is_login_expired(status.as_u16(), &text) {
+            crate::services::qoder_models::invalidate_qoder_job_token(raw_auth, region);
+            let (fresh_token, fresh_uid) = resolve_auth(client, request, raw_auth, is_pat, region).await;
+            auth_token = fresh_token;
+            if let Some(uid) = fresh_uid {
+                user_id = uid;
+                machine_id = derive_machine_id(&user_id);
+            }
+            return execute_attempt(client, request, &auth_token, &user_id, &machine_id).await;
+        }
+        return rebuild_response(status.as_u16(), &headers, bytes.to_vec());
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1034,5 +1149,45 @@ mod tests {
         assert!(out.contains("\"content\":\"Hi\""));
         assert!(out.contains("\"prompt_tokens\":10"));
         assert!(out.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn vision_gate_preserves_source_for_images_and_drops_for_text() {
+        let text_body = json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let req_text = build_qoder_request_body("auto", &text_body, "user-1", None);
+        assert!(req_text["model_config"].get("source").is_none());
+
+        let img_body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]
+            }]
+        });
+        let req_img = build_qoder_request_body("auto", &img_body, "user-1", None);
+        assert_eq!(req_img["model_config"]["source"], "system");
+    }
+
+    #[test]
+    fn detects_login_expired_rejections() {
+        assert!(is_login_expired(401, "unauthorized"));
+        assert!(is_login_expired(
+            403,
+            r#"{"error":{"message":"{\"code\":\"105\",\"message\":\"Login expired\"}","code":403}}"#
+        ));
+        assert!(is_login_expired(
+            403,
+            r#"{"code":"105","message":"Login expired"}"#
+        ));
+        assert!(is_login_expired(403, "something Login expired here"));
+        assert!(!is_login_expired(
+            403,
+            r#"{"code":"110","message":"Billing daily count exceeded"}"#
+        ));
+        assert!(!is_login_expired(200, "ok"));
     }
 }

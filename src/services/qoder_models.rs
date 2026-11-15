@@ -15,6 +15,7 @@ const QODER_CLIENT_TYPE: &str = "5";
 #[derive(Clone, Debug)]
 struct PatJobEntry {
     access_token: String,
+    job_refresh_token: Option<String>,
     user_id: String,
     expires_at_ms: u128,
 }
@@ -78,6 +79,69 @@ pub fn qoder_inference_base(credentials: &Value, region: &str) -> &'static str {
     }
 }
 
+pub fn parse_tier_token_count(val: &Value) -> u64 {
+    match val {
+        Value::Number(n) => n.as_u64().unwrap_or(0),
+        Value::String(s) => {
+            let s = s.trim();
+            if let Some(num_str) = s.strip_suffix(['k', 'K']) {
+                num_str
+                    .trim()
+                    .parse::<f64>()
+                    .map(|n| (n * 1_000.0) as u64)
+                    .unwrap_or(0)
+            } else if let Some(num_str) = s.strip_suffix(['m', 'M']) {
+                num_str
+                    .trim()
+                    .parse::<f64>()
+                    .map(|n| (n * 1_000_000.0) as u64)
+                    .unwrap_or(0)
+            } else {
+                s.parse::<u64>().unwrap_or(0)
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub fn widest_qoder_context_window(model_config: &Value) -> u64 {
+    let mut widest = 0u64;
+    let list = model_config
+        .get("context_config")
+        .or_else(|| model_config.get("contextConfig"))
+        .and_then(Value::as_array);
+    if let Some(arr) = list {
+        for entry in arr {
+            let count = if entry.is_string() || entry.is_number() {
+                parse_tier_token_count(entry)
+            } else if entry.is_object() {
+                entry
+                    .get("tokenCount")
+                    .or_else(|| entry.get("token_count"))
+                    .or_else(|| entry.get("max_input_tokens"))
+                    .or_else(|| entry.get("maxInputTokens"))
+                    .or_else(|| entry.get("contextLength"))
+                    .or_else(|| entry.get("context_length"))
+                    .or_else(|| entry.get("name"))
+                    .or_else(|| entry.get("label"))
+                    .map(parse_tier_token_count)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if count > widest {
+                widest = count;
+            }
+        }
+    }
+    let selected = model_config
+        .get("max_input_tokens")
+        .or_else(|| model_config.get("maxInputTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    widest.max(selected)
+}
+
 fn cache_key(credentials: &Value) -> String {
     let psd = credentials
         .get("providerSpecificData")
@@ -108,11 +172,32 @@ fn cache_key(credentials: &Value) -> String {
         .collect()
 }
 
+fn parse_job_token_response(data: &Value) -> Result<(String, Option<String>, u128), String> {
+    let token = data
+        .get("token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "qoder PAT exchange returned no job token".to_string())?
+        .to_string();
+    let refresh_token = data
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut expires_at = now_ms() + PAT_DEFAULT_TTL_MS;
+    if let Some(secs) = data.get("expires_in").and_then(|v| v.as_u64()) {
+        if secs > 0 {
+            expires_at = now_ms() + (secs as u128);
+        }
+    }
+    Ok((token, refresh_token, expires_at))
+}
+
 async fn exchange_job_token_with_base(
     pat: &str,
     openapi_base: &str,
     client: &reqwest::Client,
-) -> Result<(String, u128), String> {
+) -> Result<(String, Option<String>, u128), String> {
     let url = format!(
         "{}/api/v1/jobToken/exchange",
         openapi_base.trim_end_matches('/')
@@ -138,19 +223,49 @@ async fn exchange_job_token_with_base(
     }
     let bytes = res.bytes().await.map_err(|e| e.to_string())?;
     let data: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let token = data
-        .get("token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "qoder PAT exchange returned no job token".to_string())?
-        .to_string();
-    let mut expires_at = now_ms() + PAT_DEFAULT_TTL_MS;
-    if let Some(secs) = data.get("expires_in").and_then(|v| v.as_u64()) {
-        if secs > 0 {
-            expires_at = now_ms() + (secs as u128);
-        }
+    parse_job_token_response(&data)
+}
+
+async fn refresh_job_token_with_base(
+    job_token: &str,
+    job_refresh_token: &str,
+    openapi_base: &str,
+    client: &reqwest::Client,
+) -> Result<(String, Option<String>, u128), String> {
+    let url = format!(
+        "{}/api/v1/jobToken/refresh",
+        openapi_base.trim_end_matches('/')
+    );
+    let mut req = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("User-Agent", "qodercli/1.0.0")
+        .header("Cosy-Version", QODER_IDE_VERSION)
+        .header("Cosy-ClientType", QODER_CLIENT_TYPE);
+    if !job_token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {job_token}"));
     }
-    Ok((token, expires_at))
+    let res = req
+        .body(json!({ "refresh_token": job_refresh_token }).to_string())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("qoder jobToken refresh failed: {}", res.status()));
+    }
+    let bytes = res.bytes().await.map_err(|e| e.to_string())?;
+    let data: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    parse_job_token_response(&data)
+}
+
+pub fn invalidate_qoder_job_token(raw_pat: &str, region: &str) {
+    let key = format!("{region}:{raw_pat}");
+    let mut guard = PAT_JOB_CACHE.lock().unwrap();
+    if let Some(entry) = guard.get_mut(&key) {
+        entry.access_token.clear();
+        entry.expires_at_ms = 0;
+    }
 }
 
 async fn fetch_user_id_with_base(
@@ -224,19 +339,37 @@ pub async fn resolve_qoder_credentials_with_client(
     let key = format!("{region}:{raw}");
     let cached = {
         let guard = PAT_JOB_CACHE.lock().unwrap();
-        guard
-            .get(&key)
-            .filter(|e| e.expires_at_ms > now_ms() + PAT_REFRESH_BUFFER_MS)
-            .cloned()
+        guard.get(&key).cloned()
     };
-    let resolved = if let Some(entry) = cached {
-        entry
+    let resolved = if let Some(ref entry) = cached
+        && !entry.access_token.is_empty()
+        && entry.expires_at_ms > now_ms() + PAT_REFRESH_BUFFER_MS
+    {
+        entry.clone()
     } else {
-        let (job_token, expires_at_ms) =
-            exchange_job_token_with_base(raw, openapi_base, client).await?;
-        let user_id = fetch_user_id_with_base(&job_token, openapi_base, client).await;
+        let refreshed = if let Some(ref entry) = cached
+            && let Some(ref jrt) = entry.job_refresh_token
+        {
+            refresh_job_token_with_base(&entry.access_token, jrt, openapi_base, client)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let (job_token, job_refresh_token, expires_at_ms) = match refreshed {
+            Some(tokens) => tokens,
+            None => exchange_job_token_with_base(raw, openapi_base, client).await?,
+        };
+        let user_id = if let Some(ref entry) = cached
+            && !entry.user_id.is_empty()
+        {
+            entry.user_id.clone()
+        } else {
+            fetch_user_id_with_base(&job_token, openapi_base, client).await
+        };
         let entry = PatJobEntry {
             access_token: job_token,
+            job_refresh_token,
             user_id,
             expires_at_ms,
         };
@@ -345,11 +478,8 @@ async fn fetch_qoder_catalog_raw(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(key);
-        let ctx = obj
-            .get("max_input_tokens")
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n > 0)
-            .unwrap_or(131_072);
+        let widest = widest_qoder_context_window(entry);
+        let ctx = if widest > 0 { widest } else { 131_072 };
         models.push(json!({
             "id": key,
             "name": display,
@@ -484,6 +614,29 @@ pub fn routable_qoder_models(models: &[Value], raw_configs: &[(String, Value)]) 
 mod tests {
     use super::*;
     #[test]
+    fn parses_and_finds_widest_qoder_context_window() {
+        assert_eq!(parse_tier_token_count(&json!("200K")), 200_000);
+        assert_eq!(parse_tier_token_count(&json!("1M")), 1_000_000);
+        assert_eq!(parse_tier_token_count(&json!(131072)), 131_072);
+
+        let config = json!({
+            "key": "dmodel",
+            "max_input_tokens": 180000,
+            "context_config": ["200K", "400K", "1M"]
+        });
+        assert_eq!(widest_qoder_context_window(&config), 1_000_000);
+
+        let config_obj = json!({
+            "key": "dmodel",
+            "context_config": [
+                { "name": "200K", "tokenCount": 200000 },
+                { "name": "1M", "tokenCount": 1000000 }
+            ]
+        });
+        assert_eq!(widest_qoder_context_window(&config_obj), 1_000_000);
+    }
+
+    #[test]
     fn preserves_static_and_hidden_models() {
         let out = routable_qoder_models(
             &[json!({"id":"smodel","name":"Live"})],
@@ -565,5 +718,74 @@ mod tests {
                 .iter()
                 .any(|m| m["id"] == "hidden-model" && m["hidden"] == true)
         );
+    }
+
+    #[tokio::test]
+    async fn pat_rotation_and_invalidation() {
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        PAT_JOB_CACHE.lock().unwrap().clear();
+        let exchange_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+
+        let ex_calls = exchange_calls.clone();
+        let rf_calls = refresh_calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/jobToken/exchange",
+                post(move || {
+                    let c = ex_calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        axum::Json(json!({
+                            "token": format!("jt-{c}"),
+                            "refresh_token": format!("jrt-{c}"),
+                            "expires_in": 3600
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/jobToken/refresh",
+                post(move || {
+                    let c = rf_calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        axum::Json(json!({
+                            "token": format!("jt-refreshed-{c}"),
+                            "refresh_token": format!("jrt-refreshed-{c}"),
+                            "expires_in": 3600
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/userinfo",
+                get(|| async { axum::Json(json!({ "id": "user-rot" })) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let creds = json!({ "apiKey": "pt-rot-test", "provider": "qoder" });
+
+        let res1 = resolve_qoder_credentials_with_base(&creds, "intl", &base).await.unwrap();
+        assert_eq!(res1["accessToken"], "jt-0");
+        assert_eq!(exchange_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+
+        invalidate_qoder_job_token("pt-rot-test", "intl");
+
+        let res2 = resolve_qoder_credentials_with_base(&creds, "intl", &base).await.unwrap();
+        assert_eq!(res2["accessToken"], "jt-refreshed-0");
+        assert_eq!(exchange_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     }
 }

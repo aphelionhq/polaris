@@ -13,3 +13,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #6 | `NRR-007/fix-headroom-status-shape` | fix: token saver headroom status parity and no pro badge | 2026-11-15 |
 | #7 | `NRR-008/feat-ui-remove-donate` | feat(ui): no donate, reset color, own changelog | 2026-11-15 |
 | #8 | `NRR-012/fix-token-saver-parity` | fix: token saver parity (rtk default on, real test bench) | 2026-11-15 |
+| #9 | `NRR-004/fix-upstream-providers` | fix: upstream kiro, qoder and kimi issues | 2026-11-15 |

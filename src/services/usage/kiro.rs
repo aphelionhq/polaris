@@ -24,7 +24,21 @@ pub async fn get_usage(
     for attempt in 0..3 {
         let name = ["codewhisperer-get", "codewhisperer-post", "q-get"][attempt];
         let builder = match attempt {
-            0 => client.get(format!("{cw}/getUsageLimits?isEmailRequired=true&origin=AI_EDITOR&resourceType=AGENTIC_REQUEST")).header("x-amz-user-agent", "aws-sdk-js/1.0.0 KiroIDE").header("user-agent", "aws-sdk-js/1.0.0 KiroIDE"),
+            0 => {
+                let seed = data
+                    .get("clientId")
+                    .or_else(|| data.get("refreshToken"))
+                    .or_else(|| data.get("profileArn"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("kiro-anonymous");
+                let machine = {
+                    let hash = ring::digest::digest(&ring::digest::SHA256, seed.as_bytes());
+                    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>()
+                };
+                let ua = format!("aws-sdk-js/1.0.0 ua/2.1 os/windows#10.0.26200 lang/js md/nodejs#22.21.1 api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.4.154-{machine}");
+                let x_amz_ua = format!("aws-sdk-js/1.0.0 KiroIDE-1.4.154-{machine}");
+                client.get(format!("{cw}/getUsageLimits?isEmailRequired=true&origin=AI_EDITOR&resourceType=AGENTIC_REQUEST")).header("x-amz-user-agent", x_amz_ua).header("user-agent", ua)
+            },
             1 => {
                 let mut body = json!({"origin":"AI_EDITOR","resourceType":"AGENTIC_REQUEST"});
                 if !profile.is_empty() { body["profileArn"] = json!(profile); }
