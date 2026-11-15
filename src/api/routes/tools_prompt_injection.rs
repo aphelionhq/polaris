@@ -718,11 +718,7 @@ mod tests {
     fn test_app() -> Router {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         router().with_state(state)
     }
 
@@ -777,11 +773,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
         db.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('c','fallback-combo','[]','now','now')", []).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let app = router().with_state(state);
 
         let r = app

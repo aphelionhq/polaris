@@ -101,7 +101,7 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
         return no_store_json(StatusCode::OK, guard.1.clone());
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let db_ok = db.query_row("SELECT 1", [], |_| Ok(())).is_ok();
 
     let since_7d: String = db
@@ -527,11 +527,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let state = AppState {
-            db: Arc::clone(&db),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         (router().with_state(state), db)
     }
 

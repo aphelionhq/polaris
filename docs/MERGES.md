@@ -26,3 +26,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #19 | `NRR-018/fix-upstream-model-id` | fix: antigravity sends upstream model id like Node | 2026-11-15 |
 | #20 | `NRR-019/feat-usage-live-active` | feat: usage page live in-flight requests | 2026-11-15 |
 | #21 | `NRR-020/feat-usage-recent-requests` | feat: usage Recent Requests live | 2026-11-15 |
+| #22 | `NRR-023/perf-db-read-pool-sol` | perf: read-only sqlite pool for dashboard reads | 2026-11-15 |

@@ -418,11 +418,7 @@ mod tests {
     fn test_app() -> Router {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         router().with_state(state)
     }
 

@@ -421,7 +421,7 @@ async fn usage_stats(
     {
         return (StatusCode::OK, Json(data.clone()));
     }
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let Some((start, end)) = period_bounds(&db, period, q.start.as_deref(), q.end.as_deref())
     else {
         return (
@@ -449,7 +449,7 @@ async fn usage_chart(
             Json(json!({ "error": "Invalid period" })),
         );
     }
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     if matches!(period, "today" | "24h") {
         let mut buckets: Vec<Value> = (0..24)
             .map(|h| {
@@ -565,7 +565,7 @@ async fn usage_chart(
 // ---- /api/usage/providers ----
 
 async fn usage_providers(State(state): State<AppState>) -> impl IntoResponse {
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let mut node_map: HashMap<String, String> = HashMap::new();
     if let Ok(mut stmt) = db.prepare("SELECT id, name FROM providerNodes WHERE name IS NOT NULL")
         && let Ok(rows) =
@@ -623,7 +623,7 @@ async fn usage_by_key(
             );
         }
     }
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let mut key_obj = Value::Null;
     let mut raw_key: Option<String> = None;
     if let Some(kid) = q.key_id.as_deref() {
@@ -760,7 +760,7 @@ async fn usage_latency(
     Query(q): Query<PeriodQuery>,
 ) -> impl IntoResponse {
     let period = q.period.as_deref().unwrap_or("7d");
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let since: Option<String> = match period {
         "24h" => db
             .query_row(
@@ -804,7 +804,7 @@ async fn usage_latency(
 // ---- /api/usage/logs ----
 
 async fn usage_logs(State(state): State<AppState>) -> impl IntoResponse {
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let mut conn_map: HashMap<String, String> = HashMap::new();
     if let Ok(mut stmt) = db.prepare("SELECT id, name, email FROM providerConnections")
         && let Ok(rows) = stmt.query_map([], |r| {
@@ -894,7 +894,7 @@ async fn usage_request_details(
         );
     }
 
-    let db = state.db.lock().unwrap();
+    let db = state.read.get().unwrap();
     let mut conds: Vec<String> = Vec::new();
     let mut params_vec: Vec<SqlValue> = Vec::new();
     if let Some(v) = q.provider.filter(|s| !s.is_empty()) {
@@ -1034,7 +1034,7 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
             let full = self.first;
             self.first = false;
             let data = {
-                let db = self.state.db.lock().unwrap_or_else(|e| e.into_inner());
+                let db = self.state.read.get().unwrap_or_else(|e| e.into_inner());
                 if full {
                     build_usage_stats(&db, None, None)
                 } else {
@@ -1393,11 +1393,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let state = AppState {
-            db: Arc::clone(&db),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         (router().with_state(state), db)
     }
 

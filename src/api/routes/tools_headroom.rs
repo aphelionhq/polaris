@@ -562,11 +562,7 @@ mod tests {
         if let Some(u) = headroom_url {
             crate::db::settings_put(&db, &json!({ "headroomUrl": u })).unwrap();
         }
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         router().with_state(state)
     }
 

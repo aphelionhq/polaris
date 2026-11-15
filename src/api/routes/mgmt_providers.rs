@@ -100,7 +100,7 @@ async fn list_connections(
             "Use ?summary=1, ?lite=1, or ?provider=<id>&page=<n> to list connections.",
         );
     }
-    let Ok(db) = s.db.lock() else {
+    let Ok(db) = s.read.get() else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
     };
     if q.get("summary").is_some_and(|v| v == "1") {
@@ -1749,11 +1749,7 @@ mod node_validation_tests {
     async fn rejects_missing_and_private_targets() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         let app = routes().with_state(state);
         for body in [
             json!({}),
@@ -1774,11 +1770,7 @@ mod node_validation_tests {
     async fn provider_nodes_crud_lifecycle() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         let app = routes().with_state(state);
 
         let res = app
@@ -2133,11 +2125,7 @@ mod providers_parity_tests {
     fn test_app() -> (axum::Router, AppState) {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         (routes().with_state(state.clone()), state)
     }
 

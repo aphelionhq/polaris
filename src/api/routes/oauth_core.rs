@@ -797,11 +797,7 @@ mod tests {
     #[test]
     fn mapped_project_api_key_and_priority_are_persisted() {
         let (_, db) = test_app();
-        let state = AppState {
-            db: db.clone(),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(db.clone(), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         for _ in 0..2 {
             let response = save_device_result(
                 &state,
@@ -830,11 +826,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let state = AppState {
-            db: Arc::clone(&db),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let app = Router::new()
             .merge(public_router())
             .merge(router())
