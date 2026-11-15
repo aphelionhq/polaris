@@ -899,11 +899,7 @@ mod tests {
         crate::db::migrate(&db).unwrap();
         crate::db::kv_set(&db, "settings", "password", "pw").unwrap();
         let db = Arc::new(Mutex::new(db));
-        let state = AppState {
-            db: Arc::clone(&db),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         (routes().with_state(state), db)
     }
 

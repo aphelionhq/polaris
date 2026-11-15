@@ -282,11 +282,7 @@ mod tests {
         crate::db::migrate(&db).unwrap();
         // Upstream default is autoInstall=true; tests must never run npm.
         crate::db::settings_put(&db, &json!({"pxpipeAutoInstall": false})).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         router().with_state(state)
     }
 

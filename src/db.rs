@@ -35,6 +35,17 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Open an existing database for dashboard reads without migrations or writes.
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+    ).context("open sqlite read-only")?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
 /// Refuses to migrate a non-empty database whose schema version is not `SCHEMA_VERSION`
 /// (for example a legacy Node DB). Inspection is read-only, so the file is never modified.
 fn guard_schema(path: &Path) -> Result<()> {

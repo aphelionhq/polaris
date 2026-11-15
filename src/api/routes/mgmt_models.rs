@@ -1185,11 +1185,7 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
         db.execute("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES('node1','openai-compatible','Node',?1,'now','now')", [json!({"prefix":"custom"}).to_string()]).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         let app = routes().with_state(state);
         let request = Request::post("/api/combos")
             .header("content-type", "application/json")
@@ -1291,11 +1287,7 @@ mod tests {
             .to_string()],
         )
         .unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         let app = routes().with_state(state);
 
         // /api/models/alias GET, PUT, DELETE

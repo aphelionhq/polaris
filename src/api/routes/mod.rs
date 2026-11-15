@@ -113,11 +113,7 @@ pub(crate) mod test_support {
         )
         .unwrap();
         let db = Arc::new(Mutex::new(db));
-        let state = AppState {
-            db: Arc::clone(&db),
-            executor: Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         (super::v1().with_state(state), db)
     }
 

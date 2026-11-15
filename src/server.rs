@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, LockResult, TryLockError, atomic::{AtomicUsize, Ordering}},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -31,8 +31,48 @@ pub(crate) fn shutdown_notify() -> &'static tokio::sync::Notify {
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) db: Arc<Mutex<Connection>>,
+    pub(crate) read: Arc<ReadPool>,
     pub(crate) executor: Arc<HttpExecutor>,
     pub(crate) jwt_secret: Option<Vec<u8>>,
+}
+
+pub(crate) enum ReadPool {
+    Shared(Arc<Mutex<Connection>>),
+    Pool { connections: Vec<Mutex<Connection>>, next: AtomicUsize },
+}
+
+impl ReadPool {
+    fn new(db: Arc<Mutex<Connection>>) -> anyhow::Result<Self> {
+        let path = db.lock().unwrap_or_else(|e| e.into_inner())
+            .path().filter(|path| !path.is_empty()).map(std::path::PathBuf::from);
+        let Some(path) = path else { return Ok(Self::Shared(db)); };
+        let connections = (0..4).map(|_| crate::db::open_readonly(&path).map(Mutex::new))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self::Pool { connections, next: AtomicUsize::new(0) })
+    }
+
+    pub(crate) fn get(&self) -> LockResult<MutexGuard<'_, Connection>> {
+        match self {
+            Self::Shared(db) => db.lock(),
+            Self::Pool { connections, next } => {
+                for connection in connections {
+                    match connection.try_lock() {
+                        Ok(guard) => return Ok(guard),
+                        Err(TryLockError::Poisoned(error)) => return Err(error),
+                        Err(TryLockError::WouldBlock) => {}
+                    }
+                }
+                connections[next.fetch_add(1, Ordering::Relaxed) % connections.len()].lock()
+            }
+        }
+    }
+}
+
+impl AppState {
+    pub(crate) fn new(db: Arc<Mutex<Connection>>, executor: Arc<HttpExecutor>, jwt_secret: Option<Vec<u8>>) -> Self {
+        let read = Arc::new(ReadPool::new(Arc::clone(&db)).expect("read-only database pool"));
+        Self { db, read, executor, jwt_secret }
+    }
 }
 
 pub fn router() -> Router {
@@ -69,11 +109,11 @@ fn make_router_with_db(
     db: Arc<Mutex<Connection>>,
     jwt_secret: Option<Vec<u8>>,
 ) -> (Router, Arc<Mutex<Connection>>) {
-    let state = AppState {
-        db: Arc::clone(&db),
-        executor: Arc::new(HttpExecutor(reqwest::Client::builder().connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS)).build().expect("valid HTTP client"))),
+    let state = AppState::new(
+        Arc::clone(&db),
+        Arc::new(HttpExecutor(reqwest::Client::builder().connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS)).build().expect("valid HTTP client"))),
         jwt_secret,
-    };
+    );
     let management = Router::new()
         .route("/api/usage", get(usage))
         .merge(crate::api::routes::management())
@@ -1211,6 +1251,46 @@ async fn gemini(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_pool_works_while_main_mutex_is_held() {
+        let dir = std::env::temp_dir().join(format!("nr-read-pool-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("data.sqlite");
+        {
+            let db = std::sync::Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
+            db.lock().unwrap().execute_batch("CREATE TABLE pool_test(value INTEGER); INSERT INTO pool_test VALUES(42);").unwrap();
+            let pool = super::ReadPool::new(db.clone()).unwrap();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            });
+            held_rx.recv().unwrap();
+            // Holding each reader proves all four connections are independent.
+            let readers: Vec<_> = (0..4).map(|_| pool.get().unwrap()).collect();
+            for reader in &readers {
+                assert_eq!(reader.query_row("SELECT value FROM pool_test", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
+                assert_eq!(reader.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(reader.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap(), 5000);
+                assert!(reader.execute("INSERT INTO pool_test VALUES(0)", []).is_err());
+            }
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_pool_shares_memory_database() {
+        let db = std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let pool = super::ReadPool::new(db.clone()).unwrap();
+        assert!(matches!(&pool, super::ReadPool::Shared(shared) if std::sync::Arc::ptr_eq(shared, &db)));
+        let _reader = pool.get().unwrap();
+        assert!(db.try_lock().is_err());
+    }
     use super::*;
     use axum::{body::{Body, to_bytes}, http::Request};
     use rusqlite::params;
@@ -1224,7 +1304,7 @@ mod tests {
         crate::db::kv_set(&db, "modelAliases", "alias", &json!("cmc/alias-model").to_string()).unwrap();
         crate::db::kv_set(&db, "disabledModels", "cmc", &json!(["second"]).to_string()).unwrap();
         crate::db::kv_set(&db, "promptInjections", "variants", &json!({"direct":{"model":"cmc/first"}}).to_string()).unwrap();
-        let state = AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let body = build_models_list(&state, None).await;
         let ids: Vec<&str> = body["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
         assert_eq!(&ids[..5], ["direct", "auto:coding", "auto:fast", "auto:cheap", "auto:headroom"]);
@@ -1238,7 +1318,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
         db.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('a','free',?1,'now','now'),('b','paid',?2,'now','now')", params![json!(["oc/jev-1.13-free"]).to_string(),json!(["openai/gpt-4"]).to_string()]).unwrap();
-        let state = AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let body = build_models_list(&state, None).await;
         let ids: Vec<&str> = body["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
         assert!(ids.contains(&"free") && ids.iter().any(|id| id.starts_with("oc/")));
@@ -1278,7 +1358,7 @@ mod tests {
     async fn cooldown_backoff_and_auth_quarantine() {
         let db = Connection::open_in_memory().unwrap(); crate::db::migrate(&db).unwrap();
         db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES('failure','cooldown-test','apikey',1,1,?1,'now','now')", [json!({"apiKey":"secret"}).to_string()]).unwrap();
-        let hooks = Hooks { state: AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None }, api_key_id: None };
+        let hooks = Hooks { state: AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None), api_key_id: None };
         hooks.on_account_error("failure", "m", 429, "rate limit").await;
         hooks.on_account_error("failure", "m", 429, "rate limit").await;
         {
@@ -1302,7 +1382,7 @@ mod tests {
         if let Some(s) = strategy {
             crate::db::settings_put(&db, &json!({"fallbackStrategy": s})).unwrap();
         }
-        Hooks { state: AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None }, api_key_id: None }
+        Hooks { state: AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None), api_key_id: None }
     }
 
     // upstream: sse/services/auth.js getProviderCredentials, strategy "round-robin" (stick up to stickyRoundRobinLimit, then rotate to least recently used)
@@ -1410,7 +1490,7 @@ mod tests {
         for (id, priority) in [("a", 1), ("b", 2)] {
             db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES(?1,'test','apikey',1,?2,?3,'now','now')", params![id, priority, json!({"apiKey":"secret"}).to_string()]).unwrap();
         }
-        let hooks = Hooks { state: AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None }, api_key_id: None };
+        let hooks = Hooks { state: AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None), api_key_id: None };
         let mut excluded = HashSet::new();
         assert_eq!(hooks.get_credentials_preferred("test", "m", &excluded, Some("b")).await.unwrap().connection_id, "b");
         excluded.insert("b".into());
@@ -1423,7 +1503,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
         db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES('a','test','apikey',1,1,?1,'now','now')", [json!({"apiKey":"secret"}).to_string()]).unwrap();
-        let state = AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let hooks = Hooks { state, api_key_id: None };
         let excluded = HashSet::new();
         assert!(hooks.on_account_error("a", "model", 429, "limited").await);
@@ -1460,7 +1540,7 @@ mod tests {
             db.execute("INSERT INTO proxyPools(id,isActive,data,createdAt,updatedAt) VALUES(?1,1,?2,?3,?3)", params![id, json!({"proxyUrl":url}).to_string(), created]).unwrap();
         }
         crate::db::settings_put(&db, &json!({"providerStrategies":{"opencode":{"rotateStrategy":"round-robin","proxyPoolIds":["a","b"]}}})).unwrap();
-        let state = AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let hooks = Hooks { state, api_key_id: None };
         let excluded = HashSet::new();
         let first = hooks.get_credentials("opencode", "test", &excluded).await.unwrap();
@@ -1516,7 +1596,7 @@ mod tests {
     async fn usage_records_latency_only_when_observability_enabled() {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState { db: Arc::new(Mutex::new(db)), executor: Arc::new(HttpExecutor(reqwest::Client::new())), jwt_secret: None };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         let hooks = Hooks { api_key_id: None, state: state.clone() };
         hooks.on_usage_record(UsageRecord { provider: "test".into(), model: "model".into(), status: 200, latency_ms: 42, ..Default::default() }).await;
         {

@@ -207,7 +207,7 @@ async fn get_stats(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let db = s.db.lock().unwrap();
+    let db = s.read.get().unwrap();
     let mut out_days = Vec::with_capacity(days as usize);
     let mut total_requests: i64 = 0;
     let mut total_before: i64 = 0;
@@ -333,11 +333,7 @@ mod tests {
     fn test_app() -> Router {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
-        let state = AppState {
-            db: Arc::new(Mutex::new(db)),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         router().with_state(state)
     }
 

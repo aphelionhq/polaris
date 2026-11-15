@@ -874,11 +874,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrate(&conn).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        let state = AppState {
-            db: Arc::clone(&db),
-            executor: Arc::new(HttpExecutor(reqwest::Client::new())),
-            jwt_secret: None,
-        };
+        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         (router().with_state(state), db)
     }
 
