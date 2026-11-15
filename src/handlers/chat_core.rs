@@ -1066,6 +1066,14 @@ pub async fn handle_chat_core(
     ) };
     if let Some(obj) = translated_body.as_object_mut() {
         obj.insert("model".to_string(), json!(upstream_model));
+        // Upstream chatCore getModelUpstreamId: registry alias -> wire id (e.g. gemini-3.8-flash ->
+        // gemini-3.8-flash-medium, gemini-3.1-pro-high -> gemini-pro-agent). The "(level)" preset is
+        // stripped from body.model; the executor still derives thinking from the registry id.
+        // ponytail: antigravity only for now; other providers already map inside their executors.
+        if options.provider == "antigravity" {
+            let wire = crate::providers::upstream_model_id(&options.provider, &options.model, &options.body);
+            obj.insert("model".to_string(), json!(strip_thinking_suffix(&wire)));
+        }
         if stream && source_format == FORMAT_CLAUDE && target_format == FORMAT_OPENAI {
             obj.entry("stream_options").or_insert_with(|| json!({"include_usage": true}));
         }

@@ -176,3 +176,64 @@ mod tests {
         assert_eq!(kimi_k3_1.metadata.get("contextLength").unwrap(), 1048576);
     }
 }
+
+/// Upstream `getModelUpstreamId` (open-sse/config/providerModels.js): map a registry model id to the id
+/// sent on the wire. A thinking tier (from a "(level)" suffix or the client's reasoning effort) picks the
+/// tiered variant first; a preset "(level)" on the upstream id is replaced by the requested tier.
+pub fn upstream_model_id(provider: &str, model: &str, body: &serde_json::Value) -> String {
+    let (base, suffix) = match model.rfind('(') {
+        Some(i) if model.ends_with(')') => (model[..i].trim_end(), &model[i..]),
+        _ => (model, ""),
+    };
+    let norm = |v: &str| match v.trim().to_lowercase().as_str() {
+        "xhigh" | "max" => "high".to_string(),
+        "minimal" => "low".to_string(),
+        other => other.to_string(),
+    };
+    let mut tier = (!suffix.is_empty()).then(|| norm(&suffix[1..suffix.len() - 1]));
+    if tier.is_none() {
+        let effort = body["reasoning_effort"].as_str()
+            .or(body["output_config"]["effort"].as_str())
+            .or(body["reasoning"]["effort"].as_str());
+        tier = effort.filter(|s| !s.is_empty()).map(norm).or_else(|| {
+            body["thinking"]["budget_tokens"].as_f64().filter(|b| *b > 0.0).map(|b| {
+                if b > 16384.0 { "high" } else if b <= 4096.0 { "low" } else { "medium" }.to_string()
+            })
+        });
+    }
+    let Some(p) = lookup(provider) else { return format!("{base}{suffix}") };
+    let find = |id: &str| p.models.iter().find(|m| m.id == id);
+    let found = tier.as_ref().and_then(|t| find(&format!("{base}-{t}"))).or_else(|| find(base));
+    let Some(m) = found else { return format!("{base}{suffix}") };
+    let resolved = m.metadata.get("upstreamModelId").and_then(|v| v.as_str()).unwrap_or(&m.id);
+    let (rbase, preset) = match resolved.rfind('(') {
+        Some(i) if resolved.ends_with(')') => (resolved[..i].trim_end(), &resolved[i..]),
+        _ => (resolved, ""),
+    };
+    let tail = if !suffix.is_empty() {
+        suffix.to_string()
+    } else if !preset.is_empty() {
+        tier.map(|t| format!("({t})")).unwrap_or_else(|| preset.to_string())
+    } else {
+        String::new()
+    };
+    format!("{rbase}{tail}")
+}
+
+#[cfg(test)]
+mod upstream_id_tests {
+    use super::upstream_model_id;
+    use serde_json::json;
+    #[test]
+    fn antigravity_maps_like_upstream() {
+        let b = json!({});
+        assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash", &b), "gemini-3.8-flash-medium(medium)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-4-argon-low", &b), "gemini-4-argon-low(low)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-4-hydrogen-xhigh", &b), "gemini-4-hydrogen-xhigh(xhigh)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-3.1-pro-high", &b), "gemini-pro-agent");
+        assert_eq!(upstream_model_id("antigravity", "claude-sonnet-5-5", &b), "claude-sonnet-5-5-high(high)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash", &json!({"reasoning_effort":"low"})), "gemini-3.8-flash-low(low)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash(high)", &b), "gemini-3.8-flash-high(high)");
+        assert_eq!(upstream_model_id("antigravity", "unknown-x", &b), "unknown-x");
+    }
+}
