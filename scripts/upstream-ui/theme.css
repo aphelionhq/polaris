@@ -4,9 +4,9 @@
    so it wins on equal specificity. Upstream components stay untouched.
    Neutral ink ramp for surfaces, one blue accent, no hue gradients/glows.
    ============================================================ */
-.dark,
-:root[data-accent] .dark,
-html.dark[data-accent] {
+/* Default accent = our blue. A user-picked custom accent (data-accent="custom") keeps its own
+   brand scale, derived below from --color-brand-base; "Reset color" returns to this blue. */
+html.dark:not([data-accent="custom"]) {
   --color-brand-50: #EFF6FF; --color-brand-100: #DBEAFE; --color-brand-200: #BFDBFE;
   --color-brand-300: #93C5FD; --color-brand-400: #60A5FA; --color-brand-500: #3B82F6;
   --color-brand-600: #2563EB; --color-brand-700: #1D4ED8; --color-brand-800: #1E40AF;
@@ -14,7 +14,14 @@ html.dark[data-accent] {
   --color-brand-base: #3B82F6;
   --color-primary: #3B82F6;
   --color-primary-hover: #2563EB;
-
+}
+html.dark[data-accent="custom"] {
+  --color-brand-600: color-mix(in srgb, var(--color-brand-base) 80%, black);
+  --color-brand-700: color-mix(in srgb, var(--color-brand-base) 65%, black);
+  --color-primary: var(--color-brand-base);
+  --color-primary-hover: color-mix(in srgb, var(--color-brand-base) 80%, black);
+}
+html.dark {
   --color-bg: #0B0F17;
   --color-bg-alt: #080B12;
   --color-surface: #111723;
@@ -39,19 +46,19 @@ html.dark .bg-primary,
 html.dark[data-accent] .bg-brand-500,
 html.dark[data-accent] .bg-primary {
   background-image: none;
-  background-color: #2563EB;
+  background-color: var(--color-brand-600);
 }
 html.dark .bg-brand-500:hover,
 html.dark .bg-primary:hover {
-  background-color: #1D4ED8;
+  background-color: var(--color-brand-700);
 }
 html.dark button[role="switch"][aria-checked="true"],
 html.dark[data-accent] button[role="switch"][aria-checked="true"] {
   background-image: none;
-  background-color: #2563EB;
+  background-color: var(--color-brand-600);
 }
-html.dark progress::-webkit-progress-value { background-image: none; background-color: #3B82F6; }
-html.dark progress::-moz-progress-bar { background-image: none; background-color: #3B82F6; }
+html.dark progress::-webkit-progress-value { background-image: none; background-color: var(--color-brand-500); }
+html.dark progress::-moz-progress-bar { background-image: none; background-color: var(--color-brand-500); }
 
 /* Featured overview card: deep blue tone step instead of the violet glow slab. */
 html.dark .overview-hero {
