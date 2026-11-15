@@ -1,5 +1,5 @@
 # Every commit landing on develop must be a squash titled `improved: #<PR number>`
-# (bot merge-log commits excepted). Fails loudly if someone merges with another subject.
+Fails loudly if someone merges with another subject.
 name: "Merge subject"
 
 on:
@@ -16,7 +16,6 @@ jobs:
           AUTHOR: ${{ github.event.head_commit.author.name }}
         run: |
           first=$(printf '%s' "$SUBJECT" | head -1)
-          if [[ "$AUTHOR" == "github-actions[bot]" && "$first" =~ ^docs:\ merge\ log\ \#[0-9]+ ]]; then echo "ok (bot)"; exit 0; fi
           if [[ "$first" =~ ^improved:\ \#[0-9]+$ ]]; then echo "ok: $first"; exit 0; fi
           echo "::error::develop commit subject must be 'improved: #<PR number>', got: $first"
           exit 1
