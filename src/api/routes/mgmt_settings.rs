@@ -90,7 +90,7 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
     let Ok(db) = s.db.lock() else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
     };
-    let mut map = crate::db::settings_get(&db)
+    let mut map = crate::db::settings_get_raw(&db)
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
