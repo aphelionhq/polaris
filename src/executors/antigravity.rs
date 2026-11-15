@@ -163,11 +163,15 @@ fn replace_case_insensitive_opencode(input: &str) -> String {
         let start = pos + idx;
         out.push_str(&input[pos..start]);
         let matched = &input[start..start + needle.len()];
-        out.push_str(match matched {
+        let end = start + needle.len();
+        let unsafe_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '\\' | '.');
+        let embedded = input[..start].chars().next_back().is_some_and(unsafe_char)
+            || input[end..].chars().next().is_some_and(unsafe_char);
+        out.push_str(if embedded { matched } else { match matched {
             "OpenCode" => "Antigravity",
             "OPENCODE" => "ANTIGRAVITY",
             _ => "antigravity",
-        });
+        }});
         pos = start + needle.len();
     }
     out.push_str(&input[pos..]);
@@ -464,6 +468,12 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+
+    #[test]
+    fn prompt_rewrite_preserves_paths_and_identifiers() {
+        assert_eq!(apply_prompt_rewrites("OpenCode in /tmp/opencode-sys and ~/.config/opencode/config; opencode_tool"),
+            "Antigravity in /tmp/opencode-sys and ~/.config/opencode/config; opencode_tool");
+    }
 
     // Upstream ANTIGRAVITY_IDE_BASE_URL: the default must be the production host, never the sandbox.
     #[test]

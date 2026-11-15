@@ -1229,16 +1229,6 @@ pub fn openai_to_claude_response(chunk: Option<&Value>, state: &mut TranslateSta
             let stop = from_openai_finish(FORMAT_CLAUDE, Some(fr));
             state.finish_reason = Some(stop.to_string());
             close_open_claude_blocks(state, &mut results);
-            let mut msg_delta = json!({
-                "type": claude_event::MESSAGE_DELTA,
-                "delta": { "stop_reason": stop, "stop_sequence": null }
-            });
-            if let Some(u) = &state.usage {
-                msg_delta["usage"] = claude_usage_from_openai(u);
-            }
-            results.push(msg_delta);
-            results.push(json!({ "type": claude_event::MESSAGE_STOP }));
-            state.finished = true;
         }
     }
 
@@ -1279,6 +1269,7 @@ fn claude_usage_from_openai(u: &Value) -> Value {
     let cached = u
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
+        .or_else(|| u.get("cached_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     json!({
@@ -1286,4 +1277,21 @@ fn claude_usage_from_openai(u: &Value) -> Value {
         "output_tokens": completion,
         "cache_read_input_tokens": cached
     })
+}
+
+#[cfg(test)]
+mod delayed_usage_tests {
+    use super::*;
+
+    #[test]
+    fn usage_after_finish_is_in_claude_terminal_event() {
+        let mut state = TranslateState::default();
+        let events = openai_to_claude_response(Some(&json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})), &mut state);
+        assert!(!events.iter().any(|e| e["type"] == "message_stop"));
+        openai_to_claude_response(Some(&json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}})), &mut state);
+        let tail = openai_to_claude_response(None, &mut state);
+        assert_eq!(tail[0]["usage"]["input_tokens"], 20);
+        assert_eq!(tail[0]["usage"]["cache_read_input_tokens"], 80);
+        assert_eq!(tail[1]["type"], "message_stop");
+    }
 }

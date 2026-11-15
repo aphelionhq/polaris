@@ -180,7 +180,8 @@ pub fn prepare(
     normalize_codex_tools(obj);
 
     let model = obj.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
-    let lite = matches!(model.split('[').next().unwrap_or(""), "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna")
+    // ponytail: use ordinary Responses for 6.1 Sol until upstream Lite tool arguments are reliable.
+    let lite = matches!(model.split('[').next().unwrap_or(""), "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna")
         && !obj.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(|t| t["type"] == "web_search"));
     let session_body = Value::Object(obj.clone());
     let session = crate::services::systemone_router::client_session_id(&Default::default(), &session_body)
@@ -256,6 +257,15 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sol_uses_ordinary_responses_to_avoid_lite_argument_corruption() {
+        let mut body = json!({"model":"gpt-6.1-sol","instructions":"policy","input":[],"tools":[{"type":"function","name":"skill_view","parameters":{"type":"object"}}]});
+        let headers = prepare(&mut body, None).unwrap();
+        assert_eq!(body["instructions"], "policy");
+        assert_eq!(body["tools"][0]["name"], "skill_view");
+        assert!(!headers.iter().any(|(key, _)| *key == "x-openai-internal-codex-responses-lite"));
+    }
 
     #[test]
     fn lite_wire_request_matches_codex_cli() {

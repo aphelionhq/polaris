@@ -132,6 +132,17 @@ async fn peek_combo_response(response: Response) -> (Response, bool) {
         let pending = format!("{}\n", std::mem::take(&mut state.pending));
         crate::services::empty_failover::scan_sse_buffer(&pending, &mut state);
     }
+    // decolua#5366: an omitted `stream` streams (upstream parity), but some OpenAI-compatible
+    // upstreams still answer with one plain JSON body and no `data:` frames. Judge that body directly.
+    if ended && !state.saw_content {
+        let whole: Vec<u8> = head.iter().filter_map(|c| c.as_ref().ok()).flat_map(|b| b.iter().copied()).collect();
+        if let Ok(v) = serde_json::from_slice::<Value>(&whole) {
+            let msg = &v["choices"][0]["message"];
+            state.saw_content = msg["content"].as_str().is_some_and(|s| !s.is_empty())
+                || msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+                || v["content"].as_array().is_some_and(|a| !a.is_empty());
+        }
+    }
     let empty = ended && !state.saw_content && !state.finish_reason.as_deref().is_some_and(crate::services::empty_failover::is_no_retry_finish);
     (Response::from_parts(parts, Body::from_stream(Replay { head, tail })), empty)
 }
@@ -708,6 +719,19 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn combo_peek_counts_plain_json_body_as_content() {
+        for (body, empty) in [
+            (r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#, false),
+            (r#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#, true),
+        ] {
+            let response = Response::builder().header("content-type", "text/event-stream").body(Body::from(body)).unwrap();
+            let (response, is_empty) = peek_combo_response(response).await;
+            assert_eq!(is_empty, empty, "{body}");
+            assert_eq!(to_bytes(response.into_body(), 10_000).await.unwrap(), body.as_bytes());
+        }
+    }
 
     #[tokio::test]
     async fn flaky_stream_probe_replays_finished_body() {
