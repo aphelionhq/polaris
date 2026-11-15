@@ -21,3 +21,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #14 | `NRR-013/fix-sidebar-mac-dots` | fix: restore macOS dots in sidebar | 2026-11-15 |
 | #15 | `NRR-015/feat-decolua-theme` | feat: decolua light/dark theme, neutral icons, header search fix | 2026-11-15 |
 | #16 | `NRR-014/fix-oauth-start-flows` | fix: oauth start flows, identity and google params | 2026-11-15 |
+| #17 | `NRR-016/fix-conn-search-empty` | fix: provider search box survives empty results | 2026-11-15 |
