@@ -14,7 +14,7 @@ use crate::handlers::media::common::{
     AttemptOutcome, RequestJsonExt, for_each_account, http_client, media_error, read_json,
     split_provider_model,
 };
-use crate::handlers::media::multipart::{MultipartBuilder, extract_boundary, parse_multipart};
+use crate::handlers::media::multipart::{MultipartBuilder, MultipartForm, extract_boundary, parse_multipart};
 use crate::server::AppState;
 
 fn resolve_audio_content_type(ct: Option<&str>, filename: Option<&str>) -> String {
@@ -101,6 +101,30 @@ fn apply_auth(req: reqwest::RequestBuilder, auth_header: &str, token: &str) -> r
         "key" => req.header("Authorization", format!("Key {token}")),
         _ => req.bearer_auth(token),
     }
+}
+
+fn add_timestamp_granularities(mut builder: MultipartBuilder, form: &MultipartForm) -> MultipartBuilder {
+    for part in &form.parts {
+        if matches!(part.name.as_str(), "timestamp_granularities" | "timestamp_granularities[]") && part.filename.is_none() {
+            if let Ok(value) = std::str::from_utf8(&part.data) {
+                if !value.is_empty() { builder = builder.field("timestamp_granularities[]", value); }
+            }
+        }
+    }
+    builder
+}
+
+fn add_elevenlabs_options(mut builder: MultipartBuilder, form: &MultipartForm) -> MultipartBuilder {
+    for key in ["timestamps_granularity", "tag_audio_events", "diarize", "num_speakers", "with_timestamps"] {
+        if let Some(value) = form.get_text(key).filter(|v| !v.is_empty()) {
+            builder = builder.field(key, &value);
+        }
+    }
+    if form.get_text("with_timestamps").is_none()
+        && matches!(form.get_text("timestamps_granularity").as_deref(), Some("word" | "character")) {
+        builder = builder.field("with_timestamps", "true");
+    }
+    builder
 }
 
 pub async fn audio_transcriptions(
@@ -320,6 +344,7 @@ pub async fn audio_transcriptions(
                             .file("file", filename, audio_ct, &file.data);
                         if cfg.format == "elevenlabs-stt" {
                             builder = builder.field("model_id", model);
+                            builder = add_elevenlabs_options(builder, form);
                             if let Some(lang) = form.get_text("language").filter(|s| !s.trim().is_empty()) {
                                 builder = builder.field("language_code", lang.trim());
                             }
@@ -330,6 +355,7 @@ pub async fn audio_transcriptions(
                                     builder = builder.field(k, &val);
                                 }
                             }
+                            builder = add_timestamp_granularities(builder, form);
                         }
                         let (ct, payload) = builder.finish();
                         match apply_auth(client.post(base_url), cfg.auth_header, token)
@@ -381,4 +407,30 @@ pub async fn audio_transcriptions(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_repeated_timestamp_granularities() {
+        let (_, body) = MultipartBuilder::new("in").field("timestamp_granularities[]", "word").field("timestamp_granularities", "segment").finish();
+        let form = parse_multipart(&body, "in").unwrap();
+        let (_, body) = add_timestamp_granularities(MultipartBuilder::new("out"), &form).finish();
+        let forwarded = parse_multipart(&body, "out").unwrap();
+        assert_eq!(forwarded.count("timestamp_granularities[]"), 2);
+        assert_eq!(forwarded.parts[1].data, b"segment");
+    }
+
+    #[test]
+    fn elevenlabs_forwards_timing_options() {
+        let (_, body) = MultipartBuilder::new("in").field("timestamps_granularity", "character").field("diarize", "true").finish();
+        let form = parse_multipart(&body, "in").unwrap();
+        let (_, body) = add_elevenlabs_options(MultipartBuilder::new("out"), &form).finish();
+        let forwarded = parse_multipart(&body, "out").unwrap();
+        assert_eq!(forwarded.get_text("timestamps_granularity").as_deref(), Some("character"));
+        assert_eq!(forwarded.get_text("with_timestamps").as_deref(), Some("true"));
+        assert_eq!(forwarded.get_text("diarize").as_deref(), Some("true"));
+    }
 }

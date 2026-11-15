@@ -49,6 +49,11 @@ fn provider_base_url(provider: &str, override_url: Option<String>) -> String {
         .to_string()
 }
 
+fn firecrawl_url(override_url: Option<String>, endpoint: &str) -> String {
+    let base = override_url.filter(|s| !s.is_empty()).unwrap_or_else(|| "https://api.firecrawl.dev/v2".to_string());
+    format!("{}/{endpoint}", base.trim_end_matches('/'))
+}
+
 async fn forward_json_attempt(
     state: &AppState,
     method: reqwest::Method,
@@ -205,6 +210,7 @@ async fn web_search(State(s): State<AppState>, headers: HeaderMap, Json(body): J
                     "tavily" => "https://api.tavily.com/search".to_string(),
                     "exa" => "https://api.exa.ai/search".to_string(),
                     "serper" => "https://google.serper.dev/search".to_string(),
+                    "firecrawl" => firecrawl_url(base_override, "search"),
                     _ => format!("{}/search", provider_base_url(provider, base_override)),
                 };
                 let outcome = forward_json_attempt(s, reqwest::Method::POST, &url, token, Some(body)).await;
@@ -270,7 +276,11 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
                                 .get("baseUrl")
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
-                            let url = format!("{}/extract", provider_base_url(provider, base_override));
+                            let url = if provider == "firecrawl" {
+                                firecrawl_url(base_override, "scrape")
+                            } else {
+                                format!("{}/extract", provider_base_url(provider, base_override))
+                            };
                             return forward_json_attempt(s, reqwest::Method::POST, &url, token, Some(body))
                                 .await;
                         }
@@ -328,6 +338,18 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             .into_response()
         }
         Err(e) => err(StatusCode::BAD_GATEWAY, &e.to_string(), "upstream_error"),
+    }
+}
+
+#[cfg(test)]
+mod firecrawl_v2_tests {
+    use super::*;
+
+    #[test]
+    fn firecrawl_uses_v2_search_and_scrape() {
+        assert_eq!(firecrawl_url(None, "search"), "https://api.firecrawl.dev/v2/search");
+        assert_eq!(firecrawl_url(None, "scrape"), "https://api.firecrawl.dev/v2/scrape");
+        assert_eq!(firecrawl_url(Some("https://example.test/v2/".into()), "scrape"), "https://example.test/v2/scrape");
     }
 }
 

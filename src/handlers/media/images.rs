@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::State,
+    extract::{State, RawQuery},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -97,7 +97,13 @@ fn normalize_openai_shape(data: Value, _prompt: &str) -> Value {
     data
 }
 
-pub async fn image_generations(State(state): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+fn binary_image(bytes: Vec<u8>) -> Response {
+    let mime = crate::handlers::media::config::detect_image_mime(&bytes).unwrap_or("application/octet-stream");
+    (StatusCode::OK, [("Content-Type", mime), ("Access-Control-Allow-Origin", "*")], bytes).into_response()
+}
+
+pub async fn image_generations(State(state): State<AppState>, headers: axum::http::HeaderMap, RawQuery(query): RawQuery, Json(body): Json<Value>) -> Response {
+    let binary = query.as_deref().is_some_and(|q| q.split('&').any(|part| part == "response_format=binary"));
     let prompt = body["prompt"].as_str().unwrap_or("");
     if prompt.trim().is_empty() {
         return media_error(StatusCode::BAD_REQUEST, "Missing required field: prompt");
@@ -249,6 +255,7 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                                 0,
                                 "request-only",
                             );
+                            if binary { return AttemptOutcome::Success(binary_image(bytes.to_vec())); }
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                             let created = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -283,6 +290,12 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                                     },
                                 );
                                 let normalized = normalize_openai_shape(data, prompt);
+                                if binary {
+                                    if let Some(bytes) = normalized["data"][0]["b64_json"].as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
+                                        return AttemptOutcome::Success(binary_image(bytes));
+                                    }
+                                    return AttemptOutcome::Failure { status: StatusCode::BAD_GATEWAY, message: "No binary image data returned".into(), response: media_error(StatusCode::BAD_GATEWAY, "No binary image data returned") };
+                                }
                                 AttemptOutcome::Success(
                                     (
                                         StatusCode::OK,
@@ -321,4 +334,15 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_image_detects_jpeg_and_unknown() {
+        assert_eq!(binary_image(vec![0xff, 0xd8, 0xff, 0xe0]).headers()["content-type"], "image/jpeg");
+        assert_eq!(binary_image(vec![0, 1]).headers()["content-type"], "application/octet-stream");
+    }
 }
