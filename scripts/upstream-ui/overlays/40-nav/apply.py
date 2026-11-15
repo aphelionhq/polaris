@@ -4,6 +4,13 @@ SIDEBAR = "src/shared/components/Sidebar.js"
 
 # 1. macOS traffic-light dots stay (upstream look, matches prod).
 
+# 1b. Neutral icons like decolua: drop pro's per-item inline colors; icons follow row text,
+#     active row is primary via .nav-active.
+s = open(SIDEBAR).read()
+s = s.replace("style={item.color ? { color: item.color } : undefined}", "")
+s = s.replace('style={{ color: "#60A5FA" }}', "")
+write(SIDEBAR, s)
+
 # 2. Uniform 36px rows, quiet hover transition (class defined in nav-polish.css).
 sub(SIDEBAR, "flex items-center gap-3 px-3 py-2 rounded-lg transition-all group", "nav-row flex items-center gap-3 px-3 rounded-lg transition-colors group")
 sub(SIDEBAR, "flex items-center gap-3 px-4 py-2 rounded-lg transition-all group", "nav-row flex items-center gap-3 px-4 rounded-lg transition-colors group")

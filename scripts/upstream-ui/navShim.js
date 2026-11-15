@@ -20,3 +20,9 @@ export function useParams() {
   }
   return p;
 }
+// Static export serves "/dashboard/providers/"; upstream compares exact paths ("=== '/dashboard/providers'"),
+// e.g. the header search, sidebar active state. Strip the trailing slash like Node's server routes do.
+export function usePathname() {
+  const path = real.usePathname();
+  return path && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+}

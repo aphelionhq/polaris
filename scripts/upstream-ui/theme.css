@@ -1,84 +1,86 @@
 /* ============================================================
-   9Router (Rust build) theme: dark + blue.
-   Appended after upstream globals.css by scripts/upstream-ui/patch.py,
-   so it wins on equal specificity. Upstream components stay untouched.
-   Neutral ink ramp for surfaces, one blue accent, no hue gradients/glows.
+   9Router (Rust build) theme: decolua/9router palette, light + dark.
+   Appended after upstream globals.css by scripts/upstream-ui/patch.py so it wins on equal
+   specificity. Values copied from decolua/9router src/app/globals.css (brand #E56A4A,
+   neutral warm bases). A user-picked custom accent (data-accent="custom") keeps its own
+   scale derived from --color-brand-base; "Reset color" returns to the brand below.
    ============================================================ */
-/* Default accent = our blue. A user-picked custom accent (data-accent="custom") keeps its own
-   brand scale, derived below from --color-brand-base; "Reset color" returns to this blue. */
-html.dark:not([data-accent="custom"]) {
-  --color-brand-50: #EFF6FF; --color-brand-100: #DBEAFE; --color-brand-200: #BFDBFE;
-  --color-brand-300: #93C5FD; --color-brand-400: #60A5FA; --color-brand-500: #3B82F6;
-  --color-brand-600: #2563EB; --color-brand-700: #1D4ED8; --color-brand-800: #1E40AF;
-  --color-brand-900: #1E3A8A;
-  --color-brand-base: #3B82F6;
-  --color-primary: #3B82F6;
-  --color-primary-hover: #2563EB;
+:root:not([data-accent="custom"]), html.dark:not([data-accent="custom"]) {
+  --color-brand-50: #fdf1ed; --color-brand-100: #fadccf; --color-brand-200: #f4b59c;
+  --color-brand-300: #ee8d6a; --color-brand-400: #ea7855; --color-brand-500: #E56A4A;
+  --color-brand-600: #cc5236; --color-brand-700: #a64027; --color-brand-800: #7a2f1d;
+  --color-brand-900: #4d1e12;
+  --color-brand-base: #E56A4A;
+  --color-primary: #E56A4A;
+  --color-primary-hover: #cc5236;
 }
-html.dark[data-accent="custom"] {
+:root[data-accent="custom"], html.dark[data-accent="custom"] {
   --color-brand-600: color-mix(in srgb, var(--color-brand-base) 80%, black);
   --color-brand-700: color-mix(in srgb, var(--color-brand-base) 65%, black);
   --color-primary: var(--color-brand-base);
   --color-primary-hover: color-mix(in srgb, var(--color-brand-base) 80%, black);
 }
+:root {
+  --color-bg: #FDFAF6;
+  --color-bg-alt: #F7F3EE;
+  --color-surface: #ffffff;
+  --color-surface-2: #f4f4f5;
+  --color-surface-3: #e7e7e9;
+  --color-sidebar: rgba(244, 241, 236, 0.85);
+  --color-border: #e5e7eb;
+  --color-border-subtle: #f1f1f3;
+  --color-text: #0a0a0a;
+  --color-text-main: #0a0a0a;
+  --color-text-muted: #6B7280;
+  --color-text-subtle: #9CA3AF;
+  --color-danger: #cf222e;
+  --color-success: #10B981;
+  --color-warning: #F59E0B;
+  --color-info: #3B82F6;
+  --shadow-soft: 0 1px 2px 0 rgba(0,0,0,0.04);
+  --shadow-warm: 0 2px 12px -2px rgba(229, 106, 74, 0.18);
+  --shadow-elevated: 0 12px 28px -4px rgba(60, 50, 45, 0.06);
+  --shadow-focus: 0 0 0 3px rgba(229,106,74,0.18);
+}
 html.dark {
-  --color-bg: #0B0F17;
-  --color-bg-alt: #080B12;
-  --color-surface: #111723;
-  --color-surface-2: #161D2B;
-  --color-surface-3: #1D2535;
-  --color-sidebar: #0A0E16;
-  --color-border: #222B3B;
-  --color-border-subtle: #1A2130;
-
-  --color-text: #E8EDF5;
-  --color-text-main: #E8EDF5;
-  --color-text-muted: #94A0B4;
-  --color-text-subtle: #64708A;
-
-  --shadow-warm: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 12px 28px rgba(0, 0, 0, 0.45);
-  --shadow-focus: 0 0 0 3px rgba(59, 130, 246, 0.35);
+  --color-bg: #1a1a1a;
+  --color-bg-alt: #1F1F1E;
+  --color-surface: #262626;
+  --color-surface-2: #303030;
+  --color-surface-3: #3a3a3a;
+  --color-sidebar: rgba(30, 30, 30, 0.85);
+  --color-border: #333333;
+  --color-border-subtle: #2a2a2a;
+  --color-text: #ededed;
+  --color-text-main: #ededed;
+  --color-text-muted: #9ca3af;
+  --color-text-subtle: #6b7280;
+  --color-danger: #ef4444;
+  --color-success: #22c55e;
+  --color-warning: #fbbf24;
+  --color-info: #60a5fa;
+  --shadow-soft: 0 1px 2px 0 rgba(0,0,0,0.3);
+  --shadow-warm: 0 2px 12px -2px rgba(229, 106, 74, 0.25);
+  --shadow-elevated: 0 12px 28px -4px rgba(0, 0, 0, 0.45);
+  --shadow-focus: 0 0 0 3px rgba(229, 106, 74, 0.18);
 }
 
-/* Primary actions: solid blue, no violet→pink blend. */
-html.dark .bg-brand-500,
-html.dark .bg-primary,
-html.dark[data-accent] .bg-brand-500,
-html.dark[data-accent] .bg-primary {
-  background-image: none;
-  background-color: var(--color-brand-600);
-}
-html.dark .bg-brand-500:hover,
-html.dark .bg-primary:hover {
-  background-color: var(--color-brand-700);
-}
-html.dark button[role="switch"][aria-checked="true"],
-html.dark[data-accent] button[role="switch"][aria-checked="true"] {
-  background-image: none;
-  background-color: var(--color-brand-600);
-}
-html.dark progress::-webkit-progress-value { background-image: none; background-color: var(--color-brand-500); }
-html.dark progress::-moz-progress-bar { background-image: none; background-color: var(--color-brand-500); }
+/* Primary actions: solid brand, no violet→pink blend (pro adds gradients decolua doesn't have). */
+.bg-brand-500, .bg-primary { background-image: none; background-color: var(--color-primary); }
+.bg-brand-500:hover, .bg-primary:hover { background-color: var(--color-primary-hover); }
+button[role="switch"][aria-checked="true"] { background-image: none; background-color: var(--color-primary); }
+progress::-webkit-progress-value { background-image: none; background-color: var(--color-primary); }
+progress::-moz-progress-bar { background-image: none; background-color: var(--color-primary); }
+.overview-hero { background-image: none; background-color: var(--color-surface); box-shadow: var(--shadow-elevated); }
+.bg-gradient-to-r.from-violet-500 { background-image: none; background-color: var(--color-primary); }
 
-/* Featured overview card: deep blue tone step instead of the violet glow slab. */
-html.dark .overview-hero {
-  background-image: linear-gradient(150deg, #1E3A8A, #172554);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 32px rgba(0, 0, 0, 0.45);
-}
+:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+body { background: var(--color-bg); }
 
-/* Stray hardcoded violet/fuchsia/pink utilities in upstream components → blue family. */
-html.dark .bg-purple-500, html.dark .bg-violet-500, html.dark .bg-fuchsia-500, html.dark .bg-pink-500 { background-color: #3B82F6; }
-html.dark .text-violet-300, html.dark .text-violet-400, html.dark .text-purple-400, html.dark .text-purple-500, html.dark .text-pink-400 { color: #93C5FD; }
-html.dark .border-pink-500 { border-color: #3B82F6; }
-/* Gradient bars (monitoring RAM/disk) → solid blue; donate pill → quiet blue. */
-html.dark .bg-gradient-to-r.from-violet-500 { background-image: none; background-color: #3B82F6; }
-html.dark .bg-pink-500\/10 { background-color: rgba(59, 130, 246, 0.10); }
-html.dark .border-pink-500\/30 { border-color: rgba(59, 130, 246, 0.30); }
-html.dark .dark\:text-pink-400 { color: #93C5FD; }
-html.dark .hover\:bg-pink-500\/20:hover { background-color: rgba(59, 130, 246, 0.20); }
-
-/* Keyboard focus stays visible on the darker ink surfaces. */
-html.dark :focus-visible { outline: 2px solid #60A5FA; outline-offset: 2px; }
-
-/* Upstream pins `.dark body { background: #121214 }`; use the ink ramp instead. */
-html.dark body { background: var(--color-bg); }
+/* Pro's dark "floating slab" layer uses violet-tinted gradients (#1c1c28, rgba(26,26,36,..)).
+   decolua has flat neutral surfaces: use the palette, keep pro's soft shadows. */
+.dark .bg-surface { background-image: none; background-color: var(--color-surface); }
+.dark .bg-surface-2 { background-image: none; background-color: var(--color-surface-2); }
+.dark .bg-surface-3 { background-image: none; background-color: var(--color-surface-3); }
+.dark .neu-inset, .dark .seg-track { background-color: var(--color-bg-alt); }
+.dark aside, .dark header { background-image: none; background-color: var(--color-sidebar); }

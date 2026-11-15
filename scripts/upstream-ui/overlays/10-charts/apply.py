@@ -14,14 +14,14 @@ for p in charts:
 
 p = charts[0]
 for color in ('#14b8a6', '#f59e0b'):
-    sub(p, color, '#3B82F6')
+    sub(p, color, '#E56A4A')
 sub(p, 'stopOpacity={0.38}', 'stopOpacity={0.24}')
 sub(p, '              activeDot={{ r: 4 }}', '              activeDot={{ r: 4 }}\n              isAnimationActive={false}')
 
 for p in charts[1:]:
     s = open(p).read()
     colors = re.search(r'const COLORS = \[[^\n]+\];', s).group(0)
-    sub(p, colors, 'const COLORS = ["#3B82F6", "#94A0B4", "#78869B", "#5E6B7E", "#475467", "#3B4657", "#344052", "#2D394A"];')
+    sub(p, colors, 'const COLORS = ["#E56A4A", "#9CA3AF", "#8A9099", "#737983", "#5F646D", "#4B5058", "#3D4148", "#32353B"];')
     sub(p, 'COLORS[i % COLORS.length]', 'COLORS[Math.min(i, COLORS.length - 1)]')
     sub(p, '<Bar dataKey={viewMode} radius=', '<Bar dataKey={viewMode} isAnimationActive={false} radius=')
 
