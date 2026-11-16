@@ -480,6 +480,16 @@ fn build_gemini_core(model: &str, body: &Value, is_cli_or_ag: bool) -> Value {
 
     let mut gen_cfg = Map::new();
     gen_cfg.insert("maxOutputTokens".to_string(), json!(adjust_max_tokens(body)));
+    if let Some(modalities) = body.get("modalities").and_then(Value::as_array) {
+        let supported: Vec<&str> = modalities.iter().filter_map(|v| match v.as_str() {
+            Some("text") => Some("TEXT"),
+            Some("image") => Some("IMAGE"),
+            _ => None,
+        }).collect();
+        if !supported.is_empty() {
+            gen_cfg.insert("responseModalities".to_string(), json!(supported));
+        }
+    }
     if !model.starts_with("gemini-4-") && let Some(v) = body.get("temperature") {
         gen_cfg.insert("temperature".to_string(), v.clone());
     }
@@ -583,6 +593,15 @@ pub fn openai_to_gemini_request(
     _credentials: Option<&Value>,
 ) -> Value {
     build_gemini_core(model, body, false)
+}
+
+#[test]
+fn image_response_modalities_are_translated() {
+    let body = json!({"messages": [], "modalities": ["text", "image", "audio", 3]});
+    for request in [openai_to_gemini_request("gemini-3.1-flash-image", &body, false, None), openai_to_antigravity_request("gemini-3.1-flash-image", &body, false, None)["request"].clone()] {
+        assert_eq!(request["generationConfig"]["responseModalities"], json!(["TEXT", "IMAGE"]));
+    }
+    assert!(openai_to_gemini_request("m", &json!({"modalities":["audio"]}), false, None)["generationConfig"].get("responseModalities").is_none());
 }
 
 pub fn openai_to_gemini_cli_request(

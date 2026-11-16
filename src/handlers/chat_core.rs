@@ -503,6 +503,7 @@ fn gemini_body_to_openai(body: &Value) -> Value {
     let mut text_content = String::new();
     let mut reasoning_content = String::new();
     let mut tool_calls = Vec::new();
+    let mut images = Vec::new();
 
     if let Some(parts) = candidate
         .get("content")
@@ -510,6 +511,10 @@ fn gemini_body_to_openai(body: &Value) -> Value {
         .and_then(|p| p.as_array())
     {
         for (i, part) in parts.iter().enumerate() {
+            if let Some(inline) = part.get("inlineData") {
+                let url = crate::translator::concerns::encode_data_uri(inline.get("mimeType").and_then(Value::as_str), inline.get("data").and_then(Value::as_str).unwrap_or(""));
+                images.push(json!({"type":"image_url", "image_url":{"url":url}}));
+            }
             if part.get("thought").and_then(|v| v.as_bool()) == Some(true)
                 && let Some(t) = part.get("text").and_then(|v| v.as_str())
             {
@@ -533,6 +538,7 @@ fn gemini_body_to_openai(body: &Value) -> Value {
     }
 
     let mut message = json!({ "role": "assistant" });
+    if !images.is_empty() { message["images"] = json!(images); }
     if !text_content.is_empty() {
         message["content"] = json!(text_content);
     }
@@ -798,9 +804,11 @@ fn parse_sse_to_openai_response(raw: &str, fallback_model: &str) -> Option<Value
     let first = chunks.first()?;
     let (mut content, mut reasoning, mut finish, mut usage) = (String::new(), String::new(), json!("stop"), Value::Null);
     let mut calls = std::collections::BTreeMap::<i64, Value>::new();
+    let mut images = Vec::new();
     for chunk in &chunks {
         let choice = &chunk["choices"][0];
         let delta = &choice["delta"];
+        if let Some(items) = delta["images"].as_array() { images.extend(items.iter().cloned()); }
         if let Some(s) = delta["content"].as_str() { content.push_str(s); }
         let r = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| delta["reasoning"].as_str().filter(|s| !s.is_empty())).map(str::to_owned)
             .or_else(|| delta["reasoning_details"].as_array().map(|d| d.iter().map(|x| x.as_str().or_else(|| x["text"].as_str()).or_else(|| x["content"].as_str()).unwrap_or("")).collect()));
@@ -816,6 +824,7 @@ fn parse_sse_to_openai_response(raw: &str, fallback_model: &str) -> Option<Value
         }
     }
     let mut message = json!({"role":"assistant", "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
+    if !images.is_empty() { message["images"] = json!(images); }
     if !reasoning.is_empty() { message["reasoning_content"] = json!(reasoning); }
     if !calls.is_empty() { message["tool_calls"] = json!(calls.into_values().collect::<Vec<_>>()); }
     let mut out = json!({
@@ -842,12 +851,25 @@ fn forced_sse_folds_like_upstream() {
     assert!(parse_sse_to_openai_response("data: {\"error\":{\"message\":\"x\"}}\n", "m").unwrap()["error"].is_object());
 }
 
+#[test]
+fn gemini_images_survive_nonstream_conversion() {
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}});
+    let sse = format!("data: {}\n\ndata: {}\n\n", json!({"choices":[{"delta":{"content":"Here", "images":[image.clone()]}}]}), json!({"choices":[{"delta":{"images":[image.clone()]},"finish_reason":"stop"}]}));
+    let folded = parse_sse_to_openai_response(&sse, "m").unwrap();
+    assert_eq!(folded["choices"][0]["message"]["images"], json!([image.clone(), image.clone()]));
+    assert_eq!(openai_stream_to_json(&sse, "m")["choices"][0]["message"]["images"], json!([image.clone(), image.clone()]));
+    let direct = gemini_body_to_openai(&json!({"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"YWJj"}}]}}]}));
+    assert_eq!(direct["choices"][0]["message"]["images"], json!([image]));
+}
+
 fn openai_stream_to_json(text: &str, model: &str) -> Value {
     let mut content = String::new();
     let mut calls = std::collections::BTreeMap::<u64, Value>::new();
+    let mut images = Vec::new();
     let mut result = json!({"id":"", "object":"chat.completion", "model":model, "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]});
     for line in text.lines() {
         let Some(SseLine::Json(chunk)) = parse_sse_line(line) else { continue };
+        if let Some(items) = chunk["choices"][0]["delta"]["images"].as_array() { images.extend(items.iter().cloned()); }
         if let Some(s) = chunk["choices"][0]["delta"]["content"].as_str() { content.push_str(s); }
         if let Some(deltas) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
             for delta in deltas {
@@ -866,6 +888,7 @@ fn openai_stream_to_json(text: &str, model: &str) -> Value {
         if !chunk["choices"][0]["finish_reason"].is_null() { result["choices"][0]["finish_reason"] = chunk["choices"][0]["finish_reason"].clone(); }
     }
     result["choices"][0]["message"]["content"] = json!(content);
+    if !images.is_empty() { result["choices"][0]["message"]["images"] = json!(images); }
     if !calls.is_empty() {
         if content.is_empty() { result["choices"][0]["message"]["content"] = Value::Null; }
         result["choices"][0]["message"]["tool_calls"] = json!(calls.into_values().collect::<Vec<_>>());
