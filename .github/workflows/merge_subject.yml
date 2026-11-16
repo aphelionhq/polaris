@@ -2,6 +2,9 @@
 # Fails loudly if someone merges with another subject.
 name: "Merge subject"
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [develop]
@@ -9,6 +12,7 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check head commit subject
         env:

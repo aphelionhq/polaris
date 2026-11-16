@@ -16,6 +16,11 @@ Fixes # (issue)
 
 Commands run and what they showed (`cargo test`, `cargo clippy`, manual check in the dashboard).
 
+## Security review
+
+Authentication, credential storage/leaks, proxy-header trust, SSRF, and production-data impact.
+State `No security-sensitive changes` when applicable. Never include real credentials or payloads.
+
 ## Checklist
 
 - [ ] Branch is `NRR-<number>/<type>-<description>`, cut from `develop`
@@ -25,3 +30,6 @@ Commands run and what they showed (`cargo test`, `cargo clippy`, manual check in
 - [ ] I have performed a self-review of my code
 - [ ] I have updated the documentation where needed
 - [ ] New and existing tests pass locally
+- [ ] Regression coverage reproduces the fixed behavior
+- [ ] Security impact reviewed before functional logic
+- [ ] PR entry added to `docs/MERGES.md`; squash subject will be `improved: #N`
