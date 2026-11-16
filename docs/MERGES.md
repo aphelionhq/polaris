@@ -31,3 +31,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #24 | `NRR-025/perf-usage-daily-rollup` | perf: usage stats from daily rollups like Node | 2026-11-15 |
 | #26 | `NRR-027/ci-repository-governance` | ci: align security-first contribution and review practices | 2026-11-16 |
 | #27 | `NRR-028/fix-aphelion-branding` | fix: aphelion31 branding and Rust development version | 2026-11-16 |
+| #25 | `NRR-026/fix-upstream-rtk-antigravity` | fix: preserve Gemini image responses and bound RTK tool output traversal | 2026-11-16 |
