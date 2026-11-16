@@ -35,6 +35,10 @@ for f in ["src/app/(dashboard)/dashboard/usage/components/UsageChart.js"]:
     s = open(f).read(); assert "#8B5CF6" in s; write(f, s.replace("#8B5CF6", "#3B82F6"))
 # Branding (Rust build): name "9Router", our repo, "Built with Rust", no Telegram/modder credit.
 REPO = "https://github.com/aphelion31/9router"
+import tomllib
+with open(os.path.join(os.environ["UI_SCRIPTS"], "../../Cargo.toml"), "rb") as crate:
+    rust_version = tomllib.load(crate)["package"]["version"]
+sub("src/shared/constants/config.js", "version: pkg.version,", f'version: "{rust_version}-dev",')
 sub("src/shared/constants/config.js", 'name: "9Router Pro",', 'name: "9Router",')
 sub("src/shared/constants/config.js", 'description: "AI Infrastructure Management — by Gienetic",', 'description: "AI routing gateway. Built with Rust",')
 sub("src/shared/constants/config.js", 'repoUrl: "https://github.com/giienew/9router-pro",', f'repoUrl: "{REPO}",')
@@ -54,11 +58,13 @@ export default function ModderSocials({ className = "" }) {
   );
 }
 ''' % (REPO, re.search(r'path: ("M12 \.297[^"]*")', open("src/shared/components/ModderSocials.js").read()).group(1)))
-sub("src/shared/components/Sidebar.js", 'Modder by <span className="font-semibold text-brand-500">Gienetic</span>', 'Built with <span className="font-semibold text-brand-500">Rust</span>')
-sub("src/shared/constants/nameStyles.js", 'export const DEFAULT_NAME = "Gienetic";', 'export const DEFAULT_NAME = "9Router";')
+sub("src/shared/components/Sidebar.js", 'Modder by <span className="font-semibold text-brand-500">Gienetic</span>', 'Modder by <span className="font-semibold text-brand-500">aphelion31</span>')
+sub("src/shared/constants/nameStyles.js", 'export const DEFAULT_NAME = "Gienetic";', 'export const DEFAULT_NAME = "aphelion31";')
+sub("src/app/login/page.js", "9Router Pro", "9Router")
+sub("src/app/login/page.js", "Gienetic", "aphelion31")
 f = "src/shared/components/Footer.js"; s = open(f).read()
 s = re.sub(r'Pro edition by <span className="text-text-main font-medium">Gienetic</span>.*?</p>',
-           'Built with Rust ·{" "}\n              <a href="%s" target="_blank" rel="noreferrer" className="underline hover:text-primary transition-colors">GitHub</a>\n            </p>' % REPO, s, count=1, flags=re.S)
+           'Modder by aphelion31. Built with Rust ·{" "}\n              <a href="%s" target="_blank" rel="noreferrer" className="underline hover:text-primary transition-colors">GitHub</a>\n            </p>' % REPO, s, count=1, flags=re.S)
 s = s.replace("{APP_CONFIG.name} by Gienetic. Built on 9Router by decolua (MIT).", "{APP_CONFIG.name}. Built with Rust, UI from 9Router by decolua (MIT).")
 assert "t.me/gienetic" not in s and "by Gienetic" not in s
 write(f, s)
