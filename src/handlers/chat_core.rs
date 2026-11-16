@@ -1385,6 +1385,18 @@ pub async fn handle_chat_core(
         ));
     }
 
+    // A streaming client can receive a complete JSON response from generateContent.
+    if options.provider == "antigravity" && provider_resp.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("content-type") && value.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))) {
+        let bytes = match read_body_bytes(provider_resp.body).await {
+            Ok(bytes) => bytes,
+            Err(message) => return ChatCoreResult::Error { status: 502, message, headers: provider_resp.headers, retry_after: None },
+        };
+        provider_resp.body = match serde_json::from_slice(&bytes) {
+            Ok(value) => ExecutorBody::Json(value),
+            Err(_) => return ChatCoreResult::Error { status: 502, message: "Invalid JSON response from upstream".to_string(), headers: provider_resp.headers, retry_after: None },
+        };
+    }
+
     // Streaming path
     let rx = match provider_resp.body {
         ExecutorBody::Stream(rx) => rx,
@@ -1412,6 +1424,38 @@ pub async fn handle_chat_core(
 #[cfg(test)]
 mod header_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn antigravity_image_json_reaches_stream_and_nonstream_clients() {
+        struct Image;
+        impl Executor for Image {
+            fn execute<'a>(&'a self, _: ExecutorRequest) -> BoxFuture<'a, Result<ExecutorResponse, String>> {
+                Box::pin(async move {
+                    let payload = json!({"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Here"},{"inlineData":{"mimeType":"image/png","data":"YWJj"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}});
+                    let (tx, rx) = mpsc::channel(2);
+                    let bytes = serde_json::to_vec_pretty(&payload).unwrap();
+                    let mid = bytes.len() / 2;
+                    tx.send(Ok(bytes[..mid].to_vec())).await.unwrap();
+                    tx.send(Ok(bytes[mid..].to_vec())).await.unwrap();
+                    Ok(ExecutorResponse { status: 200, headers: vec![("content-type".into(), "application/json".into())], body: ExecutorBody::Stream(rx), url: None, response_format: None })
+                })
+            }
+        }
+        for stream in [false, true] {
+            let options = ChatCoreOptions {
+                body: json!({"stream":stream,"modalities":["text","image"],"messages":[{"role":"user","content":"draw"}]}),
+                provider: "antigravity".into(), model: "gemini-3.1-flash-image".into(),
+                credentials: Credentials::default(), source_format_override: None, endpoint_path: None, accept_header: None, user_agent: None,
+                client_tool: None, provider_session_id: None, first_response_timeout: None, token_saver: None, prompt_injections: vec![],
+            };
+            let ChatCoreResult::Success(response) = handle_chat_core(options, &Image, &ChatCoreHooks::default()).await else { panic!("request failed") };
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("data:image/png;base64,YWJj"), "{text}");
+            if stream { assert!(text.contains("data: [DONE]"), "{text}"); }
+            else { assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"]["images"][0]["image_url"]["url"], "data:image/png;base64,YWJj"); }
+        }
+    }
 
     #[tokio::test]
     async fn production_prompt_stack_reaches_claude_and_antigravity() {
