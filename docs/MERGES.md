@@ -33,3 +33,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #27 | `NRR-028/fix-aphelion-branding` | fix: aphelion31 branding and Rust development version | 2026-11-16 |
 | #25 | `NRR-026/fix-upstream-rtk-antigravity` | fix: preserve Gemini image responses and bound RTK tool output traversal | 2026-11-16 |
 | #28 | `NRR-029/fix-claude-cache-breakpoints` | fix: cache Claude tools and conversation history like Node | 2026-11-17 |
+| #29 | `NRR-030/fix-headroom-cache-prefix` | fix: skip Headroom when prompt caching is in use | 2026-11-17 |
