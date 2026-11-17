@@ -1131,7 +1131,11 @@ pub async fn handle_chat_core(
         tracing::debug!("{line}");
     }
 
-    if ts_cfg.token_saver_enabled && ts_cfg.headroom_enabled
+    // Headroom rewrites history and its output drifts between turns (e.g. delta 4195 vs 5678 on the
+    // same session), which breaks the prompt-cache prefix: one drift turns a ~320K cached read into
+    // a ~290K cache write to save ~5K tokens. Skip it when the request relies on prompt caching.
+    let uses_prompt_cache = translated_body.to_string().contains("\"cache_control\"");
+    if ts_cfg.token_saver_enabled && ts_cfg.headroom_enabled && !uses_prompt_cache
         && let Err(reason) = crate::services::headroom::compress_with_headroom(
             &mut translated_body, &ts_cfg.headroom_url, &upstream_model, &target_format,
             ts_cfg.headroom_timeout_ms, ts_cfg.headroom_compress_user_messages,
@@ -1454,6 +1458,40 @@ mod header_tests {
             assert!(text.contains("data:image/png;base64,YWJj"), "{text}");
             if stream { assert!(text.contains("data: [DONE]"), "{text}"); }
             else { assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"]["images"][0]["image_url"]["url"], "data:image/png;base64,YWJj"); }
+        }
+    }
+
+    #[tokio::test]
+    async fn headroom_skipped_when_prompt_cache_in_use() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let app = axum::Router::new().route("/v1/compress", axum::routing::post(|axum::Json(b): axum::Json<Value>| async move {
+            HITS.fetch_add(1, Ordering::SeqCst);
+            axum::Json(json!({"messages": b["messages"], "tokens_saved": 0}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        struct Ok200;
+        impl Executor for Ok200 {
+            fn execute<'a>(&'a self, _: ExecutorRequest) -> BoxFuture<'a, Result<ExecutorResponse, String>> {
+                Box::pin(async { Ok(ExecutorResponse { status: 200, headers: vec![], body: ExecutorBody::Json(json!({})), url: None, response_format: None }) })
+            }
+        }
+        let tool_log = "line\n".repeat(500);
+        for (provider, model, expect) in [("claude", "claude-opus-5-5", 0), ("codex", "gpt-6.1-terra", 1)] {
+            let before = HITS.load(Ordering::SeqCst);
+            let options = ChatCoreOptions {
+                body: json!({"stream":false,"messages":[{"role":"user","content":"run"},{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":tool_log},{"role":"user","content":"next"}]}),
+                provider: provider.into(), model: model.into(),
+                credentials: Credentials { access_token: Some("synthetic".into()), ..Default::default() },
+                source_format_override: None, endpoint_path: None, accept_header: None, user_agent: None,
+                client_tool: None, provider_session_id: None, first_response_timeout: None,
+                token_saver: Some(TokenSaverConfig { token_saver_enabled: true, headroom_enabled: true, headroom_url: url.clone(), headroom_timeout_ms: 3000, ..Default::default() }),
+                prompt_injections: vec![],
+            };
+            let _ = handle_chat_core(options, &Ok200, &ChatCoreHooks::default()).await;
+            assert_eq!(HITS.load(Ordering::SeqCst) - before, expect, "{provider}");
         }
     }
 
