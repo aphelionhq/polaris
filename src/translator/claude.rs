@@ -632,9 +632,48 @@ fn openai_to_claude_request_core(
 
     claude_messages = fix_tool_use_ordering(claude_messages);
     ensure_trailing_user_turn(&mut claude_messages);
+    if !for_antigravity {
+        add_cache_breakpoints(&mut result, &mut claude_messages);
+    }
     result.insert("messages".to_string(), Value::Array(claude_messages));
 
     Value::Object(result)
+}
+
+/// Upstream openai-to-claude.js: besides the system block, cache the tool list (1h) and the
+/// conversation up to the last assistant turn (5m). Without the history breakpoint every turn of
+/// a long agent session re-reads the whole history as uncached input.
+fn add_cache_breakpoints(result: &mut serde_json::Map<String, Value>, messages: &mut [Value]) {
+    if let Some(last) = result.get_mut("tools").and_then(Value::as_array_mut).and_then(|t| t.last_mut()) {
+        last["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
+    }
+    let cacheable = [claude_block::TEXT, claude_block::TOOL_USE, claude_block::TOOL_RESULT, claude_block::IMAGE];
+    if let Some(blocks) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m["role"] == role::ASSISTANT && m["content"].as_array().is_some_and(|c| !c.is_empty()))
+        .and_then(|m| m["content"].as_array_mut())
+        && let Some(block) = blocks.iter_mut().rev().find(|b| b["type"].as_str().is_some_and(|t| cacheable.contains(&t)))
+    {
+        block["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
+#[test]
+fn caches_tools_and_history_like_upstream() {
+    let body = json!({"messages":[
+        {"role":"system","content":"sys"},
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":"hello"},
+        {"role":"user","content":"again"}],
+        "tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}]});
+    let out = openai_to_claude_request("claude-opus-5-5", &body, false, None);
+    assert_eq!(out["tools"][1]["cache_control"]["ttl"], "1h");
+    assert!(out["tools"][0].get("cache_control").is_none());
+    let assistant = out["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(assistant["content"].as_array().unwrap().last().unwrap()["cache_control"]["type"], "ephemeral");
+    let markers = out.to_string().matches("cache_control").count();
+    assert!(markers <= 4, "{markers}");
 }
 
 pub fn openai_to_claude_request(
