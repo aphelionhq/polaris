@@ -1021,7 +1021,8 @@ impl ChatHooks for Hooks {
         Box::pin(async move {
             let antigravity_token = self.state.db.lock().ok().and_then(|db| db.query_row("SELECT provider,data FROM providerConnections WHERE id=?1", [connection_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()).and_then(|(p, raw)| (p == "antigravity" && matches!(status, 409 | 429)).then(|| crate::crypto::parse_data(&raw)?.get("accessToken")?.as_str().map(str::to_owned)).flatten());
             if let Some(token) = antigravity_token { crate::services::antigravity_quota::on_error(connection_id, model, &token).await; }
-            let fallback = matches!(status, 401..=404 | 408 | 409 | 429 | 500..=599);
+            let fallback = matches!(status, 401..=404 | 408 | 409 | 429 | 500..=599)
+                || crate::routing::classify::is_codex_unsupported_model(message);
             if fallback && let Ok(db) = self.state.db.lock() {
                 let result = (|| -> rusqlite::Result<()> {
                     let (raw, provider): (String, String) = db.query_row("SELECT data,provider FROM providerConnections WHERE id=?1", [connection_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1029,7 +1030,7 @@ impl ChatHooks for Hooks {
                     let mut data: Value = serde_json::from_str(&raw).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
                     let level = data["backoffLevel"].as_u64().unwrap_or(0).min(15);
                     let verdict = crate::routing::classify::classify(&provider, status, message, crate::routing::classify::now_ms());
-                    let seconds = if provider == "antigravity" && let Some(reset) = crate::services::antigravity_quota::reset_seconds(connection_id, model) { reset.max(2_u64.saturating_mul(1_u64 << level.min(14)).min(300)) } else if provider == "codex" && message.to_ascii_lowercase().contains("model is not supported when using codex with a chatgpt account") { 1800 } else if message.to_ascii_lowercase().contains("request not allowed") { 5 } else { match verdict {
+                    let seconds = if provider == "antigravity" && let Some(reset) = crate::services::antigravity_quota::reset_seconds(connection_id, model) { reset.max(2_u64.saturating_mul(1_u64 << level.min(14)).min(300)) } else if provider == "codex" && crate::routing::classify::is_codex_unsupported_model(message) { 1800 } else if message.to_ascii_lowercase().contains("request not allowed") { 5 } else { match verdict {
                         crate::routing::classify::Verdict::Backoff => {
                             let next = (level + 1).min(15);
                             data["backoffLevel"] = json!(next);

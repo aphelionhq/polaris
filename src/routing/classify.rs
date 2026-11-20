@@ -36,6 +36,20 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Codex answers HTTP 400 when one ChatGPT account cannot serve a model; another account can
+/// (upstream errorConfig.js treats it as a per-account cooldown, so fallback continues).
+pub fn is_codex_unsupported_model(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("model is not supported when using codex with a chatgpt account")
+}
+
+#[test]
+fn codex_unsupported_model_is_account_scoped() {
+    assert!(is_codex_unsupported_model("The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account."));
+    assert!(!is_codex_unsupported_model("invalid request: messages required"));
+    assert_eq!(classify("codex", 400, "The 'gpt-6.1-terra' model is not supported when using Codex with a ChatGPT account.", 0), Verdict::Fixed(MAX_RATE_LIMIT_COOLDOWN));
+    assert_eq!(classify("codex", 400, "invalid request", 0), Verdict::RequestScoped);
+}
+
 /// `retry_after` is the upstream `retry-after` header in seconds, when present.
 pub fn classify(provider: &str, status: u16, body: &str, now_ms: u64) -> Verdict {
     classify_with_retry_after(provider, status, body, None, now_ms)
@@ -49,6 +63,9 @@ pub fn classify_with_retry_after(
     now_ms: u64,
 ) -> Verdict {
     let lower = body.to_ascii_lowercase();
+    if provider == "codex" && is_codex_unsupported_model(body) {
+        return Verdict::Fixed(MAX_RATE_LIMIT_COOLDOWN);
+    }
     if (400..500).contains(&status) && !matches!(status, 401 | 402 | 403 | 404 | 429) {
         return Verdict::RequestScoped;
     }
