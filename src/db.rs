@@ -408,6 +408,18 @@ fn settings_defaults_fill_missing_keys_only() {
     assert_eq!(merge_with_defaults(serde_json::json!({"rtkEnabled": false}))["rtkEnabled"], false);
 }
 
+pub fn key_usage_in_window(conn: &Connection, raw_key: &str, window_secs: i64) -> i64 {
+    let modifier = format!("-{window_secs} seconds");
+    conn.query_row(
+        "SELECT COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)
+         FROM usageHistory WHERE apiKey IN (?1, (SELECT id FROM apiKeys WHERE key = ?1))
+         AND timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)",
+        params![raw_key, modifier],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
 /// Settings row `id = 1`, merged over the upstream defaults. Missing row reads as the defaults.
 pub fn settings_get(conn: &Connection) -> Result<serde_json::Value> {
     Ok(merge_with_defaults(settings_get_raw(conn)?))

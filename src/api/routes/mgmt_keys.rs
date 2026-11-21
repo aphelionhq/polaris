@@ -209,16 +209,7 @@ fn set_kv_json(conn: &Connection, scope: &str, key: &str, val: Option<&Value>) -
     Ok(())
 }
 
-fn key_usage_in_window(conn: &Connection, raw_key: &str, window_secs: i64) -> i64 {
-    let modifier = format!("-{window_secs} seconds");
-    conn.query_row(
-        "SELECT COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)
-         FROM usageHistory WHERE apiKey = ?1 AND timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)",
-        params![raw_key, modifier],
-        |r| r.get(0),
-    )
-    .unwrap_or(0)
-}
+use crate::db::key_usage_in_window;
 
 fn read_key_rows(conn: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(

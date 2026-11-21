@@ -126,7 +126,8 @@ fn make_router_with_db(
         .route("/v1/chat/completions", post(completion))
         .route("/v1/messages", post(completion))
         .route("/v1/responses", post(completion))
-        .route("/v1/models", get(models))
+        .route("/v1", get(models).options(models_preflight))
+        .route("/v1/models", get(models).options(models_preflight))
         .route("/v1beta/models/{*path}", post(gemini))
         .merge(crate::api::routes::v1())
         .route_layer(middleware::from_fn_with_state(state.clone(), api_auth));
@@ -189,6 +190,23 @@ fn make_router_with_db(
     (router, db)
 }
 
+fn dashboard_tunnel_blocked(s: &AppState, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    let Ok(settings) = s.db.lock().map_err(|_| ()).and_then(|db| crate::db::settings_get(&db).map_err(|_| ())) else {
+        return true;
+    };
+    if settings["tunnelDashboardAccess"] == true {
+        return false;
+    }
+    // ponytail: match configured tunnel hosts as Pro does; proxies must preserve Host.
+    let host = uri.authority().cloned().or_else(|| {
+        headers.get(header::HOST)?.to_str().ok()?.parse::<axum::http::uri::Authority>().ok()
+    });
+    host.is_some_and(|host| ["tunnelUrl", "tailscaleUrl"].iter().any(|key| {
+        settings[*key].as_str().and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(|h| h.eq_ignore_ascii_case(host.host()))) == Some(true)
+    }))
+}
+
 /// Static upstream UI. `/dashboard*` needs a session cookie, as the Node dashboard does.
 async fn upstream_ui(root: &std::path::Path, s: &AppState, req: axum::extract::Request) -> Response {
     if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
@@ -199,7 +217,8 @@ async fn upstream_ui(root: &std::path::Path, s: &AppState, req: axum::extract::R
         return (StatusCode::NOT_FOUND, Json(json!({"error":"Not found"}))).into_response();
     }
     let gated = path == "/dashboard" || path.starts_with("/dashboard/");
-    if gated && !has_valid_auth_cookie(req.headers(), s.jwt_secret.as_deref()) {
+    if gated && (dashboard_tunnel_blocked(s, req.headers(), req.uri())
+        || !has_valid_auth_cookie(req.headers(), s.jwt_secret.as_deref())) {
         return Redirect::to("/login").into_response();
     }
     crate::ui::serve(root, path).await
@@ -341,7 +360,8 @@ async fn dashboard_page_auth(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if !has_valid_auth_cookie(request.headers(), s.jwt_secret.as_deref()) {
+    if dashboard_tunnel_blocked(&s, request.headers(), request.uri())
+        || !has_valid_auth_cookie(request.headers(), s.jwt_secret.as_deref()) {
         return Redirect::to("/login").into_response();
     }
     next.run(request).await
@@ -367,6 +387,11 @@ async fn api_auth(
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    if request.method() == axum::http::Method::OPTIONS
+        && matches!(request.uri().path(), "/v1" | "/v1/models")
+    {
+        return next.run(request).await;
+    }
     let headers = request.headers();
     let key = headers
         .get("authorization")
@@ -400,6 +425,21 @@ async fn api_auth(
         }
         request.extensions_mut().insert(access);
         request.extensions_mut().insert(ApiKeyId(key_id.clone()));
+    }
+    let tpm = s.db.lock().ok().and_then(|db| {
+        let raw = crate::db::kv_get(&db, "keyLimits", &key_id).ok()??;
+        let config: Value = serde_json::from_str(&raw).ok()?;
+        let limit = config["tpm"].as_i64().filter(|&n| n > 0)?;
+        // ponytail: count recorded usage like Pro; no reservation for unfinished streams.
+        let used = crate::db::key_usage_in_window(&db, &raw_key, 60);
+        (used >= limit).then_some((used, limit))
+    });
+    if let Some((used, limit)) = tpm {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            Json(json!({"error": format!("API key rate limit exceeded ({used}/{limit} tokens in the last minute)")})),
+        ).into_response();
     }
     let has_quota = s.db.lock().ok().and_then(|db| crate::db::kv_get(&db, "keyQuotas", &key_id).ok().flatten()).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).is_some_and(|q| q["enabled"] != false && q["limit"].as_i64().is_some_and(|n| n > 0));
     let quota = s.db.lock().ok().and_then(|db| quota_verdict(&db, &key_id, &raw_key));
@@ -501,6 +541,14 @@ async fn usage(State(s): State<AppState>, Query(q): Query<HashMap<String, String
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+async fn models_preflight() -> impl IntoResponse {
+    [
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
+        (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+    ]
+}
+
 async fn models(State(state): State<AppState>, access: Option<axum::extract::Extension<crate::services::key_access::KeyAccess>>, key_id: Option<axum::extract::Extension<ApiKeyId>>) -> Json<Value> {
     let cache_key = crate::services::models_list_cache::cache_key(key_id.as_ref().map(|k| k.0.0.as_str()));
     if let Some(cached) = crate::services::models_list_cache::get(&cache_key) {
@@ -1550,6 +1598,27 @@ mod tests {
         assert!(urls.contains(&"http://a:8080") && urls.contains(&"http://b:8080"));
     }
     #[tokio::test]
+    async fn tpm_counts_both_usage_formats_and_ignores_old_or_other_key_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&db).unwrap();
+        db.execute("INSERT INTO apiKeys(id,key,createdAt) VALUES('tpm-id','tpm-secret','now')", []).unwrap();
+        db.execute_batch("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens) VALUES
+            (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'tpm-id', 2, 1),
+            (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'tpm-secret', 1, 1),
+            (strftime('%Y-%m-%dT%H:%M:%fZ','now','-61 seconds'), 'tpm-id', 100, 100),
+            (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'other-id', 100, 100);").unwrap();
+        let db = Arc::new(Mutex::new(db));
+        for (limit, expected) in [(6, StatusCode::OK), (5, StatusCode::TOO_MANY_REQUESTS)] {
+            crate::db::kv_set(&db.lock().unwrap(), "keyLimits", "tpm-id", &json!({"tpm":limit}).to_string()).unwrap();
+            let response = make_router_with_db(db.clone(), None).0.oneshot(Request::get("/v1/models")
+                .header("authorization", "Bearer tpm-secret").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if limit == 5 {
+                assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+            }
+        }
+    }
+    #[tokio::test]
     async fn configured_quota_blocks_exhausted_key() {
         let db = Connection::open_in_memory().unwrap();
         crate::db::migrate(&db).unwrap();
@@ -1939,6 +2008,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_blocks_configured_tunnel_host_even_with_valid_cookie() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&db).unwrap();
+        crate::db::settings_put(&db, &json!({"tunnelDashboardAccess":false,"tunnelUrl":"https://example.test","tailscaleUrl":"https://tail.example.test"})).unwrap();
+        let app = make_router(db, Some(b"test-secret".to_vec()));
+        for (host, status) in [("EXAMPLE.test:443", 303), ("tail.example.test", 303), ("localhost", 200)] {
+            let response = app.clone().oneshot(Request::get("/dashboard").header("host", host)
+                .header("cookie", format!("auth_token={}", token())).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{host}");
+        }
+    }
+
+    #[tokio::test]
     async fn all_dashboard_pages_require_auth_and_return_200_when_logged_in() {
         let paths = [
             "/dashboard",
@@ -2005,6 +2087,23 @@ mod tests {
             assert!(html.contains("/dashboard/app.js"), "missing app.js on {p}");
         }
     }
+    #[tokio::test]
+    async fn model_list_alias_matches_auth_and_preflight() {
+        let app = test_router();
+        let mut bodies = Vec::new();
+        for path in ["/v1", "/v1/models"] {
+            let response = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let response = app.clone().oneshot(Request::builder().method("OPTIONS").uri(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, OPTIONS");
+            let response = app.clone().oneshot(Request::get(path).header("authorization", "Bearer secret").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            bodies.push(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap());
+        }
+        assert_eq!(bodies[0], bodies[1]);
+    }
+
     #[tokio::test]
     async fn next_rewrite_aliases_reach_v1_routes() {
         assert_eq!(rewrite_path("/api/v1/models").as_deref(), Some("/v1/models"));
