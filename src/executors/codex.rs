@@ -219,6 +219,15 @@ pub fn prepare(
         }
     }
 
+    // ponytail: gpt-6.2 rejects none/minimal (400 "Supported values are: low..max"); clamp to low.
+    // Extend the prefix list if other models start rejecting them too.
+    if model.starts_with("gpt-6.2")
+        && let Some(effort) = obj.get_mut("reasoning").and_then(|r| r.get_mut("effort"))
+        && matches!(effort.as_str(), Some("none" | "minimal"))
+    {
+        *effort = json!("low");
+    }
+
     if obj.get("reasoning").is_some_and(Value::is_object) {
         let include = obj
             .entry("include")
@@ -286,6 +295,15 @@ mod tests {
         assert_eq!(body["instructions"], "policy");
         assert_eq!(body["tools"][0]["name"], "skill_view");
         assert!(!headers.iter().any(|(key, _)| *key == "x-openai-internal-codex-responses-lite"));
+    }
+
+    #[test]
+    fn gpt_6_2_clamps_unsupported_low_efforts() {
+        for (model, effort, want) in [("gpt-6.2-sol", "none", "low"), ("gpt-6.2-sol", "minimal", "low"), ("gpt-6.2-sol", "xhigh", "xhigh"), ("gpt-6.1-sol", "minimal", "minimal")] {
+            let mut body = json!({"model":model,"input":[],"reasoning":{"effort":effort}});
+            prepare(&mut body, None).unwrap();
+            assert_eq!(body["reasoning"]["effort"], want, "{model} {effort}");
+        }
     }
 
     #[test]
