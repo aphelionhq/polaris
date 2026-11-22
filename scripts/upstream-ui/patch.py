@@ -115,6 +115,9 @@ s = s.replace(anchor, '''              Custom color
 write(f, s)
 # Changelog: read our own merge log, served by the Rust backend from the UI dir.
 sub("src/shared/constants/config.js", 'changelogUrl: "https://raw.githubusercontent.com/giienew/9router-pro/refs/heads/master/CHANGELOG-PRO.md",', 'changelogUrl: "/CHANGELOG.md",')
+# Count legacy DeepSeek Web connections saved as apikey alongside cookie connections.
+sub(f"{D}/providers/page.js", "stats={getProviderStats(key, authType)}\n                  authType={authType}",
+    'stats={getProviderStats(key, key === "deepseek-web" && authType === "cookie" ? ["cookie", "apikey"] : authType)}\n                  authType={authType}')
 # Claude reset grants: the Fable launch grant clears only seven_day_overage_included, a full reset clears
 # seven_day too. Upstream labels both "weekly", so users read a Fable-only reset as a full reset.
 PL = f"{D}/usage/components/ProviderLimits/index.js"
