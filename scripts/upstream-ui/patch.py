@@ -117,13 +117,15 @@ write(f, s)
 sub("src/shared/constants/config.js", 'changelogUrl: "https://raw.githubusercontent.com/giienew/9router-pro/refs/heads/master/CHANGELOG-PRO.md",', 'changelogUrl: "/CHANGELOG.md",')
 # List Muse alongside the existing Web providers without implying API-key support.
 sub(f"{D}/providers/page.js", '        {apikeyConnected.length > 0 && (',
-    '''      <section aria-label="Muse Web" className="rounded-lg border border-border p-4 text-sm">
-        <strong>Muse Web</strong>
-        <p className="text-text-muted">Uses a browser session, not an API key. Image and video generation are unavailable on this server.</p>
-        <Link className="mr-4 underline" href="/dashboard/media-providers/image/muse-web/">Image settings</Link>
-        <Link className="underline" href="/dashboard/media-providers/video/muse-web/">Video settings</Link>
-      </section>
-        {apikeyConnected.length > 0 && (''')
+    '        {(apikeyConnected.length > 0 || webCookieEntries.length > 0) && (')
+sub(f"{D}/providers/page.js", '!info.hidden &&\n        (info.serviceKinds ?? ["llm"]).includes("llm") &&\n        matchSearch(info.name)',
+    '!info.hidden &&\n        (key === "muse-web" || (info.serviceKinds ?? ["llm"]).includes("llm")) &&\n        matchSearch(info.name)')
+sub(f"{D}/providers/page.js", '{allDisabled ? (\n                  <Badge variant="default" size="sm">',
+    '''{providerId === "muse-web" ? (
+                  <Badge variant="default" size="sm">Browser session · Unsupported</Badge>
+                ) : allDisabled ? (
+                  <Badge variant="default" size="sm">''')
+sub(f"{D}/providers/page.js", '{stats.total > 0 && (', '{providerId !== "muse-web" && stats.total > 0 && (')
 sub(f"{D}/media-providers/[kind]/[id]/PageClient.js", 'loginProviderId={!isCustom && WEB_LOGIN_PROVIDERS.has(id) ? id : null}',
     'loginProviderId={!isCustom && id !== "muse-web" && WEB_LOGIN_PROVIDERS.has(id) ? id : null}')
 sub(f"{D}/providers/page.js", "stats={getProviderStats(key, authType)}\n                  authType={authType}",
@@ -133,7 +135,7 @@ sub(f"{D}/providers/[id]/PageClient.js", '<WebLoginButton providerId={providerId
     '''providerId === "deepseek-web" ? (
                       <p className="text-sm text-text-muted">Browser login is unavailable on this server. For new API connections, use the <a className="underline" href="https://platform.deepseek.com/">official DeepSeek API</a>.</p>
                     ) : providerId === "muse-web" ? (
-                      <p className="text-sm text-text-muted">Browser login is unavailable on this server. Sign in directly at <a className="underline" href="https://muse.ai/">Muse AI</a>. Signing in there does not connect your account to 9Router.</p>
+                      <p className="text-sm text-text-muted">Browser login is unavailable on this server. Sign in directly at <a className="underline" href="https://muse.ai/">Muse AI</a>. Signing in there does not connect your account to 9Router. <a className="underline" href="/dashboard/media-providers/image/muse-web/">Image settings</a> · <a className="underline" href="/dashboard/media-providers/video/muse-web/">Video settings</a>.</p>
                     ) : <WebLoginButton providerId={providerId} onConnected={fetchConnections} />''')
 # Claude reset grants: the Fable launch grant clears only seven_day_overage_included, a full reset clears
 # seven_day too. Upstream labels both "weekly", so users read a Fable-only reset as a full reset.
