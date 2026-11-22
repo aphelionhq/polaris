@@ -45,3 +45,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #42 | `NRR-039/fix-muse-web-login` | fix: clarify unsupported Muse AI Web login | 2026-11-22 |
 
 | #43 | `NRR-040/fix-muse-discovery` | fix: link Muse Web media settings from Providers | 2026-11-22 |
+| #44 | `NRR-041/fix-muse-provider-section` | fix: show Muse Web under API Key Providers | 2026-11-22 |
