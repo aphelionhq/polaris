@@ -118,6 +118,11 @@ sub("src/shared/constants/config.js", 'changelogUrl: "https://raw.githubusercont
 # Count legacy DeepSeek Web connections saved as apikey alongside cookie connections.
 sub(f"{D}/providers/page.js", "stats={getProviderStats(key, authType)}\n                  authType={authType}",
     'stats={getProviderStats(key, key === "deepseek-web" && authType === "cookie" ? ["cookie", "apikey"] : authType)}\n                  authType={authType}')
+# Rust has no interactive browser login. Keep existing connections and manual controls intact.
+sub(f"{D}/providers/[id]/PageClient.js", '<WebLoginButton providerId={providerId} onConnected={fetchConnections} />',
+    '''providerId === "deepseek-web" ? (
+                      <p className="text-sm text-text-muted">Browser login is unavailable on this server. For new API connections, use the <a className="underline" href="https://platform.deepseek.com/">official DeepSeek API</a>.</p>
+                    ) : <WebLoginButton providerId={providerId} onConnected={fetchConnections} />''')
 # Claude reset grants: the Fable launch grant clears only seven_day_overage_included, a full reset clears
 # seven_day too. Upstream labels both "weekly", so users read a Fable-only reset as a full reset.
 PL = f"{D}/usage/components/ProviderLimits/index.js"
