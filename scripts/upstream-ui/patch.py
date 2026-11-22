@@ -116,6 +116,16 @@ write(f, s)
 # Changelog: read our own merge log, served by the Rust backend from the UI dir.
 sub("src/shared/constants/config.js", 'changelogUrl: "https://raw.githubusercontent.com/giienew/9router-pro/refs/heads/master/CHANGELOG-PRO.md",', 'changelogUrl: "/CHANGELOG.md",')
 # Count legacy DeepSeek Web connections saved as apikey alongside cookie connections.
+sub(f"{D}/providers/page.js", '<div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">',
+    '''<div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">
+      <section aria-label="Muse Web" className="rounded-lg border border-border p-4 text-sm">
+        <strong>Muse Web</strong>
+        <p className="text-text-muted">Image and video generation are unavailable on this server.</p>
+        <Link className="mr-4 underline" href="/dashboard/media-providers/image/muse-web/">Image settings</Link>
+        <Link className="underline" href="/dashboard/media-providers/video/muse-web/">Video settings</Link>
+      </section>''')
+sub(f"{D}/media-providers/[kind]/[id]/PageClient.js", 'loginProviderId={!isCustom && WEB_LOGIN_PROVIDERS.has(id) ? id : null}',
+    'loginProviderId={!isCustom && id !== "muse-web" && WEB_LOGIN_PROVIDERS.has(id) ? id : null}')
 sub(f"{D}/providers/page.js", "stats={getProviderStats(key, authType)}\n                  authType={authType}",
     'stats={getProviderStats(key, key === "deepseek-web" && authType === "cookie" ? ["cookie", "apikey"] : authType)}\n                  authType={authType}')
 # Rust has no interactive browser login. Keep existing connections and manual controls intact.

@@ -43,3 +43,5 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #40 | `NRR-037/fix-deepseek-web-count` | fix: count legacy DeepSeek Web connections | 2026-11-22 |
 | #41 | `NRR-038/fix-web-login-ui` | fix: clarify unsupported DeepSeek Web login | 2026-11-22 |
 | #42 | `NRR-039/fix-muse-web-login` | fix: clarify unsupported Muse AI Web login | 2026-11-22 |
+
+| #43 | `NRR-040/fix-muse-discovery` | fix: link Muse Web media settings from Providers | 2026-11-22 |
