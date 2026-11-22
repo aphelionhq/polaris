@@ -978,12 +978,14 @@ async fn usage_request_details(
 
     let mut details = Vec::new();
     if let Ok(mut stmt) = db.prepare(&format!(
-        "SELECT data FROM requestDetails {where_clause} ORDER BY timestamp DESC LIMIT ? OFFSET ?"
-    )) && let Ok(rows) = stmt.query_map(qp_refs.as_slice(), |r| r.get::<_, String>(0))
+        "SELECT data, timestamp, status FROM requestDetails {where_clause} ORDER BY timestamp DESC LIMIT ? OFFSET ?"
+    )) && let Ok(rows) = stmt.query_map(qp_refs.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
     {
-        for ds in rows.flatten() {
+        for (ds, timestamp, status) in rows.flatten() {
             if let Ok(mut obj) = serde_json::from_str::<Value>(&ds) {
                 if let Some(map) = obj.as_object_mut() {
+                    map.entry("timestamp").or_insert_with(|| json!(timestamp));
+                    map.entry("status").or_insert_with(|| json!(status));
                     for key in ["request", "providerRequest", "providerResponse", "response"] {
                         if map.contains_key(key) {
                             map.insert(key.to_string(), json!({ "redacted": true }));
@@ -1532,6 +1534,8 @@ mod tests {
         let v: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(v["details"][0]["request"]["redacted"], true);
+        assert!(v["details"][0]["timestamp"].is_string());
+        assert_eq!(v["details"][0]["status"], "200");
 
         let res = app
             .clone()

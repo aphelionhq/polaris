@@ -1,7 +1,5 @@
-//! `GET /v1/models/{kind}` and `GET /v1/models/{provider}/{model}`. Port of the kind-slug and
-//! single-model branches in `v1/models/[...model]/route.js`. Registry-backed: the JS dynamic layer
-//! (connections, combos, custom models, key restrictions) is not ported, so kind filters
-//! return registry entries only and the restricted-key filter is not applied (see API key access in server.rs).
+//! Kind listings use the registry. Single-model lookups use the same dynamic, key-filtered
+//! catalog as `GET /v1/models`.
 use axum::{
     Json, Router,
     extract::Path,
@@ -32,7 +30,7 @@ fn model_kind(m: &providers::Model) -> &str {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v1/models/{*model}", get(by_path))
+    Router::new().route("/v1/models/{*model}", get(by_path).options(crate::server::models_preflight))
 }
 
 async fn by_path(
@@ -65,16 +63,9 @@ async fn by_path(
         let data: Vec<Value> = data.into_iter().filter(|e| visible(e)).collect();
         return Json(json!({"object":"list","data":data})).into_response();
     }
-    let found = model.split_once('/').and_then(|(alias, id)| {
-        let p = providers::lookup(alias)?;
-        let m = p.models.iter().find(|m| m.id == id && model_kind(m) == "llm")?;
-        Some(json!({
-            "id": format!("{}/{}", p.alias, m.id),
-            "object": "model",
-            "owned_by": p.id,
-        }))
-    });
-    match found.filter(|v| visible(v)) {
+    let catalog = crate::server::build_models_list(&state, access.map(|a| a.0)).await;
+    let found = catalog["data"].as_array().and_then(|models| models.iter().find(|v| v["id"] == model));
+    match found {
         Some(v) => Json(v).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -99,6 +90,21 @@ mod tests {
         let (status, v) = call(router, Request::get("/v1/models/nope/none").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(v["error"]["code"], "model_not_found");
+    }
+
+    #[tokio::test]
+    async fn single_lookup_matches_dynamic_catalog() {
+        let (router, db) = app();
+        {
+            let db = db.lock().unwrap();
+            db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('single','commandcode','apikey',1,?1,'now','now')", [r#"{"providerSpecificData":{"enabledModels":["custom-seat","disabled-seat"]}}"#]).unwrap();
+            crate::db::kv_set(&db, "disabledModels", "cmc", r#"["disabled-seat"]"#).unwrap();
+        }
+        for (id, expected) in [("cmc/custom-seat", StatusCode::OK), ("cmc/disabled-seat", StatusCode::NOT_FOUND)] {
+            let (status, body) = call(router.clone(), Request::get(format!("/v1/models/{id}")).header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
+            assert_eq!(status, expected);
+            if status == StatusCode::OK { assert_eq!(body["id"], id); }
+        }
     }
 
     #[tokio::test]

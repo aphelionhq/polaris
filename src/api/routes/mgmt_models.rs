@@ -8,7 +8,7 @@ use axum::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 fn err(code: StatusCode, msg: &str) -> Response {
@@ -609,6 +609,23 @@ async fn models_list(State(s): State<AppState>) -> Response {
         }
     }
 
+    let node_prefixes: HashMap<String, String> = (|| -> rusqlite::Result<_> {
+        let mut stmt = db.prepare("SELECT id,data FROM providerNodes WHERE type IN ('openai-compatible','anthropic-compatible','custom-embedding') ORDER BY CASE type WHEN 'openai-compatible' THEN 0 WHEN 'anthropic-compatible' THEN 1 ELSE 2 END,createdAt,id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut prefixes = HashMap::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let (id, raw) = row?;
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue };
+            if let Some(prefix) = data["prefix"].as_str().filter(|s| !s.is_empty() && !s.contains('/'))
+                && crate::providers::lookup(prefix).is_none() && seen.insert(prefix.to_owned())
+            {
+                prefixes.insert(id, prefix.to_owned());
+            }
+        }
+        Ok(prefixes)
+    })().unwrap_or_default();
+
     for cm in custom_rows {
         let Some(id) = cm["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
@@ -654,16 +671,16 @@ async fn models_list(State(s): State<AppState>) -> Response {
                 }
             }
         }
-        let alias = aliases
-            .get(&key)
-            .and_then(Value::as_str)
-            .unwrap_or(id);
+        let alias = aliases.get(&key).and_then(Value::as_str).unwrap_or(id);
+        let display = node_prefixes.get(provider_alias).map(String::as_str).unwrap_or(provider_alias);
+        let routed = format!("{display}/{id}");
         models.push(json!({
-            "provider": provider_alias,
+            "provider": display,
             "model": id,
             "name": cm["name"].as_str().unwrap_or(id),
-            "fullModel": key,
-            "routedModel": key,
+            "fullModel": routed,
+            "routedModel": routed,
+            "storageFullModel": key,
             "alias": alias,
             "caps": caps,
         }));
@@ -1022,33 +1039,70 @@ async fn catalog_sync_get() -> Response {
 }
 
 async fn catalog_sync_post() -> Response {
+    match sync_catalog().await {
+        Ok(result) => Json(json!({"success":true,"result":result})).into_response(),
+        Err(msg) => err(StatusCode::SERVICE_UNAVAILABLE, &msg),
+    }
+}
+
+pub(crate) fn start_catalog_sync() {
+    if std::env::var("MODEL_CATALOG_SYNC").is_ok_and(|v| v.eq_ignore_ascii_case("off")) { return; }
+    tokio::spawn(async {
+        use std::time::Duration;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let delay = match sync_catalog().await {
+                Ok(_) => 86400,
+                Err(error) => {
+                    tracing::warn!(%error, "catalog sync failed");
+                    1800
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+    });
+}
+
+async fn sync_catalog() -> Result<Value, String> {
+    let url = std::env::var("CATALOG_SYNC_URL")
+        .unwrap_or_else(|_| "https://models.dev/api.json".to_string());
+    fetch_catalog(&url).await
+}
+
+async fn fetch_catalog(url: &str) -> Result<Value, String> {
+    // ponytail: only sync status; persist capability overrides before using this data for routing.
     {
         let mut st = catalog_sync_state().lock().unwrap();
         if st.syncing {
-            return err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                st.last_error.as_deref().unwrap_or("sync in progress"),
-            );
+            return Err("sync in progress".into());
         }
         st.syncing = true;
     }
-    let url = std::env::var("CATALOG_SYNC_URL")
-        .unwrap_or_else(|_| "https://models.dev/api.json".to_string());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { catalog_sync_state().lock().unwrap().syncing = false; }
+    }
+    let _reset = Reset;
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_default();
-    let res = client.get(&url).send().await;
-    let payload = match res {
-        Ok(resp) if resp.status().is_success() => Ok(resp.text().await.unwrap_or_default()),
-        Ok(resp) => Err(format!("Catalog fetch failed ({})", resp.status().as_u16())),
-        Err(e) => Err(e.to_string()),
-    };
+    .timeout(std::time::Duration::from_secs(60))
+    .build().map_err(|_| "Catalog HTTP client initialization failed")?;
+    let payload = async {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let mut response = client.get(url).send().await.map_err(|_| "Catalog fetch failed".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("Catalog fetch failed ({})", response.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Catalog read failed".to_string())? {
+            if chunk.len() > MAX_BYTES - bytes.len() { return Err("Catalog exceeds size limit".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }.await;
     let mut st = catalog_sync_state().lock().unwrap();
-    st.syncing = false;
     match payload {
-        Ok(text) => {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+        Ok(bytes) => {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(obj) = parsed.as_object()
             {
                 let providers = obj.len();
@@ -1068,20 +1122,35 @@ async fn catalog_sync_post() -> Response {
                 st.last_error = None;
                 st.models = models;
                 st.providers = providers;
-                return Json(json!({
-                    "success": true,
-                    "result": { "syncedAt": now, "models": models, "providers": providers }
-                }))
-                .into_response();
+                return Ok(json!({ "syncedAt": now, "models": models, "providers": providers }));
             }
             st.last_error = Some("Invalid catalog payload".to_string());
-            err(StatusCode::SERVICE_UNAVAILABLE, "Invalid catalog payload")
+            Err("Invalid catalog payload".into())
         }
         Err(msg) => {
             st.last_error = Some(msg.clone());
-            err(StatusCode::SERVICE_UNAVAILABLE, &msg)
+            Err(msg)
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn catalog_refresh_preserves_last_success_on_error() {
+    let app = Router::new()
+        .route("/ok", get(|| async { Json(json!({"demo":{"models":{"one":{},"two":{}}}})) }))
+        .route("/bad", get(|| async { "not JSON" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = fetch_catalog(&format!("{origin}/ok")).await.unwrap();
+    assert_eq!(result["models"], 2);
+    assert_eq!(result["providers"], 1);
+    assert!(fetch_catalog(&format!("{origin}/bad")).await.is_err());
+    let state = catalog_sync_state().lock().unwrap();
+    assert!(!state.syncing);
+    assert_eq!(state.last_error.as_deref(), Some("Invalid catalog payload"));
+    assert_eq!(state.models, 2);
 }
 
 fn classify_test_stage(status: Option<u16>, error: Option<&str>) -> &'static str {
@@ -1271,6 +1340,25 @@ mod tests {
         let del: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
         assert_eq!(del["success"], true);
+    }
+
+    #[tokio::test]
+    async fn custom_node_catalog_keeps_storage_id_and_publishes_prefix() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate(&db).unwrap();
+        db.execute("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES('node1','openai-compatible','Node',?1,'now','now')", [r#"{"prefix":"office"}"#]).unwrap();
+        crate::db::kv_set(&db, "customModels", "node1/example", r#"{"providerAlias":"node1","id":"example","capsOverride":{"contextWindow":8192}}"#).unwrap();
+        crate::db::kv_set(&db, "modelAliases", "node1/example", r#""office-fast""#).unwrap();
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+        let response = routes().with_state(state).oneshot(Request::get("/api/models").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024).await.unwrap()).unwrap();
+        let model = body["models"].as_array().unwrap().iter().find(|row| row["storageFullModel"] == "node1/example").unwrap();
+        assert_eq!(model["provider"], "office");
+        assert_eq!(model["fullModel"], "office/example");
+        assert_eq!(model["routedModel"], "office/example");
+        assert_eq!(model["alias"], "office-fast");
+        assert_eq!(model["caps"]["contextWindow"], 8192);
     }
 
     #[tokio::test]

@@ -414,6 +414,17 @@ mod tests {
     }
 
     #[test]
+    fn mistral_structured_content_separates_thinking_and_text() {
+        let chunk = json!({"choices":[{"delta":{"content":[
+            {"type":"thinking","thinking":[{"type":"text","text":"private"}]},
+            {"type":"text","text":"hel"}, {"type":"image_url"}, {"type":"text","text":"lo"}
+        ]},"finish_reason":"stop"}]});
+        let events = openai_to_claude_response(Some(&chunk), &mut TranslateState::default());
+        let deltas: Vec<_> = events.iter().filter(|e| e["type"] == "content_block_delta").map(|e| e["delta"].clone()).collect();
+        assert_eq!(deltas, vec![json!({"type":"thinking_delta","thinking":"private"}), json!({"type":"text_delta","text":"hello"})]);
+    }
+
+    #[test]
     fn openai_to_claude_request_adaptive_thinking_and_tools() {
         let body = json!({
             "messages": [

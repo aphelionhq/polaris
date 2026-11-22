@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OAuth callback — 9Router</title>
+<body><main><h1>OAuth callback</h1><p id="status" role="status">Return to the application that started authorization.</p></main>
+<script>
+const params = new URLSearchParams(location.search);
+const data = {code:params.get('code'), token:params.get('token'), state:params.get('state'), error:params.get('error'), errorDescription:params.get('error_description'), fullUrl:location.href};
+if (data.code || data.token || data.error) {
+  // ponytail: transient relay only; paste the address manually if the opener is unavailable.
+  if (window.opener) {
+    for (const origin of new Set([location.origin, 'http://localhost:1455'])) {
+      try { window.opener.postMessage({type:'oauth_callback', data}, origin); } catch (_) {}
+    }
+  }
+  try {
+    const channel = new BroadcastChannel('oauth_callback');
+    channel.postMessage(data);
+    channel.close();
+  } catch (_) {}
+  document.getElementById('status').textContent = data.error
+    ? 'Authorization failed. Return to the application and try again.'
+    : 'Return to the application to finish authorization. If it is waiting for a URL, paste the address there.';
+}
+</script></body></html>

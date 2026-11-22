@@ -17,7 +17,7 @@ use crate::{providers, server::AppState};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1beta/models", get(gemini_models))
-        .route("/v1/models/info", get(info))
+        .route("/v1/models/info", get(info).options(crate::server::models_preflight))
 }
 
 /// Gemini list: `models/{provider}/{id}` for every model, plus bare `models/{id}` for gemini.
@@ -75,21 +75,29 @@ async fn info(Query(q): Query<InfoQuery>) -> Response {
     };
     let found = id.split_once('/').and_then(|(alias, model_id)| {
         let p = providers::lookup(alias)?;
-        let m = p.models.iter().find(|m| m.id == model_id)?;
-        let kind = m
-            .metadata
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("llm");
-        if q.kind.as_deref().is_some_and(|k| k != kind) {
-            return None;
-        }
+        let kind_of = |m: &providers::Model| m.metadata.get("kind").or_else(|| m.metadata.get("type")).and_then(Value::as_str).unwrap_or("llm").to_owned();
+        let m = p.models.iter().find(|m| m.id == model_id && q.kind.as_deref().is_none_or(|k| k == kind_of(m)))?;
+        let kind = kind_of(m);
+        let endpoint = match kind.as_str() {
+            "llm" | "imageToText" => Some("/v1/chat/completions"),
+            "image" => Some("/v1/images/generations"),
+            "tts" => Some("/v1/audio/speech"),
+            "stt" => Some("/v1/audio/transcriptions"),
+            "embedding" => Some("/v1/embeddings"),
+            "webSearch" => Some("/v1/search"),
+            "webFetch" => Some("/v1/web/fetch"),
+            _ => None,
+        };
         let mut out = json!({
             "id": format!("{alias}/{}", m.id),
             "name": m.name.clone().unwrap_or_else(|| m.id.clone()),
             "kind": kind,
             "owned_by": alias,
+            "endpoint": endpoint,
         });
+        if let Some(window) = m.metadata.get("contextWindow").or_else(|| m.metadata.get("contextLength")) {
+            out["contextWindow"] = window.clone();
+        }
         for key in ["params", "capabilities", "options", "dimensions", "contextLength"] {
             if let Some(v) = m.metadata.get(key) {
                 out[key] = v.clone();

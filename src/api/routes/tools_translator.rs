@@ -50,8 +50,10 @@ async fn get_console_logs(State(s): State<AppState>) -> Response {
 
 async fn clear_console_logs(State(s): State<AppState>) -> Response {
     let db = s.db.lock().unwrap();
-    let _ = crate::db::kv_set(&db, "translator", "console_logs", "[]");
-    Json(json!({ "success": true })).into_response()
+    match crate::db::kv_set(&db, "translator", "console_logs", "[]") {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to clear console logs" }))).into_response(),
+    }
 }
 
 struct SseLogsStream(Option<Event>);

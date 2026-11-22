@@ -23,6 +23,12 @@
         </div>
       </header>
       <section class="card">
+        <div class="row">
+          <label>Search logs <input id="cl-query" type="search"></label>
+          <label>Level <select id="cl-level"><option value="">All</option><option>ERROR</option><option>WARN</option><option>INFO</option><option>DEBUG</option><option>TRACE</option></select></label>
+          <label>Tag <select id="cl-tag"><option value="">All</option></select></label>
+          <span id="cl-count" role="status"></span>
+        </div>
         <pre id="cl-box" class="log-box" style="max-height:560px">Loading...</pre>
       </section>
     </main>
@@ -33,26 +39,56 @@
       var nr = window.__NR;
       var box = document.getElementById("cl-box");
 
+      var query = document.getElementById("cl-query"), level = document.getElementById("cl-level"), tag = document.getElementById("cl-tag");
+      var rows = [], revision = 0;
+      function render() {
+        var q = query.value.trim().toLowerCase();
+        var matches = rows.filter(function (r) {
+          return (!level.value || level.value === r.level) && (!tag.value || tag.value === r.tag) && r.text.toLowerCase().includes(q);
+        });
+        document.getElementById("cl-count").textContent = matches.length + " / " + rows.length;
+        box.textContent = matches.length ? matches.map(function (r) { return r.text; }).join("\n") : rows.length ? "No logs match." : "No console logs yet.";
+      }
+      function setRows(lines) {
+        rows = lines.map(function (l) {
+          var text = typeof l === "string" ? l : typeof l?.text === "string" ? l.text : JSON.stringify(l);
+          var severity = String(l?.level || text.match(/\b(ERROR|WARN|INFO|DEBUG|TRACE)\b/i)?.[1] || "").toUpperCase();
+          return {text: text, level: severity, tag: l?.tag || text.match(/\[([A-Z][A-Z0-9_]*)\]/)?.[1] || ""};
+        });
+        var selected = tag.value;
+        tag.replaceChildren(new Option("All", ""));
+        Array.from(new Set(rows.map(function (r) { return r.tag; }).filter(Boolean))).sort().forEach(function (t) { tag.add(new Option(t, t)); });
+        tag.value = Array.from(tag.options).some(function (option) { return option.value === selected; }) ? selected : "";
+        render();
+      }
+      query.addEventListener("input", render);
+      level.addEventListener("change", render);
+      tag.addEventListener("change", render);
       async function load() {
+        var current = ++revision;
         try {
           var res = await nr.apiFetch("/api/translator/console-logs");
-          var lines = Array.isArray(res.logs) ? res.logs : (Array.isArray(res) ? res : []);
-          box.textContent = lines.length ? lines.map(function (l) { return typeof l === "string" ? l : JSON.stringify(l); }).join("\n") : "No console logs yet.";
+          if (current === revision) setRows(Array.isArray(res.logs) ? res.logs : (Array.isArray(res) ? res : []));
         } catch (err) {
-          box.textContent = "Console log stream unavailable: " + err.message;
+          if (current === revision) box.textContent = "Console logs unavailable: " + err.message;
         }
       }
 
-      document.getElementById("cl-clear").addEventListener("click", async function () {
+      var clear = document.getElementById("cl-clear"), refresh = document.getElementById("cl-refresh");
+      clear.addEventListener("click", async function () {
+        ++revision;
+        clear.disabled = refresh.disabled = true;
         try {
           await nr.apiFetch("/api/translator/console-logs", { method: "DELETE" });
-          box.textContent = "Cleared.";
+          setRows([]);
         } catch (err) {
           nr.showBanner("Clear failed: " + err.message, "error");
+        } finally {
+          clear.disabled = refresh.disabled = false;
         }
       });
 
-      document.getElementById("cl-refresh").addEventListener("click", load);
+      refresh.addEventListener("click", load);
       await load();
     };
   </script>

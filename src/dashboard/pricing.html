@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pricing Settings — 9Router</title>
+<link rel="stylesheet" href="/dashboard/style.css?v=2">
+<body data-page="pricing"><div class="layout"><aside class="sidebar"></aside><main class="main">
+<h1>Pricing Settings</h1><p>USD per million tokens. Rates affect estimated usage costs, not provider billing.</p>
+<section class="card"><form id="rates">
+<label>Provider <input name="provider" required list="providers"></label><datalist id="providers"></datalist>
+<label>Model <input name="model" required list="models"></label><datalist id="models"></datalist>
+<div id="fields" class="row"></div>
+<button class="btn btn-primary">Save rates</button> <button type="button" id="reset" class="btn">Reset model to defaults</button>
+</form><p id="status" role="status">Loading rates…</p></section>
+</main></div><script src="/dashboard/app.js?v=2"></script>
+<script>
+window.__NR.pages.pricing = async function () {
+  const form = document.getElementById('rates'), status = document.getElementById('status');
+  const provider = form.elements.provider, model = form.elements.model;
+  const fields = [['input','Input'],['output','Output'],['cached','Cached input'],['reasoning','Reasoning'],['cache_creation','Cache creation']];
+  document.getElementById('fields').innerHTML = fields.map(([key,label]) => `<label>${label} <input name="${key}" type="number" min="0" step="any"></label>`).join('');
+  let rates = {};
+  function options(id, values) {
+    document.getElementById(id).replaceChildren(...values.sort().map(value => new Option(value, value)));
+  }
+  function show() {
+    const models = Object.hasOwn(rates, provider.value.trim()) ? rates[provider.value.trim()] : {};
+    options('models', Object.keys(models));
+    const current = Object.hasOwn(models, model.value.trim()) ? models[model.value.trim()] : {};
+    for (const [key] of fields) form.elements[key].value = current[key] ?? '';
+  }
+  provider.addEventListener('change', show);
+  model.addEventListener('change', show);
+  async function run(operation, message) {
+    const buttons = Array.from(form.querySelectorAll('button'));
+    buttons.forEach(b => b.disabled = true);
+    try {
+      if (operation) await operation();
+      rates = await window.__NR.apiFetch('/api/pricing');
+      options('providers', Object.keys(rates));
+      show(); status.textContent = message;
+    } catch (error) { status.textContent = error.message; }
+    finally { buttons.forEach(b => b.disabled = false); }
+  }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const p = provider.value.trim(), m = model.value.trim();
+    const values = Object.fromEntries(fields.filter(([key]) => form.elements[key].value !== '').map(([key]) => [key, form.elements[key].valueAsNumber]));
+    if (!p || !m || !Object.keys(values).length) { status.textContent = 'Enter a provider, model, and at least one rate.'; return; }
+    run(() => window.__NR.apiFetch('/api/pricing', {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({[p]:{[m]:values}})}), 'Rates saved.');
+  });
+  document.getElementById('reset').addEventListener('click', () => {
+    const p = provider.value.trim(), m = model.value.trim();
+    if (!p || !m) { status.textContent = 'Select a provider and model.'; return; }
+    if (!confirm('Remove custom rates for this model?')) return;
+    run(() => window.__NR.apiFetch('/api/pricing?' + new URLSearchParams({provider:p, model:m}), {method:'DELETE'}), 'Custom rates removed.');
+  });
+  await run(null, 'Select a provider and model, or enter a custom pair.');
+};
+</script></body></html>

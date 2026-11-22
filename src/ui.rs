@@ -100,15 +100,31 @@ fn content_type(p: &Path) -> &'static str {
     }
 }
 
-pub async fn serve(root: &Path, path: &str) -> Response {
+pub async fn serve(root: &Path, path: &str, dashboard: bool) -> Response {
     let Some(file) = resolve(root, path).or_else(|| Some(root.join("404.html")).filter(|p| p.is_file())) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let status = if file.ends_with("404.html") && !path.trim_matches('/').eq("404") { StatusCode::NOT_FOUND } else { StatusCode::OK };
     match tokio::fs::read(&file).await {
-        Ok(bytes) => {
+        Ok(mut bytes) => {
+            if dashboard && status == StatusCode::OK && content_type(&file).starts_with("text/html") {
+                let script = b"<script defer src=\"/dashboard/session.js\"></script>";
+                if let Some(index) = bytes.windows(7).rposition(|part| part == b"</body>") {
+                    bytes.splice(index..index, script.iter().copied());
+                } else {
+                    bytes.extend_from_slice(script);
+                }
+            }
             // Hashed build assets never change; everything else must revalidate after deploys.
-            let cache = if path.starts_with("/_next/static/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+            let cache = if path.starts_with("/_next/static/") {
+                "public, max-age=31536000, immutable"
+            } else if path.starts_with("/providers/") && content_type(&file).starts_with("image/") {
+                "public, max-age=86400"
+            } else if dashboard {
+                "private, no-cache"
+            } else {
+                "no-cache"
+            };
             (
                 status,
                 [

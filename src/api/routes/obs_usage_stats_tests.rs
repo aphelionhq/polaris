@@ -159,7 +159,7 @@ fn cache_keeps_recent_requests_fresh_and_expires() {
     assert!(third["pending"]["byModel"]["stats-cache-model (stats-cache-provider)"].is_null());
     let cache = CACHE.get().unwrap().lock().unwrap();
     let key = (
-        path.to_str().unwrap().to_owned(),
+        db.path().unwrap().to_owned(),
         "24h".to_owned(),
         (None, None),
     );

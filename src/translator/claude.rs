@@ -1144,7 +1144,14 @@ pub fn openai_to_claude_response(chunk: Option<&Value>, state: &mut TranslateSta
 
     if let Some(ch) = choice {
         if let Some(delta) = ch.get("delta") {
-            let reasoning = extract_reasoning_text(delta);
+            let mut reasoning = extract_reasoning_text(delta);
+            if reasoning.is_empty() {
+                if let Some(parts) = delta.get("content").and_then(Value::as_array) {
+                    for part in parts.iter().filter(|p| p["type"] == "thinking") {
+                        reasoning.push_str(&extract_openai_text_parts(&part["thinking"]).concat());
+                    }
+                }
+            }
             if !reasoning.is_empty() {
                 if !state.thinking_block_started {
                     let idx = state.claude_next_block_index;
@@ -1165,35 +1172,34 @@ pub fn openai_to_claude_response(chunk: Option<&Value>, state: &mut TranslateSta
                 }));
             }
 
-            if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-                if !text.is_empty() {
-                    if state.thinking_block_started && !state.thinking_block_closed {
-                        if let Some(t_idx) = state.thinking_block_index {
-                            results.push(json!({
-                                "type": claude_event::CONTENT_BLOCK_STOP,
-                                "index": t_idx
-                            }));
-                        }
-                        state.thinking_block_closed = true;
-                    }
-                    if !state.text_block_started {
-                        let idx = state.claude_next_block_index;
-                        state.claude_next_block_index += 1;
-                        state.text_block_started = true;
-                        state.text_block_index = Some(idx);
+            let text = delta.get("content").map(extract_openai_text_parts).unwrap_or_default().concat();
+            if !text.is_empty() {
+                if state.thinking_block_started && !state.thinking_block_closed {
+                    if let Some(t_idx) = state.thinking_block_index {
                         results.push(json!({
-                            "type": claude_event::CONTENT_BLOCK_START,
-                            "index": idx,
-                            "content_block": { "type": claude_block::TEXT, "text": "" }
+                            "type": claude_event::CONTENT_BLOCK_STOP,
+                            "index": t_idx
                         }));
                     }
-                    let idx = state.text_block_index.unwrap_or(0);
+                    state.thinking_block_closed = true;
+                }
+                if !state.text_block_started {
+                    let idx = state.claude_next_block_index;
+                    state.claude_next_block_index += 1;
+                    state.text_block_started = true;
+                    state.text_block_index = Some(idx);
                     results.push(json!({
-                        "type": claude_event::CONTENT_BLOCK_DELTA,
+                        "type": claude_event::CONTENT_BLOCK_START,
                         "index": idx,
-                        "delta": { "type": claude_delta::TEXT_DELTA, "text": text }
+                        "content_block": { "type": claude_block::TEXT, "text": "" }
                     }));
                 }
+                let idx = state.text_block_index.unwrap_or(0);
+                results.push(json!({
+                    "type": claude_event::CONTENT_BLOCK_DELTA,
+                    "index": idx,
+                    "delta": { "type": claude_delta::TEXT_DELTA, "text": text }
+                }));
             }
 
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
