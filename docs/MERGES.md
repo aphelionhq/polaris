@@ -42,3 +42,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #39 | `NRR-036/fix-claude-reset-labels` | fix: distinguish Fable-only and full weekly Claude resets | 2026-11-22 |
 | #40 | `NRR-037/fix-deepseek-web-count` | fix: count legacy DeepSeek Web connections | 2026-11-22 |
 | #41 | `NRR-038/fix-web-login-ui` | fix: clarify unsupported DeepSeek Web login | 2026-11-22 |
+| #42 | `NRR-039/fix-muse-web-login` | fix: clarify unsupported Muse AI Web login | 2026-11-22 |
