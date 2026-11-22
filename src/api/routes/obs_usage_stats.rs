@@ -22,7 +22,7 @@ fn names(db: &Connection, sql: &str) -> HashMap<String, String> {
 }
 
 #[path = "obs_usage_daily.rs"]
-mod daily;
+pub(super) mod daily;
 
 pub(super) fn build_usage_stats(
     db: &Connection,
