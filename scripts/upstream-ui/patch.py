@@ -115,3 +115,15 @@ s = s.replace(anchor, '''              Custom color
 write(f, s)
 # Changelog: read our own merge log, served by the Rust backend from the UI dir.
 sub("src/shared/constants/config.js", 'changelogUrl: "https://raw.githubusercontent.com/giienew/9router-pro/refs/heads/master/CHANGELOG-PRO.md",', 'changelogUrl: "/CHANGELOG.md",')
+# Claude reset grants: the Fable launch grant clears only seven_day_overage_included, a full reset clears
+# seven_day too. Upstream labels both "weekly", so users read a Fable-only reset as a full reset.
+PL = f"{D}/usage/components/ProviderLimits/index.js"
+sub(PL, '  seven_day_overage_included: "weekly",\n', '  seven_day_overage_included: "Fable weekly",\n')
+sub(PL, '''  const names = [...new Set((clears || []).map((c) => CLAUDE_RESET_LIMIT_NAMES[c]).filter(Boolean))];
+  return names.length ? `${names.join(" + ")} limits` : "limits";''', '''  const keys = clears || [];
+  if (keys.includes("seven_day") && keys.includes("seven_day_overage_included")) return "ALL weekly limits (incl. Fable)";
+  if (keys.length && keys.every((c) => c === "seven_day_overage_included")) return "Fable weekly limit ONLY (other limits unchanged)";
+  const names = [...new Set(keys.map((c) => CLAUDE_RESET_LIMIT_NAMES[c]).filter(Boolean))];
+  return names.length ? `${names.join(" + ")} limits` : "limits";''')
+sub(PL, 'title={resetConfirmState?.connection?.provider === "claude" ? "Reset Claude limits?" : "Reset Codex limit?"}',
+    'title={resetConfirmState?.connection?.provider === "claude" ? `Reset Claude: ${formatClaudeResetClears(quotaData[resetConfirmState.connection.id]?.raw?.resetCredits?.clears)}?` : "Reset Codex limit?"}')
