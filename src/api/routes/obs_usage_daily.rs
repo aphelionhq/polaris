@@ -24,7 +24,7 @@ fn add(target: &mut Value, source: &Value) {
         json!(target["cost"].as_f64().unwrap_or(0.0) + source["cost"].as_f64().unwrap_or(0.0));
 }
 
-fn count(value: &Value) -> i64 {
+pub(in crate::api::routes::obs_usage) fn count(value: &Value) -> i64 {
     value
         .as_i64()
         .unwrap_or_else(|| value.as_f64().unwrap_or(0.0) as i64)

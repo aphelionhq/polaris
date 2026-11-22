@@ -38,7 +38,8 @@ REPO = "https://github.com/aphelion31/9router"
 import tomllib
 with open(os.path.join(os.environ["UI_SCRIPTS"], "../../Cargo.toml"), "rb") as crate:
     rust_version = tomllib.load(crate)["package"]["version"]
-sub("src/shared/constants/config.js", "version: pkg.version,", f'version: "{rust_version}-dev",')
+suffix = "" if os.environ.get("UI_RELEASE") == "1" else "-dev"  # release builds drop -dev
+sub("src/shared/constants/config.js", "version: pkg.version,", f'version: "{rust_version}{suffix}",')
 sub("src/shared/constants/config.js", 'name: "9Router Pro",', 'name: "9Router",')
 sub("src/shared/constants/config.js", 'description: "AI Infrastructure Management — by Gienetic",', 'description: "AI routing gateway. Built with Rust",')
 sub("src/shared/constants/config.js", 'repoUrl: "https://github.com/giienew/9router-pro",', f'repoUrl: "{REPO}",')

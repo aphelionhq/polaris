@@ -539,32 +539,17 @@ async fn usage_chart(
     for offset in (0..days).rev() {
         let dk: String = db
             .query_row(
-                "SELECT date('now', printf('-%d days', ?1))",
+                "SELECT date('now', 'localtime', printf('-%d days', ?1))",
                 [offset],
                 |r| r.get(0),
             )
             .unwrap_or_default();
-        let d = day_map.get(&dk);
-        let pt = d
-            .and_then(|v| v.get("promptTokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let ct = d
-            .and_then(|v| v.get("completionTokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let cost = d
-            .and_then(|v| v.get("cost"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let reqs = d
-            .and_then(|v| v.get("requests"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let cached = d
-            .and_then(|v| v.get("cachedTokens"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let d = day_map.get(&dk).unwrap_or(&Value::Null);
+        let pt = stats::daily::count(&d["promptTokens"]);
+        let ct = stats::daily::count(&d["completionTokens"]);
+        let cost = d["cost"].as_f64().unwrap_or(0.0);
+        let reqs = stats::daily::count(&d["requests"]);
+        let cached = stats::daily::count(&d["cachedTokens"]);
         out.push(json!({
             "label": dk,
             "tokens": pt + ct,
@@ -1449,7 +1434,7 @@ mod tests {
         let res = app
             .clone()
             .oneshot(
-                Request::get("/api/usage/stats?period=all")
+                Request::get("/api/usage/stats?period=7d")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1459,6 +1444,11 @@ mod tests {
         let v: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(v["totalRequests"], 1);
+        let model = &v["byModel"]["gpt-4o (openai)"];
+        assert_eq!(model["rawModel"], "gpt-4o");
+        assert_eq!(model["promptTokens"], 10);
+        assert_eq!(model["completionTokens"], 5);
+        assert_eq!(model["requests"], 1);
 
         let res = app
             .oneshot(
@@ -1472,6 +1462,9 @@ mod tests {
         let arr: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(arr.as_array().unwrap().len(), 7);
+        assert_eq!(arr[6]["requests"], 1);
+        assert_eq!(arr[6]["tokens"], 15);
+        assert_eq!(arr[6]["completion"], 5);
     }
 
     #[tokio::test]
