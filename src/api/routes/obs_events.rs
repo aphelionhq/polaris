@@ -38,6 +38,15 @@ fn now_iso(db: &Connection) -> String {
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static MONITORING_CACHE: OnceLock<Mutex<(Instant, Value)>> = OnceLock::new();
 
+/// Linux `/proc/meminfo` value (kB) in bytes; None off Linux, like Node falls back.
+fn meminfo_bytes(meminfo: &str, key: &str) -> Option<u64> {
+    meminfo.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.split_whitespace().next()?.parse::<u64>().ok()).map(|kb| kb * 1024)
+}
+
+fn cpu_model(cpuinfo: &str) -> Option<String> {
+    cpuinfo.lines().find_map(|l| l.strip_prefix("model name")?.split_once(':').map(|(_, v)| v.trim().to_string()))
+}
+
 fn app_uptime_sec() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs()
 }
@@ -327,14 +336,17 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
 
     let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).ok();
     let hostname = std::env::var("HOSTNAME").ok();
+    let proc = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let (meminfo, loadavg, uptime) = (proc("/proc/meminfo"), proc("/proc/loadavg"), proc("/proc/uptime"));
+    let load: Vec<f64> = loadavg.split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
     let system = json!({
-        "cpuModel": Value::Null,
+        "cpuModel": cpu_model(&proc("/proc/cpuinfo")),
         "cpuCores": cpu_cores,
-        "load": [0.0, 0.0, 0.0],
-        "memTotalBytes": Value::Null,
-        "memFreeBytes": Value::Null,
+        "load": if load.len() == 3 { load } else { vec![0.0; 3] },
+        "memTotalBytes": meminfo_bytes(&meminfo, "MemTotal"),
+        "memFreeBytes": meminfo_bytes(&meminfo, "MemAvailable"),
         "disk": get_disk(),
-        "uptimeSec": Value::Null,
+        "uptimeSec": uptime.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).map(|s| s as u64),
         "appUptimeSec": app_uptime_sec(),
         "os": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         "hostname": hostname,
@@ -522,6 +534,15 @@ mod tests {
     use axum::{body::to_bytes, http::Request};
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
+
+    #[test]
+    fn proc_parsers_read_linux_format() {
+        let mem = "MemTotal:        8126764 kB\nMemFree:          199132 kB\nMemAvailable:    1973064 kB\n";
+        assert_eq!(meminfo_bytes(mem, "MemTotal"), Some(8126764 * 1024));
+        assert_eq!(meminfo_bytes(mem, "MemAvailable"), Some(1973064 * 1024));
+        assert_eq!(meminfo_bytes("", "MemTotal"), None);
+        assert_eq!(cpu_model("processor\t: 0\nmodel name\t: Common KVM processor\n").as_deref(), Some("Common KVM processor"));
+    }
 
     fn test_app() -> (Router, Arc<Mutex<Connection>>) {
         let conn = Connection::open_in_memory().unwrap();
