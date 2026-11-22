@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prompt Injection — 9Router</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/dashboard/style.css?v=2">
+</head>
+<body data-page="prompt-injection">
+  <div class="layout">
+    <aside class="sidebar"></aside>
+    <main class="main">
+      <div id="error-banner" class="banner banner-error hidden" role="alert" aria-live="polite"></div>
+      <header class="page-header">
+        <div><h1 class="page-title">Prompt Injection Rules</h1><p class="page-subtitle">Manage instructions added to model requests.</p></div>
+        <button id="pi-refresh" class="btn" type="button">Refresh</button>
+      </header>
+      <section class="card" aria-labelledby="pi-heading">
+        <h2 id="pi-heading" class="card-title">Save a rule</h2>
+        <form id="pi-form">
+          <div class="row mb-12">
+            <div class="field"><label for="pi-scope">Scope</label><select id="pi-scope" name="scope">
+              <option value="global">Global</option><option value="key">API key</option><option value="keyModel">API key and model</option><option value="variant">Model variant</option>
+            </select></div>
+            <div class="field" id="pi-name-field" hidden><label for="pi-name">Variant name</label><input id="pi-name" name="name" maxlength="80"></div>
+            <div class="field" id="pi-key-field" hidden><label for="pi-key">API key ID (not the secret)</label><input id="pi-key" name="keyId"></div>
+            <div class="field" id="pi-model-field" hidden><label for="pi-model">Model ID</label><input id="pi-model" name="model" placeholder="provider/model"></div>
+            <div class="field"><label for="pi-position">Placement</label><select id="pi-position" name="position"><option value="prepend">Prepend</option><option value="append">Append</option></select></div>
+          </div>
+          <div class="field"><label for="pi-content">System instruction</label><textarea id="pi-content" name="content" rows="3" required></textarea></div>
+          <button class="btn btn-primary" type="submit">Save rule</button>
+        </form>
+      </section>
+      <section class="card" aria-labelledby="pi-list-heading">
+        <h2 id="pi-list-heading" class="card-title">Configured rules</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Scope</th><th>Target</th><th>Placement</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="pi-tbody"></tbody>
+        </table></div>
+      </section>
+    </main>
+  </div>
+  <script src="/dashboard/app.js?v=2"></script>
+  <script>
+    window.__NR.pages["prompt-injection"] = async function () {
+      const nr = window.__NR;
+      const url = "/api/prompt-injection";
+      const tbody = document.getElementById("pi-tbody");
+      const form = document.getElementById("pi-form");
+      const fields = form.elements;
+      const put = payload => nr.apiFetch(url, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+      });
+      const remove = async query => {
+        const result = await nr.apiFetch(url + "?" + new URLSearchParams(query), { method: "DELETE" });
+        if (!result.deleted) throw new Error("Rule could not be deleted.");
+      };
+      function scopedFields() {
+        const scope = fields.scope.value;
+        for (const [id, input, visible] of [
+          ["name", fields.namedItem("name"), scope === "variant"],
+          ["key", fields.keyId, scope === "key" || scope === "keyModel"],
+          ["model", fields.model, scope === "variant" || scope === "keyModel"]
+        ]) {
+          document.getElementById("pi-" + id + "-field").hidden = !visible;
+          input.disabled = !visible;
+          input.required = visible;
+        }
+      }
+      fields.scope.addEventListener("change", scopedFields);
+      scopedFields();
+
+      async function act(work) {
+        try { await work(); await load(); }
+        catch (error) { nr.showBanner(error.message, "error"); }
+      }
+      function row(scope, target, entry, save, del) {
+        const tr = tbody.insertRow();
+        const enabled = entry.enabled !== false;
+        for (const text of [scope, target, entry.position, enabled ? "Enabled" : "Disabled"]) {
+          tr.insertCell().textContent = text;
+        }
+        const actions = tr.insertCell();
+        for (const [caption, task] of [[enabled ? "Disable" : "Enable", save && (() => save({ ...entry, enabled: !enabled }))], ["Delete", del]]) {
+          if (!task) continue;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm";
+          btn.textContent = caption;
+          btn.addEventListener("click", async () => {
+            if (caption === "Delete" && !window.confirm("Delete this rule?")) return;
+            btn.disabled = true;
+            try { await act(task); } finally { btn.disabled = false; }
+          });
+          actions.appendChild(btn);
+        }
+      }
+      async function load() {
+        const data = await nr.apiFetch(url);
+        tbody.replaceChildren();
+        if (data.global) row("Global", "All requests", data.global, global => put({ global }), () => put({ global: null }));
+        for (const [keyId, entry] of Object.entries(data.userPrompts)) {
+          row("API key", keyId, entry, entry => put({ ...entry, keyId }), () => remove({ keyId }));
+        }
+        for (const [keyId, models] of Object.entries(data.keyModelPrompts)) {
+          for (const [model, entry] of Object.entries(models)) {
+            row("API key and model", keyId + " / " + model, entry, entry => put({ ...entry, keyId, model }), () => remove({ keyId, model }));
+          }
+        }
+        for (const [name, entry] of Object.entries(data.variants)) {
+          row("Variant", name + " / " + entry.model, entry, entry => put({ variant: { ...entry, name } }), () => remove({ variant: name }));
+        }
+        // ponytail: existing model targets may be legacy models or combos; delete, but don't guess how to rewrite them.
+        for (const [model, entry] of Object.entries(data.prompts)) {
+          row("Model or combo", model, entry, null, () => remove({ model }));
+        }
+        if (!tbody.rows.length) {
+          const cell = tbody.insertRow().insertCell();
+          cell.colSpan = 5;
+          cell.textContent = "No prompt injection rules configured.";
+        }
+      }
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const button = event.submitter || form.querySelector('[type="submit"]');
+        button.disabled = true;
+        try {
+          await act(async () => {
+            const { scope, name, keyId, model, content, position } = Object.fromEntries(new FormData(form));
+            if (!content.trim() || (keyId !== undefined && !keyId.trim()) || (model !== undefined && !model.trim())) {
+              throw new Error("Fill in the required fields.");
+            }
+            if (scope === "variant" && (!name.trim() || name.includes("/") || !model.trim().includes("/"))) {
+              throw new Error("Use a custom variant name without / and a provider/model ID.");
+            }
+            const entry = { mode: "single", enabled: true, content, position };
+            const payload = scope === "global" ? { global: entry } : scope === "variant" ? { variant: { ...entry, name: name.trim(), model: model.trim() } } : { ...entry, keyId: keyId.trim(), ...(model ? { model: model.trim() } : {}) };
+            if (!window.confirm("Save this rule? Any existing instruction for this target will be replaced.")) return;
+            await put(payload);
+            form.reset();
+            scopedFields();
+            nr.showBanner("Rule saved.", "success");
+          });
+        } finally { button.disabled = false; }
+      });
+      document.getElementById("pi-refresh").addEventListener("click", () => act(() => {}));
+      await act(() => {});
+    };
+  </script>
+</body>
+</html>

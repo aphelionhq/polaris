@@ -1,0 +1,28 @@
+# Every commit landing on develop must be a squash titled `improved: #<PR number>`.
+# Fails loudly if someone merges with another subject.
+name: "Merge subject"
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [develop]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check head commit subject
+        env:
+          SUBJECT: ${{ github.event.head_commit.message }}
+        run: |
+          first=$(printf '%s' "$SUBJECT" | head -n 1)
+          re='^improved: #[0-9]+$'
+          if [[ "$first" =~ $re ]]; then
+            echo "ok: $first"
+          else
+            echo "::error::develop commit subject must be 'improved: #<PR number>', got: $first"
+            exit 1
+          fi

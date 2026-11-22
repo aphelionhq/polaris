@@ -1,0 +1,40 @@
+/* Sidebar nav polish (overlay 40-nav). Unlayered, so it beats Tailwind utilities. */
+.nav-row {
+  position: relative;
+  height: 36px;
+  min-height: 36px;
+  padding-top: 0;
+  padding-bottom: 0;
+  box-sizing: border-box;
+  transition-property: background-color, color;
+  transition-duration: 150ms;
+  transition-timing-function: ease-out;
+}
+
+.nav-icon {
+  flex: 0 0 18px;
+  width: 18px;
+  text-align: center;
+}
+
+.nav-active {
+  background-color: color-mix(in srgb, var(--color-primary) 12%, var(--color-surface-2));
+  color: var(--color-primary);
+}
+
+.nav-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background-color: var(--color-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-row {
+    transition: none;
+  }
+}

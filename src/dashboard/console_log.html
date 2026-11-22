@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Console Log — 9Router</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/dashboard/style.css?v=2">
+</head>
+<body data-page="console-log">
+  <div class="layout">
+    <aside class="sidebar"></aside>
+    <main class="main">
+      <div id="error-banner" class="banner banner-error hidden" role="alert" aria-live="polite"></div>
+      <header class="page-header">
+        <div>
+          <h1 class="page-title">Console Log</h1>
+          <p class="page-subtitle">Live translator and router diagnostic output</p>
+        </div>
+        <div class="row">
+          <button id="cl-clear" type="button" class="btn btn-danger">Clear Logs</button>
+          <button id="cl-refresh" type="button" class="btn btn-primary">Refresh</button>
+        </div>
+      </header>
+      <section class="card">
+        <div class="row">
+          <label>Search logs <input id="cl-query" type="search"></label>
+          <label>Level <select id="cl-level"><option value="">All</option><option>ERROR</option><option>WARN</option><option>INFO</option><option>DEBUG</option><option>TRACE</option></select></label>
+          <label>Tag <select id="cl-tag"><option value="">All</option></select></label>
+          <span id="cl-count" role="status"></span>
+        </div>
+        <pre id="cl-box" class="log-box" style="max-height:560px">Loading...</pre>
+      </section>
+    </main>
+  </div>
+  <script src="/dashboard/app.js?v=2"></script>
+  <script>
+    window.__NR.pages["console-log"] = async function () {
+      var nr = window.__NR;
+      var box = document.getElementById("cl-box");
+
+      var query = document.getElementById("cl-query"), level = document.getElementById("cl-level"), tag = document.getElementById("cl-tag");
+      var rows = [], revision = 0;
+      function render() {
+        var q = query.value.trim().toLowerCase();
+        var matches = rows.filter(function (r) {
+          return (!level.value || level.value === r.level) && (!tag.value || tag.value === r.tag) && r.text.toLowerCase().includes(q);
+        });
+        document.getElementById("cl-count").textContent = matches.length + " / " + rows.length;
+        box.textContent = matches.length ? matches.map(function (r) { return r.text; }).join("\n") : rows.length ? "No logs match." : "No console logs yet.";
+      }
+      function setRows(lines) {
+        rows = lines.map(function (l) {
+          var text = typeof l === "string" ? l : typeof l?.text === "string" ? l.text : JSON.stringify(l);
+          var severity = String(l?.level || text.match(/\b(ERROR|WARN|INFO|DEBUG|TRACE)\b/i)?.[1] || "").toUpperCase();
+          return {text: text, level: severity, tag: l?.tag || text.match(/\[([A-Z][A-Z0-9_]*)\]/)?.[1] || ""};
+        });
+        var selected = tag.value;
+        tag.replaceChildren(new Option("All", ""));
+        Array.from(new Set(rows.map(function (r) { return r.tag; }).filter(Boolean))).sort().forEach(function (t) { tag.add(new Option(t, t)); });
+        tag.value = Array.from(tag.options).some(function (option) { return option.value === selected; }) ? selected : "";
+        render();
+      }
+      query.addEventListener("input", render);
+      level.addEventListener("change", render);
+      tag.addEventListener("change", render);
+      async function load() {
+        var current = ++revision;
+        try {
+          var res = await nr.apiFetch("/api/translator/console-logs");
+          if (current === revision) setRows(Array.isArray(res.logs) ? res.logs : (Array.isArray(res) ? res : []));
+        } catch (err) {
+          if (current === revision) box.textContent = "Console logs unavailable: " + err.message;
+        }
+      }
+
+      var clear = document.getElementById("cl-clear"), refresh = document.getElementById("cl-refresh");
+      clear.addEventListener("click", async function () {
+        ++revision;
+        clear.disabled = refresh.disabled = true;
+        try {
+          await nr.apiFetch("/api/translator/console-logs", { method: "DELETE" });
+          setRows([]);
+        } catch (err) {
+          nr.showBanner("Clear failed: " + err.message, "error");
+        } finally {
+          clear.disabled = refresh.disabled = false;
+        }
+      });
+
+      refresh.addEventListener("click", load);
+      await load();
+    };
+  </script>
+</body>
+</html>
