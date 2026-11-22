@@ -11,9 +11,9 @@ use crate::server::AppState;
 mod mgmt_auth;
 mod mgmt_keys;
 mod mgmt_misc;
-mod mgmt_models;
+pub(crate) mod mgmt_models;
 pub(crate) mod mgmt_providers;
-mod mgmt_settings;
+pub(crate) mod mgmt_settings;
 mod mgmt_system;
 
 mod v1_catalog;

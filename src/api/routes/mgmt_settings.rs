@@ -134,6 +134,20 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
             }
             continue;
         }
+        if k == "dbMaintenance" {
+            let Some(update) = v.as_object() else {
+                return err(StatusCode::BAD_REQUEST, "dbMaintenance must be an object");
+            };
+            if update.get("enabled").is_some_and(|v| !v.is_boolean())
+                || update.get("retentionDays").is_some_and(|v| !v.as_i64().is_some_and(|n| (1..=36500).contains(&n)))
+            {
+                return err(StatusCode::BAD_REQUEST, "Invalid maintenance settings");
+            }
+            let mut config = map.get(k).and_then(Value::as_object).cloned().unwrap_or_default();
+            config.extend(update.iter().filter(|(key, _)| matches!(key.as_str(), "enabled" | "retentionDays")).map(|(k, v)| (k.clone(), v.clone())));
+            map.insert(k.clone(), Value::Object(config));
+            continue;
+        }
         map.insert(k.clone(), v.clone());
     }
     if crate::db::settings_put(&db, &Value::Object(map)).is_err() {
@@ -462,6 +476,7 @@ async fn backup_status(State(s): State<AppState>) -> Response {
         }
     }
 
+    snapshots.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
     Json(json!({
         "summary": summarize_backup(&payload),
         "providers": providers,
@@ -477,34 +492,77 @@ async fn backup_create(State(s): State<AppState>) -> Response {
     let Ok(db) = s.db.lock() else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
     };
-    let payload = export_db_payload(&db, None, None);
-    let mut rnd = [0u8; 6];
-    let _ = ring::rand::SystemRandom::new().fill(&mut rnd);
-    let id = format!("snap-{}", URL_SAFE_NO_PAD.encode(rnd));
-    let created_at = db
-        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap_or_else(|_| "2026-01-01T00:00:00.000Z".into());
-    let snap = json!({
-        "id": id,
-        "createdAt": created_at,
-        "reason": "manual",
-        "payload": payload,
-    });
-    if crate::db::kv_set(&db, "backupSnapshots", &id, &snap.to_string()).is_err() {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save snapshot");
-    }
-    Json(json!({
-        "success": true,
-        "snapshot": {
-            "id": id,
-            "createdAt": created_at,
-            "reason": "manual",
-            "summary": summarize_backup(&snap["payload"]),
+    match save_snapshot(&db, "manual") {
+        Ok(snapshot) => Json(json!({"success":true,"snapshot":snapshot})).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "backup snapshot failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save snapshot")
         }
-    }))
-    .into_response()
+    }
+}
+
+fn save_snapshot(db: &Connection, reason: &str) -> anyhow::Result<Value> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let snapshot = write_snapshot(&tx, reason)?;
+    tx.commit()?;
+    Ok(snapshot)
+}
+
+fn write_snapshot(db: &Connection, reason: &str) -> anyhow::Result<Value> {
+    let payload = export_db_payload(db, None, None);
+    let mut rnd = [0u8; 6];
+    ring::rand::SystemRandom::new().fill(&mut rnd).map_err(|_| anyhow::anyhow!("snapshot ID generation failed"))?;
+    let id = format!("snap-{}", URL_SAFE_NO_PAD.encode(rnd));
+    let created_at: String = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| r.get(0))?;
+    let summary = summarize_backup(&payload);
+    let snap = json!({"id":id,"createdAt":created_at,"reason":reason,"payload":payload});
+    db.execute("INSERT INTO kv(scope,key,value) VALUES('backupSnapshots',?1,?2)", params![id,snap.to_string()])?;
+    let mut settings = crate::db::settings_get_raw(db)?;
+    settings["lastBackupAt"] = json!(created_at);
+    crate::db::settings_put(db, &settings)?;
+    // ponytail: reuse Rust's restorable settings snapshots, not Pro's separate disaster-recovery files.
+    // Keep manual snapshots outside automatic retention.
+    if reason == "scheduled" {
+        let keep = settings["autoBackupKeep"].as_i64().unwrap_or(7).clamp(1, 30);
+        db.execute("DELETE FROM kv WHERE scope='backupSnapshots' AND key IN (
+            SELECT key FROM kv WHERE scope='backupSnapshots' AND json_valid(value)
+              AND json_extract(value,'$.reason')='scheduled'
+            ORDER BY json_extract(value,'$.createdAt') DESC, key DESC LIMIT -1 OFFSET ?1
+        )", [keep])?;
+    }
+    Ok(json!({"id":id,"createdAt":created_at,"reason":reason,"summary":summary}))
+}
+
+fn check_scheduled_backup(db: &Connection) -> anyhow::Result<Option<Value>> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    if crate::db::settings_get(&tx)?["autoBackupEnabled"] == false { return Ok(None); }
+    let recent: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE scope='backupSnapshots' AND json_valid(value)
+        AND json_extract(value,'$.createdAt') > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))", [], |r| r.get(0))?;
+    if recent { return Ok(None); }
+    let snapshot = write_snapshot(&tx, "scheduled")?;
+    tx.commit()?;
+    Ok(Some(snapshot))
+}
+
+pub(crate) fn start_auto_backup(db: std::sync::Arc<std::sync::Mutex<Connection>>) {
+    if std::env::var("AUTO_BACKUP").is_ok_and(|v| v.eq_ignore_ascii_case("off")) { return; }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+        loop {
+            let handle = db.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let conn = handle.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
+                check_scheduled_backup(&conn)
+            }).await;
+            match result {
+                Ok(Ok(Some(snapshot))) => crate::services::notify::emit(db.clone(), "backup", json!({"title":"Scheduled backup completed","detail":snapshot["id"]})),
+                Ok(Ok(None)) => {},
+                Ok(Err(error)) => tracing::warn!(%error, "scheduled backup failed"),
+                Err(error) => tracing::warn!(%error, "scheduled backup worker failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
 }
 
 async fn backup_download(
@@ -663,19 +721,82 @@ async fn maintenance_get(State(s): State<AppState>) -> Response {
         .into_response()
 }
 
-async fn maintenance_run(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let start = Instant::now();
-    let _ = db.execute_batch("PRAGMA optimize; VACUUM;");
-    Json(json!({
-        "result": {
-            "ok": true,
-            "durationMs": start.elapsed().as_millis() as u64,
+async fn maintenance_run(State(s): State<AppState>, Query(query): Query<MaintenanceQuery>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let db = s.db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
+        if query.prune {
+            return run_retention(&db, false)?.ok_or_else(|| anyhow::anyhow!("maintenance skipped"));
         }
-    }))
-    .into_response()
+        let start = Instant::now();
+        db.execute_batch("PRAGMA optimize; VACUUM;")?;
+        Ok(json!({"ok": true, "durationMs": start.elapsed().as_millis() as u64}))
+    }).await {
+        Ok(Ok(result)) => Json(json!({"result":result})).into_response(),
+        result => {
+            tracing::warn!(?result, "database maintenance failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Database maintenance failed")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MaintenanceQuery {
+    #[serde(default)]
+    prune: bool,
+}
+
+fn run_retention(db: &Connection, scheduled: bool) -> anyhow::Result<Option<Value>> {
+    let start = Instant::now();
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let mut settings = crate::db::settings_get_raw(&tx)?;
+    let mut config = settings["dbMaintenance"].as_object().cloned().unwrap_or_default();
+    if scheduled {
+        if config.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Ok(None);
+        }
+        let last = config.get("lastRunAt").and_then(Value::as_str);
+        let recent: bool = tx.query_row(
+            "SELECT COALESCE(julianday(?1) > julianday('now','-1 day'), 0)", [last], |r| r.get(0),
+        )?;
+        if recent { return Ok(None); }
+    }
+    let days = config.get("retentionDays").and_then(Value::as_i64).unwrap_or(90).max(1);
+    let (now, cutoff): (String, String) = tx.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)",
+        [format!("-{days} days")], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let usage = tx.execute("DELETE FROM usageHistory WHERE timestamp < ?1", [&cutoff])?;
+    let details = tx.execute("DELETE FROM requestDetails WHERE timestamp < ?1", [&cutoff])?;
+    let cache = tx.execute("DELETE FROM responseCache WHERE expiresAt < ?1", [&now])?;
+    // ponytail: no blocking VACUUM in periodic retention; use the existing manual compaction endpoint.
+    let result = json!({"ok":true,"ranAt":now,"cutoff":cutoff,"prunedUsage":usage,
+        "prunedDetails":details,"prunedCache":cache,"vacuum":"skipped",
+        "durationMs":start.elapsed().as_millis() as u64});
+    config.insert("lastRunAt".into(), json!(now));
+    config.insert("lastResult".into(), result.clone());
+    settings["dbMaintenance"] = Value::Object(config);
+    crate::db::settings_put(&tx, &settings)?;
+    tx.commit()?;
+    Ok(Some(result))
+}
+
+pub(crate) fn start_maintenance(db: std::sync::Arc<std::sync::Mutex<Connection>>) {
+    if !std::env::var("DB_MAINTENANCE").is_ok_and(|v| v.eq_ignore_ascii_case("on")) { return; }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        loop {
+            let db = db.clone();
+            match tokio::task::spawn_blocking(move || {
+                let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
+                run_retention(&conn, true)
+            }).await {
+                Ok(Ok(_)) => {},
+                Ok(Err(error)) => tracing::warn!(%error, "scheduled maintenance failed"),
+                Err(error) => tracing::warn!(%error, "scheduled maintenance worker failed"),
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
 }
 
 fn read_notify_config(conn: &Connection) -> Value {
@@ -901,6 +1022,40 @@ mod tests {
         let db = Arc::new(Mutex::new(db));
         let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
         (routes().with_state(state), db)
+    }
+
+    #[test]
+    fn periodic_jobs_respect_retention_and_persist_state() {
+        let (_, db) = settings_app();
+        let db = db.lock().unwrap();
+        crate::db::settings_put(&db, &json!({"autoBackupEnabled":false,"dbMaintenance":{"enabled":false}})).unwrap();
+        assert!(check_scheduled_backup(&db).unwrap().is_none());
+        assert!(run_retention(&db, true).unwrap().is_none());
+        crate::db::settings_put(&db, &json!({"autoBackupKeep":1,"dbMaintenance":{"retentionDays":30}})).unwrap();
+
+        let manual = save_snapshot(&db, "manual").unwrap();
+        assert!(check_scheduled_backup(&db).unwrap().is_none());
+        db.execute("UPDATE kv SET value=json_set(value,'$.createdAt','2000-01-01T00:00:00.000Z') WHERE scope='backupSnapshots'", []).unwrap();
+        let first = check_scheduled_backup(&db).unwrap().unwrap();
+        assert!(check_scheduled_backup(&db).unwrap().is_none());
+        db.execute("UPDATE kv SET value=json_set(value,'$.createdAt','2000-01-02T00:00:00.000Z') WHERE scope='backupSnapshots' AND key=?1", [first["id"].as_str().unwrap()]).unwrap();
+        assert!(check_scheduled_backup(&db).unwrap().is_some());
+        assert!(crate::db::kv_get(&db,"backupSnapshots",first["id"].as_str().unwrap()).unwrap().is_none());
+        assert!(crate::db::kv_get(&db,"backupSnapshots",manual["id"].as_str().unwrap()).unwrap().is_some());
+
+        db.execute_batch("INSERT INTO usageHistory(timestamp) VALUES('2000-01-01'),('2999-01-01');
+            INSERT INTO requestDetails(id,timestamp,data) VALUES('old','2000-01-01','{}'),('new','2999-01-01','{}');
+            INSERT INTO responseCache(key,response,createdAt,expiresAt) VALUES('old','{}','2000-01-01','2000-01-02'),('new','{}','2000-01-01','2999-01-01');
+            INSERT INTO usageDaily(dateKey,data) VALUES('2000-01-01','{}');").unwrap();
+        let result = run_retention(&db, true).unwrap().unwrap();
+        for field in ["prunedUsage", "prunedDetails", "prunedCache"] {
+            assert_eq!(result[field], 1);
+        }
+        for table in ["usageHistory", "requestDetails", "responseCache", "usageDaily"] {
+            assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+        assert_eq!(crate::db::settings_get(&db).unwrap()["dbMaintenance"]["lastResult"], result);
+        assert!(run_retention(&db, true).unwrap().is_none());
     }
 
     #[tokio::test]

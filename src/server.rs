@@ -75,8 +75,7 @@ impl AppState {
     }
 }
 
-pub fn router() -> Router {
-    let db = crate::db::open(&crate::db::data_file().expect("data directory")).expect("database");
+pub fn router(db: Connection) -> Router {
     let secret = std::env::var("JWT_SECRET")
         .ok()
         .or_else(|| {
@@ -86,9 +85,14 @@ pub fn router() -> Router {
                 .and_then(|d| std::fs::read_to_string(format!("{d}/jwt-secret")).ok())
         })
         .map(|s| s.trim().as_bytes().to_vec());
-    make_router(db, secret)
+    let (router, db) = make_router_with_db(Arc::new(Mutex::new(db)), secret);
+    crate::api::routes::mgmt_settings::start_auto_backup(db.clone());
+    crate::api::routes::mgmt_settings::start_maintenance(db);
+    crate::api::routes::mgmt_models::start_catalog_sync();
+    router
 }
 
+#[cfg(test)]
 fn make_router(db: Connection, jwt_secret: Option<Vec<u8>>) -> Router {
     make_router_with_db(Arc::new(Mutex::new(db)), jwt_secret).0
 }
@@ -115,6 +119,7 @@ fn make_router_with_db(
         jwt_secret,
     );
     let management = Router::new()
+        .route("/api/auth/session", get(session_status))
         .route("/api/usage", get(usage))
         .merge(crate::api::routes::management())
         .route_layer(middleware::from_fn(invalidate_models_cache_on_write))
@@ -139,6 +144,7 @@ fn make_router_with_db(
         .route("/dashboard/providers/{id}", get(dashboard::provider_detail_page))
         .route("/dashboard/combos", get(dashboard::combos_page))
         .route("/dashboard/usage", get(dashboard::usage_page))
+        .route("/dashboard/settings/pricing", get(dashboard::pricing_page))
         .route("/dashboard/quota", get(dashboard::quota_page))
         .route("/dashboard/token-saver", get(dashboard::token_saver_page))
         .route("/dashboard/prompt-injection", get(dashboard::prompt_injection_page))
@@ -162,6 +168,7 @@ fn make_router_with_db(
             dashboard_page_auth,
         ));
     let base = Router::new()
+        .route("/dashboard/session.js", get(dashboard::session_js))
         .merge(crate::api::routes::public())
         .merge(management)
         .merge(v1);
@@ -177,6 +184,8 @@ fn make_router_with_db(
         None => base
             .route("/", get(|| async { Redirect::to("/dashboard") }))
             .route("/login", get(dashboard::login_page))
+            .route("/landing", get(dashboard::landing_page))
+            .route("/callback", get(dashboard::callback_page))
             .route("/dashboard/style.css", get(dashboard::style_css))
             .route("/dashboard/app.js", get(dashboard::app_js))
             .route("/providers/{file}", get(dashboard::provider_icon))
@@ -221,7 +230,7 @@ async fn upstream_ui(root: &std::path::Path, s: &AppState, req: axum::extract::R
         || !has_valid_auth_cookie(req.headers(), s.jwt_secret.as_deref())) {
         return Redirect::to("/login").into_response();
     }
-    crate::ui::serve(root, path).await
+    crate::ui::serve(root, path, gated).await
 }
 
 /// Mirrors upstream `next.config.mjs` rewrites plus the native `/api/v1*` paths Next.js serves.
@@ -338,6 +347,10 @@ const LOCAL_ONLY_PATHS: &[&str] = &[
     "/api/auth/reset-password", "/api/headroom/start", "/api/headroom/stop", "/api/headroom/proxy",
 ];
 
+async fn session_status() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT)
+}
+
 async fn dashboard_auth(
     State(s): State<AppState>,
     request: axum::extract::Request,
@@ -388,7 +401,8 @@ async fn api_auth(
     next: Next,
 ) -> Response {
     if request.method() == axum::http::Method::OPTIONS
-        && matches!(request.uri().path(), "/v1" | "/v1/models")
+        && (matches!(request.uri().path(), "/v1" | "/v1/models" | "/v1/api/chat")
+            || request.uri().path().starts_with("/v1/models/"))
     {
         return next.run(request).await;
     }
@@ -541,7 +555,7 @@ async fn usage(State(s): State<AppState>, Query(q): Query<HashMap<String, String
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-async fn models_preflight() -> impl IntoResponse {
+pub(crate) async fn models_preflight() -> impl IntoResponse {
     [
         (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
@@ -563,7 +577,7 @@ async fn models(State(state): State<AppState>, access: Option<axum::extract::Ext
 #[derive(Clone)]
 pub(crate) struct ApiKeyId(pub String);
 
-async fn build_models_list(state: &AppState, access: Option<crate::services::key_access::KeyAccess>) -> Value {
+pub(crate) async fn build_models_list(state: &AppState, access: Option<crate::services::key_access::KeyAccess>) -> Value {
     let connections: Vec<(String, Value)> = state.db.lock().ok().and_then(|db| {
         let mut stmt = db.prepare("SELECT id,provider,data FROM providerConnections WHERE isActive IS NULL OR isActive<>0 ORDER BY CASE WHEN priority IS NULL OR priority=0 THEN 999 ELSE priority END ASC").ok()?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).ok()?;
@@ -842,7 +856,7 @@ impl ChatHooks for Hooks {
                 request_id: uuid_like(),
                 meta: Value::Null,
             };
-            let tokens = crate::services::pricing::TokenCounts { prompt_tokens: row.prompt_tokens, completion_tokens: row.completion_tokens, cached_tokens: r.cached_tokens as i64, cache_creation_tokens: r.cache_creation_tokens as i64, reasoning_tokens: r.reasoning_tokens as i64 };
+            let tokens = crate::services::pricing::TokenCounts { prompt_tokens: row.prompt_tokens, completion_tokens: row.completion_tokens, cached_tokens: r.cached_tokens as i64, cache_creation_tokens: r.cache_creation_tokens as i64, reasoning_tokens: r.reasoning_tokens as i64, reasoning_included_in_output: r.reasoning_included_in_output };
             match crate::db::usage_record(&db, &row, &tokens, None) {
                 Err(err) => tracing::warn!("usage insert failed: {err}"),
                 Ok(false) => {}
@@ -855,7 +869,7 @@ impl ChatHooks for Hooks {
             let settings = crate::db::settings_get(&db).unwrap_or_default();
             let enabled = settings.get("observabilityEnabled").or_else(|| settings.get("enableRequestDetails")).and_then(Value::as_bool).unwrap_or(true);
             if enabled {
-                let detail = json!({"id":row.request_id,"provider":row.provider,"model":row.model,"latency":{"total":row.latency_ms}}).to_string();
+                let detail = json!({"id":row.request_id,"provider":row.provider,"model":row.model,"latency":{"total":row.latency_ms},"totalTokens":row.prompt_tokens.saturating_add(row.completion_tokens)}).to_string();
                 if let Err(err) = db.execute("INSERT INTO requestDetails(id,timestamp,provider,model,connectionId,status,data) VALUES(?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?3,?4,?5,?6)", rusqlite::params![row.request_id, row.provider, row.model, row.connection_id, row.status.to_string(), detail]) {
                     tracing::warn!("request latency insert failed: {err}");
                 }
@@ -1679,16 +1693,20 @@ mod tests {
         let db = state.db.lock().unwrap();
         assert_eq!(crate::services::latency_stats::get_latency_stats(&db, None, 10).unwrap().samples, 1);
     }
+    #[tokio::test]
+    async fn session_probe_rejects_expired_cookie() {
+        let app = test_router();
+        for (cookie, expected) in [(token(), 204), (signed_test_token(1), 401), (String::new(), 401)] {
+            let res = app.clone().oneshot(Request::get("/api/auth/session").header("cookie", format!("auth_token={cookie}")).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), expected);
+        }
+    }
     fn token() -> String {
+        signed_test_token(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 60)
+    }
+    fn signed_test_token(exp: u64) -> String {
         let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
-        let p = URL_SAFE_NO_PAD.encode(format!(
-            "{{\"exp\":{}}}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                + 60
-        ));
+        let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
         let input = format!("{h}.{p}");
         let sig = ring::hmac::sign(
             &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test-secret"),
@@ -1813,6 +1831,46 @@ mod tests {
         )
         .unwrap();
         make_router_with_db(Arc::new(Mutex::new(db)), Some(b"test-secret".to_vec()))
+    }
+
+    #[tokio::test]
+    async fn codex_responses_tokens_reach_recent_and_totals() {
+        let upstream = Router::new().fallback(post(|| async {
+            ([(header::CONTENT_TYPE, "text/event-stream")], concat!(
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens_details\":{\"reasoning_tokens\":50}}}}\n\n",
+                "data: [DONE]\n\n",
+            ))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let (app, db) = e2e_router(&base);
+        {
+            let db = db.lock().unwrap();
+            db.execute("UPDATE providerConnections SET provider='codex', data=?1 WHERE id='c1'", [json!({"accessToken":"synthetic","providerSpecificData":{"baseUrl":base}}).to_string()]).unwrap();
+            crate::db::kv_set(&db, "pricing", "codex", r#"{"gpt-6.2-sol":{"input":2,"output":10,"cached":0.2,"reasoning":20}}"#).unwrap();
+        }
+        for stream in [true, false] {
+            let response = app.clone().oneshot(Request::post("/v1/responses")
+                .header("authorization", "Bearer sk-test-key").header("content-type", "application/json")
+                .body(Body::from(json!({"model":"codex/gpt-6.2-sol","input":"hi","stream":stream}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), 200);
+            to_bytes(response.into_body(), 65536).await.unwrap();
+        }
+        for period in ["24h", "7d"] {
+            let response = app.clone().oneshot(Request::get(format!("/api/usage/stats?period={period}"))
+                .header("cookie", format!("auth_token={}", token())).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let stats: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(stats["totalRequests"], 2);
+            assert_eq!(stats["totalPromptTokens"], 2000);
+            assert_eq!(stats["totalCachedTokens"], 800);
+            assert_eq!(stats["totalCompletionTokens"], 400);
+            assert!((stats["totalCost"].as_f64().unwrap() - 0.00756).abs() < 1e-9);
+            assert_eq!(stats["recentRequests"][0]["promptTokens"], 1000);
+            assert_eq!(stats["recentRequests"][0]["completionTokens"], 200);
+        }
     }
 
     #[tokio::test]
@@ -1992,6 +2050,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_assets_revalidate_without_payload() {
+        let app = test_router();
+        for path in ["/dashboard/style.css", "/dashboard/app.js", "/dashboard/session.js", "/providers/codex.png"] {
+            let send = |etag: Option<&str>| {
+                let mut req = Request::get(path);
+                if let Some(etag) = etag { req = req.header(header::IF_NONE_MATCH, etag); }
+                app.clone().oneshot(req.body(Body::empty()).unwrap())
+            };
+            let fresh = send(None).await.unwrap();
+            assert_eq!(fresh.status(), 200);
+            let etag = fresh.headers()[header::ETAG].to_str().unwrap().to_owned();
+            assert!(!to_bytes(fresh.into_body(), 1_000_000).await.unwrap().is_empty());
+            let unchanged = send(Some(&format!("\"old\", W/{etag}"))).await.unwrap();
+            assert_eq!(unchanged.status(), 304);
+            assert!(to_bytes(unchanged.into_body(), 1_000_000).await.unwrap().is_empty());
+            assert_eq!(send(Some("\"old\"")).await.unwrap().status(), 200);
+        }
+    }
+
+    #[tokio::test]
     async fn provider_icons_and_favicon_are_public() {
         let app = test_router();
         for (p, status, ctype) in [
@@ -2021,6 +2099,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_landing_and_callback_are_public() {
+        let app = test_router();
+        for (path, text) in [("/landing", "Open dashboard"), ("/callback?code=synthetic", "oauth_callback")] {
+            let response = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), 200);
+            if path.starts_with("/callback") {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+            }
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(text));
+            assert!(!String::from_utf8_lossy(&body).contains("synthetic"));
+        }
+    }
+
+    #[tokio::test]
     async fn all_dashboard_pages_require_auth_and_return_200_when_logged_in() {
         let paths = [
             "/dashboard",
@@ -2030,6 +2124,7 @@ mod tests {
             "/dashboard/providers/openai",
             "/dashboard/combos",
             "/dashboard/usage",
+            "/dashboard/settings/pricing",
             "/dashboard/quota",
             "/dashboard/token-saver",
             "/dashboard/prompt-injection",
@@ -2102,6 +2197,23 @@ mod tests {
             bodies.push(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap());
         }
         assert_eq!(bodies[0], bodies[1]);
+    }
+
+    #[tokio::test]
+    async fn additional_preflights_do_not_bypass_api_auth() {
+        let app = test_router();
+        for (path, method, methods) in [
+            ("/v1/models/info", "GET", "GET, OPTIONS"),
+            ("/v1/models/openai/gpt-test", "GET", "GET, OPTIONS"),
+            ("/v1/api/chat", "POST", "GET, POST, OPTIONS"),
+        ] {
+            let send = |method| app.clone().oneshot(Request::builder().method(method).uri(path).body(Body::empty()).unwrap());
+            let response = send("OPTIONS").await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS], methods);
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+            assert_eq!(send(method).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
     }
 
     #[tokio::test]

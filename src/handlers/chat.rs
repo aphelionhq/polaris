@@ -31,6 +31,7 @@ pub struct UsageRecord {
     pub cached_tokens: u64,
     pub cache_creation_tokens: u64,
     pub reasoning_tokens: u64,
+    pub reasoning_included_in_output: bool,
     pub status: u16,
     pub latency_ms: u64,
 }
@@ -558,6 +559,7 @@ async fn handle_chat_nested(
                         cached_tokens: counts.cached_tokens.max(0) as u64,
                         cache_creation_tokens: counts.cache_creation_tokens.max(0) as u64,
                         reasoning_tokens: counts.reasoning_tokens.max(0) as u64,
+                        reasoning_included_in_output: counts.reasoning_included_in_output,
                         status: 200,
                         latency_ms: started.elapsed().as_millis() as u64,
                         ..usage_base.clone()
@@ -1285,6 +1287,21 @@ mod tests {
         let body = json!({"model": "combo", "stream": false, "messages": [{"role":"user","content":"hi"}]});
         let resp = handle_chat(body, &HeaderMap::new(), None, &executor, Arc::new(Stalled)).await;
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn refresh_retry_preserves_provider_error() {
+        let executor = FakeExecutor::new(|_, attempt| Ok(ExecutorResponse {
+            status: if attempt == 0 { 403 } else { 400 },
+            headers: vec![],
+            body: ExecutorBody::Json(if attempt == 0 { json!({}) } else { json!({"error":{"message":"invalid provider request"}}) }),
+            url: None,
+            response_format: None,
+        })).with_refresh(|_| Ok(Some(RefreshedCredentials { access_token: Some("fresh".into()), ..Default::default() })));
+        let body = json!({"model":"anthropic/claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}],"stream":false});
+        let resp = handle_chat(body, &HeaderMap::new(), None, &executor, Arc::new(SingleCredHooks { credentials: test_creds("retry-error") })).await;
+        assert_eq!(resp.status(), 400);
+        assert!(String::from_utf8_lossy(&to_bytes(resp.into_body(), 65536).await.unwrap()).contains("invalid provider request"));
     }
 
     #[tokio::test]

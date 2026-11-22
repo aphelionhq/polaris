@@ -28,8 +28,16 @@ pub fn router() -> Router<AppState> {
         .route("/v1/search", post(web_search))
         .route("/v1/web/fetch", post(web_fetch))
         .route("/v1/systemone", post(media::systemone::handle_systemone))
-        .route("/v1/api/chat", post(ollama_chat))
+        .route("/v1/api/chat", post(ollama_chat).options(ollama_preflight))
         .route("/v1/responses/compact", post(responses_compact))
+}
+
+async fn ollama_preflight() -> impl IntoResponse {
+    [
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS"),
+        (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+    ]
 }
 
 fn err(status: StatusCode, msg: &str, typ: &str) -> Response {

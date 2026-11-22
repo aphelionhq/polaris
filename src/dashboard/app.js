@@ -120,6 +120,7 @@
           { href: "/dashboard/providers", label: "Providers" },
           { href: "/dashboard/combos", label: "Combos" },
           { href: "/dashboard/usage", label: "Usage" },
+          { href: "/dashboard/settings/pricing", label: "Pricing" },
           { href: "/dashboard/quota", label: "Provider Quota" },
           { href: "/dashboard/token-saver", label: "Token Saver" },
           { href: "/dashboard/prompt-injection", label: "Prompt Injection" },
@@ -255,27 +256,19 @@
     var keysEl = document.getElementById("stat-keys");
     var providersEl = document.getElementById("stat-providers");
     var combosEl = document.getElementById("stat-combos");
-    var results = await Promise.allSettled([
-      apiFetch("/api/health"),
-      apiFetch("/api/keys"),
-      apiFetch("/api/providers?lite=1"),
-      apiFetch("/api/combos"),
-    ]);
-    if (healthEl) {
-      healthEl.textContent = results[0].status === "fulfilled" && results[0].value.status === "ok" ? "Online" : "Degraded";
+    function update(el, url, format, fallback) {
+      if (!el) return;
+      apiFetch(url, { signal: AbortSignal.timeout(10000) })
+        .then(function (data) { el.textContent = format(data); })
+        .catch(function () { el.textContent = fallback; });
     }
-    if (keysEl) {
-      var keys = results[1].status === "fulfilled" && Array.isArray(results[1].value.keys) ? results[1].value.keys : [];
-      keysEl.textContent = String(keys.length);
+    function count(field) {
+      return function (data) { return String(Array.isArray(data[field]) ? data[field].length : 0); };
     }
-    if (providersEl) {
-      var conns = results[2].status === "fulfilled" && Array.isArray(results[2].value.connections) ? results[2].value.connections : [];
-      providersEl.textContent = String(conns.length);
-    }
-    if (combosEl) {
-      var combos = results[3].status === "fulfilled" && Array.isArray(results[3].value.combos) ? results[3].value.combos : [];
-      combosEl.textContent = String(combos.length);
-    }
+    update(healthEl, "/api/health", function (data) { return data.status === "ok" ? "Online" : "Degraded"; }, "Degraded");
+    update(keysEl, "/api/keys", count("keys"), "Unavailable");
+    update(providersEl, "/api/providers?lite=1", count("connections"), "Unavailable");
+    update(combosEl, "/api/combos", count("combos"), "Unavailable");
   }
 
   async function initEndpoint() {
@@ -422,11 +415,11 @@
   var ICON_ALIASES = { "perplexity-agent": "perplexity", "gitlab-duo": "gitlab", "vercel-ai-gateway": "vercel",
     "ollama-search": "ollama", "minimax-code": "minimax", "minimax-code-global": "minimax", "opencode-zen": "opencode",
     "deepseek-web": "deepseek", "muse-web": "muse", "gemini-web": "gemini", "chatgpt-web": "openai" };
-  function providerIcon(id) {
+  function providerIcon(id, eager) {
     id = String(id || "").trim().toLowerCase();
     if (!id || /-compatible-/.test(id)) return "";
     var file = ICON_ALIASES[id] || id;
-    return '<img class="provider-icon" alt="" width="20" height="20" loading="lazy" src="/providers/' +
+    return '<img class="provider-icon" alt="" width="20" height="20" decoding="async" loading="' + (eager ? 'eager' : 'lazy') + '" src="/providers/' +
       encodeURIComponent(file) + '.png" onerror="this.remove()">';
   }
   window.__NR = window.__NR || {};
@@ -443,11 +436,11 @@
         return;
       }
       tbody.innerHTML = "";
-      list.forEach(function (c) {
+      list.forEach(function (c, index) {
         var tr = document.createElement("tr");
         var active = c && c.isActive !== false;
         tr.innerHTML =
-          '<td class="mono"><span class="provider-cell">' + providerIcon(c && c.provider) + escapeHtml((c && c.provider) || "-") + "</span></td>" +
+          '<td class="mono"><span class="provider-cell">' + providerIcon(c && c.provider, index < 12) + escapeHtml((c && c.provider) || "-") + "</span></td>" +
           "<td>" + escapeHtml((c && c.name) || (c && c.email) || "(unnamed)") + "</td>" +
           '<td class="mono">' + escapeHtml((c && c.id) || "-") + "</td>" +
           '<td><span class="badge ' + (active ? "badge-ok" : "badge-off") + '">' + (active ? "Active" : "Inactive") + "</span></td>";

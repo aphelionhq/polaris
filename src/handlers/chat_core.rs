@@ -36,7 +36,9 @@ pub struct ChatCoreHooks {
 
 /// Canonical token counts (cache and reasoning kept) from a raw upstream body. `None` when absent.
 pub fn usage_counts_from_body(body: &Value) -> Option<crate::services::pricing::TokenCounts> {
-    let u = body.get("usage").or_else(|| body.get("usageMetadata"))?;
+    let u = body.get("usage").filter(|v| v.is_object())
+        .or_else(|| body.pointer("/response/usage").filter(|v| v.is_object()))
+        .or_else(|| body.get("usageMetadata"))?;
     let c = crate::services::pricing::canonicalize_usage(u);
     if c == Default::default() {
         return None;
@@ -1018,10 +1020,7 @@ async fn try_refresh_and_retry(
 
     let mut retry_req = exec_req.clone();
     retry_req.credentials = credentials.clone();
-    match executor.execute(retry_req).await {
-        Ok(resp) if (200..300).contains(&resp.status) => Some(resp),
-        _ => None,
-    }
+    executor.execute(retry_req).await.ok()
 }
 
 /// Core chat handler: source-format detection, request translation, executor dispatch,

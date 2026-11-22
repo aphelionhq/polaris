@@ -99,6 +99,10 @@ async fn start(State(s): State<AppState>) -> Response {
         )
             .into_response();
     }
+    if headroom_healthy(&s, &url).await {
+        let rec = process_supervisor::global().status(&s.db, HEADROOM_PROCESS_ID).await;
+        return Json(json!({"success":true,"pid":rec.pid,"alreadyRunning":true})).into_response();
+    }
     let port = parse_port(&url);
     let cmd = build_headroom_cmd(port, code_aware, kompress);
     let log_path = headroom_dir().join("proxy.log");
@@ -346,20 +350,15 @@ async fn extras_delete(body: Option<Json<Value>>) -> Response {
     }
 }
 
+async fn headroom_healthy(s: &AppState, url: &str) -> bool {
+    let health_url = format!("{}/health", url.trim_end_matches('/'));
+    s.executor.0.get(health_url).timeout(Duration::from_secs(2)).send().await
+        .is_ok_and(|r| r.status().is_success())
+}
+
 async fn status(State(s): State<AppState>) -> Response {
     let url = headroom_url(&s);
-    let health_url = format!("{}/health", url.trim_end_matches('/'));
-    let healthy = match s
-        .executor
-        .0
-        .get(&health_url)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-    {
-        Ok(r) => r.status().is_success(),
-        Err(_) => false,
-    };
+    let healthy = headroom_healthy(&s, &url).await;
     let rec = process_supervisor::global()
         .status(&s.db, HEADROOM_PROCESS_ID)
         .await;
@@ -564,6 +563,20 @@ mod tests {
         }
         let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
         router().with_state(state)
+    }
+
+    #[tokio::test]
+    async fn healthy_headroom_start_does_not_spawn() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/health", get(|| async { Json(json!({"status":"healthy"})) }))).await.unwrap();
+        });
+        let r = test_app_with_db(Some(&url)).oneshot(Request::post("/api/headroom/start").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let body: Value = serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"success":true,"pid":null,"alreadyRunning":true}));
+        task.abort();
     }
 
     #[tokio::test]

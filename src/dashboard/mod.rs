@@ -1,5 +1,5 @@
 use axum::{
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -34,7 +34,22 @@ const MEDIA_KIND_HTML: &str = include_str!("media_kind.html");
 const MEDIA_DETAIL_HTML: &str = include_str!("media_detail.html");
 const MEDIA_COMBO_DETAIL_HTML: &str = include_str!("media_combo_detail.html");
 const STYLE_CSS: &str = include_str!("style.css");
-const APP_JS: &str = include_str!("app.js");
+const APP_JS: &str = concat!(include_str!("session.js"), "\n", include_str!("app.js"));
+
+pub async fn landing_page() -> Html<&'static str> {
+    Html(include_str!("landing.html"))
+}
+
+pub async fn callback_page() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer"), (header::X_FRAME_OPTIONS, "DENY")],
+        Html(include_str!("callback.html")),
+    )
+}
+
+pub async fn pricing_page() -> Html<&'static str> {
+    Html(include_str!("pricing.html"))
+}
 
 pub async fn login_page() -> Html<&'static str> {
     Html(LOGIN_HTML)
@@ -140,51 +155,41 @@ pub async fn media_combo_detail_page() -> Html<&'static str> {
     Html(MEDIA_COMBO_DETAIL_HTML)
 }
 
-// Revalidate every load: the Cloudflare edge kept serving stale app.js after deploys.
-const NO_CACHE: (header::HeaderName, HeaderValue) =
-    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-
-pub async fn style_css() -> Response {
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/css; charset=utf-8"),
-        ), NO_CACHE],
-        STYLE_CSS,
-    )
-        .into_response()
+fn static_asset(headers: &HeaderMap, content_type: &'static str, cache: &'static str, bytes: &'static [u8]) -> Response {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let etag = format!("\"{}\"", URL_SAFE_NO_PAD.encode(digest));
+    let unchanged = headers.get_all(header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',')).map(str::trim)
+        .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == etag);
+    let metadata = [(header::ETAG, etag.as_str()), (header::CACHE_CONTROL, cache)];
+    if unchanged {
+        (StatusCode::NOT_MODIFIED, metadata).into_response()
+    } else {
+        ([(header::ETAG, etag.as_str()), (header::CACHE_CONTROL, cache), (header::CONTENT_TYPE, content_type)], bytes).into_response()
+    }
 }
 
-pub async fn app_js() -> Response {
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/javascript; charset=utf-8"),
-        ), NO_CACHE],
-        APP_JS,
-    )
-        .into_response()
+pub async fn style_css(headers: HeaderMap) -> Response {
+    static_asset(&headers, "text/css; charset=utf-8", "public, no-cache", STYLE_CSS.as_bytes())
+}
+
+pub async fn session_js(headers: HeaderMap) -> Response {
+    static_asset(&headers, "application/javascript; charset=utf-8", "public, no-cache", include_bytes!("session.js"))
+}
+
+pub async fn app_js(headers: HeaderMap) -> Response {
+    static_asset(&headers, "application/javascript; charset=utf-8", "public, no-cache", APP_JS.as_bytes())
 }
 
 mod icons;
 
 /// GET /providers/{file}: upstream public/providers icons (embedded, public, cacheable).
-pub async fn provider_icon(axum::extract::Path(file): axum::extract::Path<String>) -> Response {
+pub async fn provider_icon(axum::extract::Path(file): axum::extract::Path<String>, headers: HeaderMap) -> Response {
     let Some((_, bytes)) = icons::PROVIDER_ICONS.iter().find(|(name, _)| *name == file) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let ctype = if file.ends_with(".svg") { "image/svg+xml" } else { "image/png" };
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(ctype)),
-            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400")),
-        ],
-        *bytes,
-    )
-        .into_response()
+    static_asset(&headers, ctype, "public, max-age=86400", bytes)
 }
 
 pub async fn favicon() -> Response {

@@ -40,6 +40,7 @@
         <div class="grid">
           <div class="card"><div class="stat-label">Requests</div><div id="u-reqs" class="stat-value">-</div></div>
           <div class="card"><div class="stat-label">Input Tokens</div><div id="u-in" class="stat-value">-</div></div>
+          <div class="card"><div class="stat-label">Cached Tokens</div><div id="u-cached" class="stat-value">-</div></div>
           <div class="card"><div class="stat-label">Output Tokens</div><div id="u-out" class="stat-value">-</div></div>
           <div class="card"><div class="stat-label">Estimated Cost</div><div id="u-cost" class="stat-value">-</div></div>
         </div>
@@ -80,7 +81,7 @@
       var nr = window.__NR;
       var periodSel = document.getElementById("usage-period");
       var tabBtns = document.querySelectorAll(".tab-btn");
-      var activeTab = "overview";
+      var activeTab = "overview", revision = 0;
 
       function switchTab(t) {
         activeTab = t;
@@ -95,18 +96,20 @@
       });
 
       async function load() {
+        var current = ++revision;
         var period = periodSel.value;
         if (activeTab === "overview") {
           try {
-            var data = await nr.apiFetch("/api/usage?period=" + encodeURIComponent(period));
-            var summary = data.summary || data;
-            document.getElementById("u-reqs").textContent = nr.fmtNum(summary.totalRequests || summary.requests || 0);
-            document.getElementById("u-in").textContent = nr.fmtNum(summary.promptTokens || summary.inputTokens || 0);
-            document.getElementById("u-out").textContent = nr.fmtNum(summary.completionTokens || summary.outputTokens || 0);
-            var cost = Number(summary.totalCost || summary.cost || 0);
+            var data = await nr.apiFetch("/api/usage/stats?period=" + encodeURIComponent(period));
+            if (current !== revision) return;
+            document.getElementById("u-reqs").textContent = nr.fmtNum(data.totalRequests || 0);
+            document.getElementById("u-in").textContent = nr.fmtNum(data.totalPromptTokens || 0);
+            document.getElementById("u-cached").textContent = nr.fmtNum(data.totalCachedTokens || 0);
+            document.getElementById("u-out").textContent = nr.fmtNum(data.totalCompletionTokens || 0);
+            var cost = Number(data.totalCost || 0);
             document.getElementById("u-cost").textContent = "$" + (isFinite(cost) ? cost.toFixed(4) : "0.0000");
 
-            var rows = Array.isArray(data.byModel) ? data.byModel : (Array.isArray(data.breakdown) ? data.breakdown : []);
+            var rows = Object.values(data.byModel || {}).sort(function (a, b) { return b.requests - a.requests; });
             var tbody = document.getElementById("u-breakdown-tbody");
             if (rows.length === 0) {
               tbody.innerHTML = '<tr><td colspan="5">No usage recorded for this period.</td></tr>';
@@ -115,7 +118,7 @@
               rows.forEach(function (r) {
                 var tr = document.createElement("tr");
                 tr.innerHTML =
-                  '<td class="mono">' + nr.escapeHtml(r.model || "-") + "</td>" +
+                  '<td class="mono">' + nr.escapeHtml(r.rawModel || "-") + "</td>" +
                   "<td>" + nr.escapeHtml(r.provider || "-") + "</td>" +
                   "<td>" + nr.fmtNum(r.requests || 0) + "</td>" +
                   "<td>" + nr.fmtNum(r.totalTokens || ((r.promptTokens || 0) + (r.completionTokens || 0))) + "</td>" +
@@ -124,13 +127,15 @@
               });
             }
           } catch (err) {
+            if (current !== revision) return;
             nr.showBanner("Failed to load usage: " + err.message, "error");
           }
         } else if (activeTab === "details") {
           var dtbody = document.getElementById("u-details-tbody");
           try {
-            var det = await nr.apiFetch("/api/usage/request-details?limit=50");
-            var list = Array.isArray(det.items) ? det.items : (Array.isArray(det.requests) ? det.requests : []);
+            var det = await nr.apiFetch("/api/usage/request-details?pageSize=50");
+            if (current !== revision) return;
+            var list = Array.isArray(det.details) ? det.details : Array.isArray(det.items) ? det.items : (Array.isArray(det.requests) ? det.requests : []);
             if (list.length === 0) {
               dtbody.innerHTML = '<tr><td colspan="5">No recent request details.</td></tr>';
             } else {
@@ -138,23 +143,26 @@
               list.forEach(function (r) {
                 var tr = document.createElement("tr");
                 tr.innerHTML =
-                  '<td class="mono">' + nr.fmtDate(r.timestamp || r.createdAt) + "</td>" +
+                  '<td class="mono">' + nr.escapeHtml(nr.fmtDate(r.timestamp || r.createdAt)) + "</td>" +
                   '<td class="mono">' + nr.escapeHtml(r.model || "-") + "</td>" +
                   "<td>" + nr.escapeHtml(r.provider || "-") + "</td>" +
-                  "<td>" + nr.fmtNum(r.totalTokens || 0) + "</td>" +
-                  '<td><span class="badge ' + ((r.status || 200) < 400 ? "badge-ok" : "badge-danger") + '">' + nr.escapeHtml(r.status || "200") + "</span></td>";
+                  "<td>" + (r.totalTokens != null ? nr.fmtNum(r.totalTokens) : "—") + "</td>" +
+                  '<td><span class="badge ' + (Number(r.status) >= 200 && Number(r.status) < 400 ? "badge-ok" : "badge-danger") + '">' + nr.escapeHtml(r.status ?? "—") + "</span></td>";
                 dtbody.appendChild(tr);
               });
             }
           } catch (err) {
+            if (current !== revision) return;
             dtbody.innerHTML = '<tr><td colspan="5">Unable to load request details.</td></tr>';
           }
         } else {
           var box = document.getElementById("u-logs-box");
           try {
             var logs = await nr.apiFetch("/api/usage/request-logs?limit=100");
+            if (current !== revision) return;
             box.textContent = JSON.stringify(logs, null, 2);
           } catch (err) {
+            if (current !== revision) return;
             box.textContent = "Request logs unavailable: " + err.message;
           }
         }

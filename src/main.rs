@@ -95,12 +95,12 @@ async fn serve() -> anyhow::Result<()> {
         .init();
 
     let path = db::data_file()?;
-    let _conn = db::open(&path)?;
+    let conn = db::open(&path)?;
     oauth::start_background_refresh(path);
 
     let listener = tokio::net::TcpListener::bind((config::host().as_str(), config::port())).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, server::router().into_make_service_with_connect_info::<std::net::SocketAddr>())
+    axum::serve(listener, server::router(conn).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(server::shutdown_notify().notified())
         .await?;
     Ok(())

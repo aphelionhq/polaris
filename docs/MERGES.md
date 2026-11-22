@@ -36,3 +36,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #29 | `NRR-030/fix-headroom-cache-prefix` | fix: skip Headroom when prompt caching is in use | 2026-11-17 |
 | #30 | `NRR-031/fix-codex-unsupported-fallback` | fix: fall back to next Codex account when model unsupported for that account | 2026-11-20 |
 | #31 | `NRR-032/fix-codex-effort-clamp` | fix: clamp gpt-6.2 none/minimal reasoning effort to low | 2026-11-21 |
+| #32 | `NRR-033/feat-dashboard-upstream-parity` | feat: dashboard upstream parity (console log filters, usage details, reasoning pricing, Headroom detect, catalog sync, backups) | 2026-11-22 |

@@ -389,10 +389,16 @@ pub fn calculate_cost_from_tokens(t: &crate::services::pricing::TokenCounts, p: 
     if t.cached_tokens > 0 {
         cost += cached * (or(p.cached, p.input) / m);
     }
-    cost += t.completion_tokens as f64 * (p.output / m);
-    if t.reasoning_tokens > 0 {
-        cost += t.reasoning_tokens as f64 * (or(p.reasoning, p.output) / m);
-    }
+    let output = t.completion_tokens.max(0);
+    let mut reasoning = t.reasoning_tokens.max(0);
+    let visible_output = if t.reasoning_included_in_output {
+        reasoning = reasoning.min(output);
+        output - reasoning
+    } else {
+        output
+    };
+    cost += visible_output as f64 * (p.output / m);
+    cost += reasoning as f64 * (or(p.reasoning, p.output) / m);
     if t.cache_creation_tokens > 0 {
         cost += cache_creation * (or(p.cache_creation, p.input) / m);
     }
@@ -407,25 +413,52 @@ pub struct TokenCounts {
     pub cached_tokens: i64,
     pub cache_creation_tokens: i64,
     pub reasoning_tokens: i64,
+    pub reasoning_included_in_output: bool,
 }
 
 /// Upstream `canonicalizeUsage`: fold Claude-style cache fields into a cache-inclusive prompt.
 /// Accepts OpenAI, Anthropic and nested `prompt_tokens_details` shapes.
 pub fn canonicalize_usage(u: &serde_json::Value) -> TokenCounts {
     let num = |k: &str| u.get(k).and_then(serde_json::Value::as_f64).filter(|n| n.is_finite()).map(|n| n as i64);
-    let nested = |k: &str| u.get("prompt_tokens_details").and_then(|d| d.get(k)).and_then(serde_json::Value::as_f64).filter(|n| n.is_finite()).map(|n| n as i64);
+    let nested = |group: &str, k: &str| u.get(group).and_then(|d| d.get(k)).and_then(serde_json::Value::as_i64);
     let completion = num("completion_tokens").or(num("output_tokens")).unwrap_or(0);
-    let reasoning = num("reasoning_tokens").unwrap_or(0);
-    let cache_creation = num("cache_creation_input_tokens").or(nested("cache_creation_tokens")).unwrap_or(0);
-    let mut prompt = num("prompt_tokens").or(num("input_tokens")).unwrap_or(0);
+    let response_reasoning = nested("output_tokens_details", "reasoning_tokens").filter(|&n| n > 0);
+    let chat_reasoning = nested("completion_tokens_details", "reasoning_tokens").filter(|&n| n > 0);
+    let reasoning = response_reasoning.or(chat_reasoning).or(num("reasoning_tokens")).unwrap_or(0);
+    let raw_prompt = num("prompt_tokens").or(num("input_tokens")).unwrap_or(0);
+    let reasoning_included_in_output = reasoning > 0 && (
+        response_reasoning.is_some()
+        || (chat_reasoning.is_some() && num("total_tokens") != Some(raw_prompt.saturating_add(completion).saturating_add(reasoning)))
+        || u["reasoning_included_in_output"].as_bool() == Some(true)
+        || num("reasoning_included_in_output") == Some(1)
+    );
+    let cache_creation = num("cache_creation_input_tokens").or(nested("prompt_tokens_details", "cache_creation_tokens")).unwrap_or(0);
+    let mut prompt = raw_prompt;
     let cached;
     if num("cached_tokens").is_none() && (num("cache_read_input_tokens").is_some() || num("cache_creation_input_tokens").is_some()) {
         cached = num("cache_read_input_tokens").unwrap_or(0);
         prompt += cached + cache_creation;
     } else {
-        cached = num("cached_tokens").or(nested("cached_tokens")).unwrap_or(0);
+        cached = num("cached_tokens").or(nested("prompt_tokens_details", "cached_tokens")).or(nested("input_tokens_details", "cached_tokens")).unwrap_or(0);
     }
-    TokenCounts { prompt_tokens: prompt, completion_tokens: completion, cached_tokens: cached, cache_creation_tokens: cache_creation, reasoning_tokens: reasoning }
+    TokenCounts { prompt_tokens: prompt, completion_tokens: completion, cached_tokens: cached, cache_creation_tokens: cache_creation, reasoning_tokens: reasoning, reasoning_included_in_output }
+}
+
+#[cfg(test)]
+#[test]
+fn reasoning_cost_respects_provider_output_accounting() {
+    use serde_json::json;
+    let price = Price { output: 10.0, reasoning: Some(20.0), ..ZERO_PRICING };
+    for (usage, cost) in [
+        (json!({"output_tokens":200,"output_tokens_details":{"reasoning_tokens":50}}), 0.0025),
+        (json!({"completion_tokens":200,"completion_tokens_details":{"reasoning_tokens":50},"total_tokens":250}), 0.003),
+        (json!({"completion_tokens":200,"completion_tokens_details":{"reasoning_tokens":50}}), 0.0025),
+        (json!({"completion_tokens":200,"reasoning_tokens":50}), 0.003),
+    ] {
+        let tokens = canonicalize_usage(&usage);
+        assert_eq!(tokens.completion_tokens, 200);
+        assert!((calculate_cost_from_tokens(&tokens, &price) - cost).abs() < 1e-9);
+    }
 }
 
 /// Upstream `getPricingForModel` with user overrides: a user entry for provider/model
