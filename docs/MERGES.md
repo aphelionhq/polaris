@@ -40,3 +40,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #35 | `NRR-034/chore-release-notes` | chore: grouped GitHub release notes and bump rule | 2026-11-22 |
 | #36 | `NRR-035/fix-dashboard-system-usage` | fix: dashboard RAM/CPU/load/uptime and 7-day usage chart | 2026-11-22 |
 | #39 | `NRR-036/fix-claude-reset-labels` | fix: distinguish Fable-only and full weekly Claude resets | 2026-11-22 |
+| #40 | `NRR-037/fix-deepseek-web-count` | fix: count legacy DeepSeek Web connections | 2026-11-22 |
