@@ -122,6 +122,8 @@ sub(f"{D}/providers/page.js", "stats={getProviderStats(key, authType)}\n        
 sub(f"{D}/providers/[id]/PageClient.js", '<WebLoginButton providerId={providerId} onConnected={fetchConnections} />',
     '''providerId === "deepseek-web" ? (
                       <p className="text-sm text-text-muted">Browser login is unavailable on this server. For new API connections, use the <a className="underline" href="https://platform.deepseek.com/">official DeepSeek API</a>.</p>
+                    ) : providerId === "muse-web" ? (
+                      <p className="text-sm text-text-muted">Browser login is unavailable on this server. Sign in directly at <a className="underline" href="https://muse.ai/">Muse AI</a>. Signing in there does not connect your account to 9Router.</p>
                     ) : <WebLoginButton providerId={providerId} onConnected={fetchConnections} />''')
 # Claude reset grants: the Fable launch grant clears only seven_day_overage_included, a full reset clears
 # seven_day too. Upstream labels both "weekly", so users read a Fable-only reset as a full reset.
