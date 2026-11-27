@@ -9,7 +9,9 @@
 
 [Quick start](#quick-start) · [Configuration](#configuration) · [Star history](#star-history)
 
-<img src="docs/assets/cli-demo.gif" alt="9router CLI starts a local server and returns HTTP 200 from GET /api/health" width="800">
+<img src="docs/assets/ui-demo.gif" alt="9router dashboard walkthrough: sign in, overview, providers, combos, and usage logs" width="960">
+
+[Watch the UI walkthrough (MP4)](docs/assets/ui-demo.mp4)
 
 </div>
 
@@ -81,6 +83,10 @@ ninerouter [serve] [--port N] [--data-dir P] [--host H]
 ninerouter --version
 ninerouter --help
 ```
+
+## CLI demo
+
+<img src="docs/assets/cli-demo.gif" alt="9router CLI starts a local server and returns HTTP 200 from GET /api/health" width="800">
 
 ## Use with an OpenAI-compatible upstream
 
