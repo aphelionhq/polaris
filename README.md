@@ -1,6 +1,17 @@
+<div align="center">
+
 # 9router
 
-Built with Rust.
+**A local AI routing gateway in one Rust binary.**
+
+[![CI](https://github.com/aphelion31/9router/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/aphelion31/9router/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[Quick start](#quick-start) · [Configuration](#configuration) · [Star history](#star-history)
+
+<img src="docs/assets/cli-demo.gif" alt="9router CLI starts a local server and returns HTTP 200 from GET /api/health" width="800">
+
+</div>
 
 > **Note:** this is a Rust rewrite of [9Router](https://github.com/giienew/9router-pro), the local AI routing
 > gateway. 9Router's Next.js + Node server is replaced by one small Rust binary (axum + rusqlite) that serves the
@@ -12,10 +23,11 @@ Built with Rust.
 > `docs/PARITY-EXECUTORS.md`, `docs/PARITY-SERVICES.md`, and the REA gap report `docs/GAP-REA.md`.
 > Don't run it against a production `~/.9router` yet (see *Data safety*).
 
-## Why
+## Features
 
-9Router runs as a Next.js server on Node with a large `node_modules` tree. The Rust build is one static binary
-with SQLite built in, no Node, npm or Next.js at runtime.
+- Single binary with SQLite and an embedded dashboard. No Node, npm or Next.js at runtime.
+- OpenAI-compatible API, plus Anthropic Messages, Responses and Gemini routes.
+- Provider and account fallback, cooldowns and usage tracking.
 
 ## Benchmark
 
@@ -50,13 +62,17 @@ src/dashboard/   dependency-free dashboard (HTML/JS/CSS embedded in the binary)
 docs/            parity checklists, git process
 ```
 
-## Run
+## Quick start
+
+Build from source with Rust and Cargo, then launch with a fresh local data directory:
 
 ```sh
 cargo build --release
 ./target/release/ninerouter serve --port 20127 --data-dir ./data
 ./target/release/ninerouter --version
 ```
+
+In another terminal, check liveness with `curl -fsS http://127.0.0.1:20127/api/health`.
 
 CLI flags override the matching env vars. Defaults: port `20127`, host `127.0.0.1`.
 
@@ -108,7 +124,7 @@ docker run --rm -p 127.0.0.1:20127:20127 \
 The image runs as a non-root user (uid 10001) and stores state in `/data`. Publish the port on
 `127.0.0.1` unless you put the router behind an authenticated proxy.
 
-## Environment variables
+## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -153,3 +169,17 @@ cargo test
 ## Merge log
 
 Every feature branch lands on `develop` as a squash commit titled `improved: #<PR>`; the list is in [docs/MERGES.md](docs/MERGES.md).
+
+## Star history
+
+![Cumulative star dates of current GitHub stargazers](docs/assets/stars.svg)
+
+The [weekly workflow](.github/workflows/update-stars.yml) uses the GitHub API and `GITHUB_TOKEN`, with no paid API or external chart service. Private repos leave the job off unless `ENABLE_WEEKLY_STARS=true` is set after checking the included Actions quota and blocking overages. Direct bot commits also require the default branch rules to allow them. On protected `develop`, refresh locally and submit the SVG through a PR rather than weakening the rules:
+
+```sh
+GITHUB_TOKEN="$(gh auth token)" python3 .github/scripts/generate_stars.py
+```
+
+## License
+
+[MIT](LICENSE).

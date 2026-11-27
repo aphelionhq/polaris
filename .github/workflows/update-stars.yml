@@ -1,0 +1,35 @@
+name: Update weekly stars chart
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: update-stars-${{ github.ref }}
+
+jobs:
+  update:
+    # Private repositories must opt in after checking their Actions quota.
+    if: github.ref_name == github.event.repository.default_branch && (github.event.repository.private == false || vars.ENABLE_WEEKLY_STARS == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate chart
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/generate_stars.py
+      - name: Commit updated chart
+        run: |
+          git add docs/assets/stars.svg
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'docs: update weekly stars chart'
+          git pull --rebase
+          git push
