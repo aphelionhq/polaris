@@ -1,18 +1,19 @@
 /* ============================================================
-   9Router (Rust build) theme: decolua/9router palette, light + dark.
-   Appended after upstream globals.css by scripts/upstream-ui/patch.py so it wins on equal
-   specificity. Values copied from decolua/9router src/app/globals.css (brand #E56A4A,
-   neutral warm bases). A user-picked custom accent (data-accent="custom") keeps its own
-   scale derived from --color-brand-base; "Reset color" returns to the brand below.
+   Polaris (Rust build) theme: Polaris Crimson (#DC4E62),
+   Parchment Ivory (#F5EFE4), and Ink Black (#0A0A0A), light + dark.
+   Appended after upstream globals.css by scripts/upstream-ui/patch.py
+   and served at /dashboard/polaris-theme.css for UI_DIR builds.
+   A user-picked custom accent (data-accent="custom") keeps its own
+   scale derived from --color-brand-base; "Reset color" returns to Polaris Crimson.
    ============================================================ */
 :root:not([data-accent="custom"]), html.dark:not([data-accent="custom"]) {
-  --color-brand-50: #fdf1ed; --color-brand-100: #fadccf; --color-brand-200: #f4b59c;
-  --color-brand-300: #ee8d6a; --color-brand-400: #ea7855; --color-brand-500: #E56A4A;
-  --color-brand-600: #cc5236; --color-brand-700: #a64027; --color-brand-800: #7a2f1d;
-  --color-brand-900: #4d1e12;
-  --color-brand-base: #E56A4A;
-  --color-primary: #E56A4A;
-  --color-primary-hover: #cc5236;
+  --color-brand-50: #fdf2f4; --color-brand-100: #fbe4e8; --color-brand-200: #f6cad2;
+  --color-brand-300: #ef9fad; --color-brand-400: #e67387; --color-brand-500: #DC4E62;
+  --color-brand-600: #C13A4F; --color-brand-700: #9E2B3E; --color-brand-800: #7B2232;
+  --color-brand-900: #591926;
+  --color-brand-base: #DC4E62;
+  --color-primary: #DC4E62;
+  --color-primary-hover: #C13A4F;
 }
 :root[data-accent="custom"], html.dark[data-accent="custom"] {
   --color-brand-600: color-mix(in srgb, var(--color-brand-base) 80%, black);
@@ -21,53 +22,57 @@
   --color-primary-hover: color-mix(in srgb, var(--color-brand-base) 80%, black);
 }
 :root {
-  --color-bg: #FDFAF6;
-  --color-bg-alt: #F7F3EE;
-  --color-surface: #ffffff;
-  --color-surface-2: #f4f4f5;
-  --color-surface-3: #e7e7e9;
-  --color-sidebar: rgba(244, 241, 236, 0.85);
-  --color-border: #e5e7eb;
-  --color-border-subtle: #f1f1f3;
-  --color-text: #0a0a0a;
-  --color-text-main: #0a0a0a;
-  --color-text-muted: #6B7280;
-  --color-text-subtle: #9CA3AF;
+  --color-bg: #FAF6F0;
+  --color-bg-alt: #F5EFE4;
+  --color-surface: #FFFFFF;
+  --color-surface-2: #F5EFE4;
+  --color-surface-3: #EBE2D3;
+  --color-sidebar: rgba(245, 239, 228, 0.90);
+  --color-border: #E5DDD0;
+  --color-border-subtle: #EFE8DC;
+  --color-text: #0A0A0A;
+  --color-text-main: #0A0A0A;
+  --color-text-muted: #625A56;
+  --color-text-subtle: #8F857F;
   --color-danger: #cf222e;
   --color-success: #10B981;
   --color-warning: #F59E0B;
   --color-info: #3B82F6;
-  --shadow-soft: 0 1px 2px 0 rgba(0,0,0,0.04);
-  --shadow-warm: 0 2px 12px -2px rgba(229, 106, 74, 0.18);
-  --shadow-elevated: 0 12px 28px -4px rgba(60, 50, 45, 0.06);
-  --shadow-focus: 0 0 0 3px rgba(229,106,74,0.18);
+  --shadow-soft: 0 1px 2px 0 rgba(10, 10, 10, 0.04);
+  --shadow-warm: 0 2px 12px -2px rgba(220, 78, 98, 0.20);
+  --shadow-elevated: 0 12px 28px -4px rgba(60, 42, 45, 0.08);
+  --shadow-focus: 0 0 0 3px rgba(220, 78, 98, 0.22);
 }
 html.dark {
-  --color-bg: #1a1a1a;
-  --color-bg-alt: #1F1F1E;
-  --color-surface: #262626;
-  --color-surface-2: #303030;
-  --color-surface-3: #3a3a3a;
-  --color-sidebar: rgba(30, 30, 30, 0.85);
-  --color-border: #333333;
-  --color-border-subtle: #2a2a2a;
-  --color-text: #ededed;
-  --color-text-main: #ededed;
-  --color-text-muted: #9ca3af;
-  --color-text-subtle: #6b7280;
+  --color-bg: #141213;
+  --color-bg-alt: #1A1718;
+  --color-surface: #211D1F;
+  --color-surface-2: #2A2427;
+  --color-surface-3: #352D31;
+  --color-sidebar: rgba(20, 18, 19, 0.92);
+  --color-border: #342C30;
+  --color-border-subtle: #282225;
+  --color-text: #F5EFE4;
+  --color-text-main: #F5EFE4;
+  --color-text-muted: #AFA5A0;
+  --color-text-subtle: #7C726E;
   --color-danger: #ef4444;
   --color-success: #22c55e;
   --color-warning: #fbbf24;
   --color-info: #60a5fa;
-  --shadow-soft: 0 1px 2px 0 rgba(0,0,0,0.3);
-  --shadow-warm: 0 2px 12px -2px rgba(229, 106, 74, 0.25);
+  --shadow-soft: 0 1px 2px 0 rgba(0, 0, 0, 0.35);
+  --shadow-warm: 0 2px 12px -2px rgba(220, 78, 98, 0.28);
   --shadow-elevated: 0 12px 28px -4px rgba(0, 0, 0, 0.45);
-  --shadow-focus: 0 0 0 3px rgba(229, 106, 74, 0.18);
+  --shadow-focus: 0 0 0 3px rgba(220, 78, 98, 0.24);
 }
 
-/* Primary actions: solid brand, no violet→pink blend (pro adds gradients decolua doesn't have). */
+/* Primary actions: solid Polaris Crimson, no violet->pink blend. */
 .bg-brand-500, .bg-primary { background-image: none; background-color: var(--color-primary); }
 .bg-brand-500:hover, .bg-primary:hover { background-color: var(--color-primary-hover); }
+.text-brand-500 { color: var(--color-brand-500); }
+.text-primary { color: var(--color-primary); }
+.from-brand-500 { --tw-gradient-from: var(--color-brand-500); }
+.to-brand-700 { --tw-gradient-to: var(--color-brand-700); }
 button[role="switch"][aria-checked="true"] { background-image: none; background-color: var(--color-primary); }
 progress::-webkit-progress-value { background-image: none; background-color: var(--color-primary); }
 progress::-moz-progress-bar { background-image: none; background-color: var(--color-primary); }
@@ -75,10 +80,8 @@ progress::-moz-progress-bar { background-image: none; background-color: var(--co
 .bg-gradient-to-r.from-violet-500 { background-image: none; background-color: var(--color-primary); }
 
 :focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
-body { background: var(--color-bg); }
+body { background: var(--color-bg); color: var(--color-text); }
 
-/* Pro's dark "floating slab" layer uses violet-tinted gradients (#1c1c28, rgba(26,26,36,..)).
-   decolua has flat neutral surfaces: use the palette, keep pro's soft shadows. */
 .dark .bg-surface { background-image: none; background-color: var(--color-surface); }
 .dark .bg-surface-2 { background-image: none; background-color: var(--color-surface-2); }
 .dark .bg-surface-3 { background-image: none; background-color: var(--color-surface-3); }

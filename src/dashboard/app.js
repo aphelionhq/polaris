@@ -154,7 +154,7 @@
         ]
       }
     ];
-    var navHtml = '<div class="brand"><span class="brand-mark" aria-hidden="true">9</span><span>9Router</span></div>' +
+    var navHtml = '<div class="brand"><img class="brand-logo" src="/favicon.svg" alt="Polaris"><span>Polaris</span></div>' +
       '<nav aria-label="Main navigation">';
     groups.forEach(function (g) {
       if (g.label) navHtml += '<div class="nav-section">' + escapeHtml(g.label) + '</div>';

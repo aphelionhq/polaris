@@ -1,5 +1,5 @@
 [package]
-name = "ninerouter"
+name = "polaris"
 version = "0.2.1"
 edition = "2024"
 

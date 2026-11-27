@@ -1,4 +1,4 @@
-# Dashboard Parity Checklist (9router-pro -> 9router-dash)
+# Dashboard Parity Checklist (9router-pro -> polaris)
 
 Status of dashboard pages ported from `9router-pro/src/app/(dashboard)/dashboard` into `src/dashboard/` (vanilla HTML/JS/CSS via `include_str!`).
 

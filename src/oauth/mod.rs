@@ -639,7 +639,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = std::env::temp_dir().join(format!("ninerouter-bg-{}-{}.sqlite", std::process::id(), listener_id()));
+        let path = std::env::temp_dir().join(format!("polaris-bg-{}-{}.sqlite", std::process::id(), listener_id()));
         let db = crate::db::open(&path).unwrap();
         let mut data = json!({"accessToken":"old-secret","refreshToken":"old-refresh","expiresAt":"2000-01-01T00:00:00Z"});
         crate::crypto::encrypt_fields(&mut data);
@@ -718,7 +718,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/copilot", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = std::env::temp_dir().join(format!("ninerouter-copilot-{}-{}.sqlite", std::process::id(), listener_id()));
+        let path = std::env::temp_dir().join(format!("polaris-copilot-{}-{}.sqlite", std::process::id(), listener_id()));
         let db = crate::db::open(&path).unwrap();
         db.execute("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('gh','github','oauth',?1,'now','now')", [json!({"accessToken":"gh-secret"}).to_string()]).unwrap();
         drop(db);
@@ -747,7 +747,7 @@ mod tests {
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let path = std::env::temp_dir().join(format!(
-            "ninerouter-oauth-{}-{}.sqlite",
+            "polaris-oauth-{}-{}.sqlite",
             std::process::id(),
             listener_id()
         ));
@@ -925,7 +925,7 @@ mod tests {
     async fn dispatch_wire_format_per_provider() {
         for (id, want_json, header) in [("claude", true, None), ("codex", true, None), ("kimi", false, Some("x-msh-platform"))] {
             let (url, seen) = mock_token(200, r#"{"access_token":"new","refresh_token":"rot","expires_in":3600}"#).await;
-            let path = std::env::temp_dir().join(format!("ninerouter-dispatch-{id}-{}-{}.sqlite", std::process::id(), listener_id()));
+            let path = std::env::temp_dir().join(format!("polaris-dispatch-{id}-{}-{}.sqlite", std::process::id(), listener_id()));
             let db = crate::db::open(&path).unwrap();
             let data = json!({"accessToken":"old-access","refreshToken":"old","expiresAt":"2000-01-01T00:00:00Z"}).to_string();
             db.execute("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('d',?1,'oauth',?2,'now','now')", params![id, data]).unwrap();

@@ -1,11 +1,11 @@
 # Contributing
 
-9Router is a Rust gateway with an upstream-derived dashboard. Keep fixes small,
+Polaris is a Rust gateway with an upstream-derived dashboard. Keep fixes small,
 include a reproducer, and preserve API behavior unless the change explicitly fixes it.
 
 ## Development
 
-1. Branch from `develop`: `NRR-NNN/<type>-<description>`.
+1. Branch from `develop`: `PLS-NNN/<type>-<description>`.
 2. Use Conventional Commit PR titles and fill the PR template.
 3. Run `cargo build --locked`, `cargo test --locked`, and `cargo clippy --all-targets`.
 4. Link upstream issues using full URLs. Explain the Rust behavior and include a regression test.

@@ -6,7 +6,7 @@ Bump rule (docs/github/03.GIT-PR-FLOW.md): breaking `!` -> major, any feat -> mi
 """
 import json, re, subprocess, sys
 
-REPO = "aphelion31/9router"
+REPO = "aphelion31/polaris"
 GROUPS = [("feat", "🚀 Features"), ("fix", "🐞 Bug Fixes"), ("perf", "🏎 Performance")]
 
 

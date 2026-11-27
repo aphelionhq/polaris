@@ -33,17 +33,27 @@ sub("src/app/layout.js", "document.documentElement.setAttribute('data-accent','v
 sub("src/shared/constants/accents.js", 'export const PRO_DEFAULT_ACCENT = "violet";', 'export const PRO_DEFAULT_ACCENT = "azure";')
 for f in ["src/app/(dashboard)/dashboard/usage/components/UsageChart.js"]:
     s = open(f).read(); assert "#8B5CF6" in s; write(f, s.replace("#8B5CF6", "#3B82F6"))
-# Branding (Rust build): name "9Router", our repo, "Built with Rust", no Telegram/modder credit.
-REPO = "https://github.com/aphelion31/9router"
+# Branding (Rust build): name "Polaris", our repo, "Built with Rust", no Telegram/modder credit.
+REPO = "https://github.com/aphelion31/polaris"
+for src_rel, dst_rel in [
+    ("../../assets/public/favicon.svg", "public/favicon.svg"),
+    ("../../assets/public/favicon.ico", "public/favicon.ico"),
+    ("../../assets/public/favicon.svg", "public/icons/icon-192.svg"),
+    ("../../assets/public/favicon.svg", "public/icons/icon-512.svg"),
+]:
+    src_p = os.path.join(os.environ["UI_SCRIPTS"], src_rel)
+    if os.path.isfile(src_p):
+        os.makedirs(os.path.dirname(dst_rel), exist_ok=True)
+        shutil.copyfile(src_p, dst_rel)
 import tomllib
 with open(os.path.join(os.environ["UI_SCRIPTS"], "../../Cargo.toml"), "rb") as crate:
     rust_version = tomllib.load(crate)["package"]["version"]
 suffix = "" if os.environ.get("UI_RELEASE") == "1" else "-dev"  # release builds drop -dev
 sub("src/shared/constants/config.js", "version: pkg.version,", f'version: "{rust_version}{suffix}",')
-sub("src/shared/constants/config.js", 'name: "9Router Pro",', 'name: "9Router",')
+sub("src/shared/constants/config.js", 'name: "9Router Pro",', 'name: "Polaris",')
 sub("src/shared/constants/config.js", 'description: "AI Infrastructure Management — by Gienetic",', 'description: "AI routing gateway. Built with Rust",')
 sub("src/shared/constants/config.js", 'repoUrl: "https://github.com/giienew/9router-pro",', f'repoUrl: "{REPO}",')
-sub("src/app/layout.js", 'title: "9Router Pro - AI Infrastructure Management",', 'title: "9Router - Built with Rust",')
+sub("src/app/layout.js", 'title: "9Router Pro - AI Infrastructure Management",', 'title: "Polaris - Built with Rust",')
 write("src/shared/components/ModderSocials.js", '''// Repo link shown next to the "Built with Rust" line in the sidebar and on the login page.
 const REPO = "%s";
 const GITHUB_PATH = %s;
@@ -51,7 +61,7 @@ const GITHUB_PATH = %s;
 export default function ModderSocials({ className = "" }) {
   return (
     <span className={`inline-flex items-center gap-2.5 ${className}`}>
-      <a href={REPO} target="_blank" rel="noreferrer" aria-label="9Router on GitHub" title="9Router on GitHub"
+      <a href={REPO} target="_blank" rel="noreferrer" aria-label="Polaris on GitHub" title="Polaris on GitHub"
         className="text-text-subtle transition-colors hover:text-brand-500">
         <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4" aria-hidden="true"><path d={GITHUB_PATH} /></svg>
       </a>
@@ -61,7 +71,7 @@ export default function ModderSocials({ className = "" }) {
 ''' % (REPO, re.search(r'path: ("M12 \.297[^"]*")', open("src/shared/components/ModderSocials.js").read()).group(1)))
 sub("src/shared/components/Sidebar.js", 'Modder by <span className="font-semibold text-brand-500">Gienetic</span>', 'Modder by <span className="font-semibold text-brand-500">aphelion31</span>')
 sub("src/shared/constants/nameStyles.js", 'export const DEFAULT_NAME = "Gienetic";', 'export const DEFAULT_NAME = "aphelion31";')
-sub("src/app/login/page.js", "9Router Pro", "9Router")
+sub("src/app/login/page.js", "9Router Pro", "Polaris")
 sub("src/app/login/page.js", "Gienetic", "aphelion31")
 f = "src/shared/components/Footer.js"; s = open(f).read()
 s = re.sub(r'Pro edition by <span className="text-text-main font-medium">Gienetic</span>.*?</p>',

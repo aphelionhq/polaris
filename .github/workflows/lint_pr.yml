@@ -1,6 +1,6 @@
 # ref: https://github.com/amannn/action-semantic-pull-request
 # PR titles must follow Conventional Commits, and work branches must be
-# NRR-<number>/<type>-<description> (docs/github/02.GIT-BRANCH.md).
+# PLS-<number>/<type>-<description> (docs/github/02.GIT-BRANCH.md).
 name: "Lint PR"
 
 on:
@@ -32,9 +32,9 @@ jobs:
           types='feat|fix|refactor|perf|docs|test|build|ci|chore|core|style|revert'
           if [[ "$BRANCH" =~ ^(release|hotfix)/[0-9]+\.[0-9]+\.[0-9]+$ ]] \
             || [[ "$BRANCH" =~ ^(develop|master)$ ]] \
-            || [[ "$BRANCH" =~ ^NRR-[0-9]{3,}/($types)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            || [[ "$BRANCH" =~ ^PLS-[0-9]{3,}/($types)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
             echo "ok: $BRANCH"
           else
-            echo "::error::Branch '$BRANCH' must be NRR-<number>/<type>-<description>, e.g. NRR-001/feat-boilerplate"
+            echo "::error::Branch '$BRANCH' must be PLS-<number>/<type>-<description>, e.g. PLS-001/feat-boilerplate"
             exit 1
           fi

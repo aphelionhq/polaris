@@ -118,7 +118,7 @@ fn stats_timing_50k() {
 #[test]
 fn cache_keeps_recent_requests_fresh_and_expires() {
     let path = std::env::temp_dir().join(format!(
-        "ninerouter-stats-{}-{}.sqlite",
+        "polaris-stats-{}-{}.sqlite",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

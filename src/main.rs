@@ -16,9 +16,9 @@ mod translator;
 mod ui;
 
 const USAGE: &str = "\
-usage: ninerouter [serve] [--port N] [--data-dir P] [--host H]
-       ninerouter --version
-       ninerouter --help
+usage: polaris [serve] [--port N] [--data-dir P] [--host H]
+       polaris --version
+       polaris --help
 
 Flags override PORT, DATA_DIR and HOST. Defaults: port 20127, host 127.0.0.1.";
 
@@ -68,7 +68,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(Command::Version) => {
-            println!("ninerouter {}", env!("CARGO_PKG_VERSION"));
+            println!("polaris {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Ok(Command::Help) => {
@@ -80,7 +80,7 @@ fn main() -> anyhow::Result<()> {
             .build()?
             .block_on(serve()),
         Err(message) => {
-            eprintln!("ninerouter: {message}\n{USAGE}");
+            eprintln!("polaris: {message}\n{USAGE}");
             std::process::exit(2);
         }
     }
@@ -90,7 +90,7 @@ async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ninerouter=info".into()),
+                .unwrap_or_else(|_| "polaris=info".into()),
         )
         .init();
 
