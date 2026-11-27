@@ -169,6 +169,10 @@ fn make_router_with_db(
         ));
     let base = Router::new()
         .route("/dashboard/session.js", get(dashboard::session_js))
+        .route("/dashboard/polaris-theme.css", get(dashboard::polaris_theme_css))
+        .route("/dashboard/polaris-brand.js", get(dashboard::polaris_brand_js))
+        .route("/favicon.svg", get(dashboard::favicon))
+        .route("/favicon.ico", get(dashboard::favicon_ico))
         .merge(crate::api::routes::public())
         .merge(management)
         .merge(v1);
@@ -189,8 +193,6 @@ fn make_router_with_db(
             .route("/dashboard/style.css", get(dashboard::style_css))
             .route("/dashboard/app.js", get(dashboard::app_js))
             .route("/providers/{file}", get(dashboard::provider_icon))
-            .route("/favicon.svg", get(dashboard::favicon))
-            .route("/favicon.ico", get(dashboard::favicon))
             .merge(dashboard_pages)
             .with_state(state),
     };
@@ -2075,6 +2077,9 @@ mod tests {
         for (p, status, ctype) in [
             ("/providers/claude.png", 200, "image/png"),
             ("/favicon.svg", 200, "image/svg+xml"),
+            ("/favicon.ico", 200, "image/x-icon"),
+            ("/dashboard/polaris-theme.css", 200, "text/css; charset=utf-8"),
+            ("/dashboard/polaris-brand.js", 200, "application/javascript; charset=utf-8"),
             ("/providers/nope.png", 404, ""),
         ] {
             let r = app.clone().oneshot(Request::get(p).body(Body::empty()).unwrap()).await.unwrap();
@@ -2083,6 +2088,9 @@ mod tests {
                 assert_eq!(r.headers()["content-type"], ctype, "{p}");
             }
         }
+        let css = app.clone().oneshot(Request::get("/dashboard/polaris-theme.css").body(Body::empty()).unwrap()).await.unwrap();
+        let body = to_bytes(css.into_body(), 1_000_000).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("#DC4E62"));
     }
 
     #[tokio::test]

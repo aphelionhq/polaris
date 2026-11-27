@@ -23,7 +23,7 @@ State `No security-sensitive changes` when applicable. Never include real creden
 
 ## Checklist
 
-- [ ] Branch is `NRR-<number>/<type>-<description>`, cut from `develop`
+- [ ] Branch is `PLS-<number>/<type>-<description>`, cut from `develop`
 - [ ] PR title follows Conventional Commits (`feat: ...`, `fix: ...`)
 - [ ] No AI co-author lines in commits (AI use may be disclosed here instead)
 - [ ] New `/v1` and `/api` handlers enforce API-key / dashboard auth

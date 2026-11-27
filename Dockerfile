@@ -10,19 +10,19 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && groupadd --system --gid 10001 ninerouter \
- && useradd --system --uid 10001 --gid ninerouter --home-dir /data --shell /usr/sbin/nologin ninerouter \
+ && groupadd --system --gid 10001 polaris \
+ && useradd --system --uid 10001 --gid polaris --home-dir /data --shell /usr/sbin/nologin polaris \
  && mkdir -p /data \
- && chown ninerouter:ninerouter /data
+ && chown polaris:polaris /data
 
-COPY --from=build /src/target/release/ninerouter /usr/local/bin/ninerouter
+COPY --from=build /src/target/release/polaris /usr/local/bin/polaris
 
 ENV DATA_DIR=/data \
     PORT=20127 \
     HOST=0.0.0.0
 VOLUME ["/data"]
 EXPOSE 20127
-USER ninerouter
+USER polaris
 WORKDIR /data
-ENTRYPOINT ["ninerouter"]
+ENTRYPOINT ["polaris"]
 CMD ["serve"]

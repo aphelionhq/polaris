@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 288" role="img" aria-labelledby="title desc">
   <title id="title">GitHub star history</title>
   <desc id="desc">Cumulative dates of current stargazers. 0 stars.</desc>
-  <rect width="760" height="288" rx="16" fill="#101827"/>
-  <path d="M48 84 H712 M48 160 H712 M48 236 H712" stroke="#35445b" fill="none"/>
-  <path d="M48 236 H712" stroke="#69e4c0" stroke-width="3" fill="none"/>
-  <g font-family="system-ui,sans-serif" fill="#e0e9f4" font-size="14">
-    <text x="48" y="48" font-size="24" font-weight="bold">GitHub star history</text>
+  <rect width="760" height="288" rx="16" fill="#141213"/>
+  <path d="M48 84 H712 M48 160 H712 M48 236 H712" stroke="#342C30" fill="none"/>
+  <path d="M48 236 H712" stroke="#DC4E62" stroke-width="3" fill="none"/>
+  <g font-family="system-ui,sans-serif" fill="#F5EFE4" font-size="14">
+    <text x="48" y="48" font-size="24" font-weight="bold">Polaris — GitHub star history</text>
     <text x="712" y="48" text-anchor="end">Stars: 0</text>
     <text x="380" y="164" text-anchor="middle">No stars yet</text>
   </g>

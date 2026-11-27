@@ -1,42 +1,70 @@
 <div align="center">
 
-# 9router
+<img src="docs/brand/polaris-mark.svg" alt="Polaris" width="128">
 
-**A local AI routing gateway in one Rust binary.**
+# Polaris
 
-[![CI](https://github.com/aphelion31/9router/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/aphelion31/9router/actions/workflows/ci.yml)
-[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+<p>
+  <strong>Single-binary Rust AI routing gateway — Rust rewrite of 9Router.</strong><br>
+  Axum + SQLite + embedded dashboard with OpenAI, Anthropic, Gemini, and Responses compatibility — zero Node.js.
+</p>
 
-[Quick start](#quick-start) · [Configuration](#configuration) · [Star history](#star-history)
+[![CI](https://github.com/aphelion31/polaris/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/aphelion31/polaris/actions/workflows/ci.yml)
+[![Last Commit](https://img.shields.io/github/last-commit/aphelion31/polaris/develop?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/commits/develop)
+[![Release](https://img.shields.io/github/v/release/aphelion31/polaris?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/releases)
+[![Rust](https://img.shields.io/badge/backend-Rust%20(Axum%20%2B%20rusqlite)-orange?style=flat-square&logo=rust)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-<img src="docs/assets/ui-demo.gif" alt="9router dashboard walkthrough: sign in, overview, providers, combos, and usage logs" width="960">
+[Quick start](#quick-start) · [Configuration](#configuration) · [Documentation](#documentation--development) · [Star history](#star-history)
+
+<img src="docs/assets/ui-demo.gif" alt="Polaris dashboard walkthrough: sign in, overview, providers, combos, and usage logs" width="960">
 
 [Watch the UI walkthrough (MP4)](docs/assets/ui-demo.mp4)
 
 </div>
 
-> **Note:** this is a Rust rewrite of [9Router](https://github.com/giienew/9router-pro), the local AI routing
-> gateway. 9Router's Next.js + Node server is replaced by one small Rust binary (axum + rusqlite) that serves the
-> same OpenAI-compatible `/v1` API, the management `/api` and the dashboard. It keeps 9Router's SQLite schema,
-> bcrypt dashboard passwords, provider registry and API shapes.
-> 9Router is © decolua and contributors, MIT licensed. This rewrite is not affiliated with the upstream project.
+> **Attribution:** Polaris is a single-binary Rust rewrite of [9Router](https://github.com/decolua/9router) /
+> [9router-pro](https://github.com/giienew/9router-pro), replacing the Next.js + Node.js runtime with one static
+> Rust binary (`axum` + `rusqlite`) while preserving 9Router's SQLite schema, bcrypt dashboard passwords,
+> provider registry, and `/v1` + `/api` shapes. 9Router is © decolua and contributors, MIT licensed. Polaris is
+> not affiliated with the upstream project.
 >
-> **Status: Feature parity with 9router-pro: every /api and /v1 route, all 44 executors, all services and all 25 dashboard pages are ported. Two routes are intentionally unsupported: /api/providers/web-login (needs an interactive browser) and /api/version/update (a binary can't replace itself; reinstall a release instead). Verified end to end against a live OpenAI-compatible upstream.** Progress is tracked per file in `docs/PARITY-API.md`,
-> `docs/PARITY-EXECUTORS.md`, `docs/PARITY-SERVICES.md`, and the REA gap report `docs/GAP-REA.md`.
-> Don't run it against a production `~/.9router` yet (see *Data safety*).
+> **Status:** Every `/api` and `/v1` route, 40+ executors, services, and all 25 dashboard pages are ported. Two
+> browser/self-update routes are intentionally unsupported: `/api/providers/web-login` (interactive browser) and
+> `/api/version/update` (self-replacing binary; reinstall a release instead). Progress is tracked in
+> [`docs/PARITY-API.md`](docs/PARITY-API.md), [`docs/PARITY-EXECUTORS.md`](docs/PARITY-EXECUTORS.md),
+> [`docs/PARITY-SERVICES.md`](docs/PARITY-SERVICES.md), and [`docs/GAP-REA.md`](docs/GAP-REA.md).
 
 ## Features
 
-- Single binary with SQLite and an embedded dashboard. No Node, npm or Next.js at runtime.
-- OpenAI-compatible API, plus Anthropic Messages, Responses and Gemini routes.
-- Provider and account fallback, cooldowns and usage tracking.
+- Single binary with SQLite and an embedded dashboard. No Node, npm, or Next.js at runtime.
+- OpenAI-compatible API (`/v1/chat/completions`), plus Anthropic Messages (`/v1/messages`), Responses (`/v1/responses`), and Gemini (`/v1beta/models/*`) routes.
+- Provider and account fallback, cooldowns, token saver (RTK / Headroom), and usage tracking.
+- **Polaris Crimson (`#DC4E62`)** default theme & compass rose mark (`docs/brand/polaris-mark.svg`) across both embedded and `UI_DIR` dashboards.
+
+<div align="center">
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><a href="docs/assets/ui-login.png"><img src="docs/assets/ui-login.png" alt="Polaris sign-in screen" width="440" /></a><br>Sign In (Polaris Crimson)</td>
+    <td align="center"><a href="docs/assets/ui-dashboard.png"><img src="docs/assets/ui-dashboard.png" alt="Polaris overview dashboard" width="440" /></a><br>Overview &amp; Status</td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/assets/ui-providers.png"><img src="docs/assets/ui-providers.png" alt="Polaris providers list" width="440" /></a><br>Providers</td>
+    <td align="center"><a href="docs/assets/ui-endpoint.png"><img src="docs/assets/ui-endpoint.png" alt="Polaris endpoint and API keys" width="440" /></a><br>Endpoint &amp; API Keys</td>
+  </tr>
+</table>
+
+</div>
 
 ## Benchmark
 
 Measured on 2026-11-13: Apple Silicon Mac, release build, empty data directory, load from
 [oha](https://github.com/hatoo/oha), 10 s, 32 concurrent connections.
 
-| Metric | 9router (Rust) |
+| Metric | Polaris (Rust) |
 | --- | --- |
 | Binary size | 14.6 MB |
 | Startup to first response | 0.65 s |
@@ -45,8 +73,7 @@ Measured on 2026-11-13: Apple Silicon Mac, release build, empty data directory, 
 | `GET /api/health` | 59,105 req/s, p50 0.17 ms, p99 6.2 ms |
 | `GET /v1/models` (auth rejected path) | 25,151 req/s, p50 0.64 ms, p99 11.8 ms |
 
-Every health request answered 200. No side-by-side numbers for the Node server yet: measure both on your
-machine before comparing.
+Every health request answered 200.
 
 ## Layout
 
@@ -70,8 +97,8 @@ Build from source with Rust and Cargo, then launch with a fresh local data direc
 
 ```sh
 cargo build --release
-./target/release/ninerouter serve --port 20127 --data-dir ./data
-./target/release/ninerouter --version
+./target/release/polaris serve --port 20127 --data-dir ./data
+./target/release/polaris --version
 ```
 
 In another terminal, check liveness with `curl -fsS http://127.0.0.1:20127/api/health`.
@@ -79,14 +106,14 @@ In another terminal, check liveness with `curl -fsS http://127.0.0.1:20127/api/h
 CLI flags override the matching env vars. Defaults: port `20127`, host `127.0.0.1`.
 
 ```text
-ninerouter [serve] [--port N] [--data-dir P] [--host H]
-ninerouter --version
-ninerouter --help
+polaris [serve] [--port N] [--data-dir P] [--host H]
+polaris --version
+polaris --help
 ```
 
 ## CLI demo
 
-<img src="docs/assets/cli-demo.gif" alt="9router CLI starts a local server and returns HTTP 200 from GET /api/health" width="800">
+<img src="docs/assets/cli-demo.gif" alt="Polaris CLI starts a local server and returns HTTP 200 from GET /api/health" width="800">
 
 ## Use with an OpenAI-compatible upstream
 
@@ -120,11 +147,11 @@ curl http://127.0.0.1:20127/v1/chat/completions \
 ## Docker
 
 ```sh
-docker build -t ninerouter .
+docker build -t polaris .
 docker run --rm -p 127.0.0.1:20127:20127 \
-  -v ninerouter-data:/data \
+  -v polaris-data:/data \
   --env-file .env \
-  ninerouter
+  polaris
 ```
 
 The image runs as a non-root user (uid 10001) and stores state in `/data`. Publish the port on
@@ -136,22 +163,22 @@ The image runs as a non-root user (uid 10001) and stores state in `/data`. Publi
 | --- | --- | --- |
 | `PORT` | `20127` | Listen port. |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only in containers or behind a firewall. |
-| `DATA_DIR` | `~/.9router` | Directory holding `db/data.sqlite` and `jwt-secret`. |
+| `DATA_DIR` | `~/.9router` | Directory holding `db/data.sqlite` and `jwt-secret` (drop-in 9Router compatibility). |
 | `DASHBOARD_PASSWORD` | none | Dashboard login password. If unset, the password stored in the DB `settings` row is used. |
 | `JWT_SECRET` | `<DATA_DIR>/jwt-secret` | HMAC secret for dashboard session tokens. Use a long random value. |
 | `GEMINI_CLI_OAUTH_CLIENT_ID` / `_SECRET` | none | Google OAuth client for the `gemini-cli` provider. |
 | `ANTIGRAVITY_OAUTH_CLIENT_ID` / `_SECRET` | none | Google OAuth client for the `antigravity` provider. |
 | `IFLOW_OAUTH_CLIENT_SECRET` | none | iFlow OAuth client secret. |
-| `RUST_LOG` | `ninerouter=info` | Log filter. |
+| `RUST_LOG` | `polaris=info` | Log filter. |
 
 Secrets come only from the environment or the data directory. None are compiled into the binary.
 Copy `.env.example` to `.env` and fill in real values. Do not commit `.env`.
 
 ## Data safety
 
-On startup the router inspects an existing `data.sqlite` read-only. A database with an
+On startup, Polaris inspects an existing `data.sqlite` read-only. A database with an
 unknown or legacy schema version is refused with an error. The file is never modified, so a
-Node 9router database can't be damaged by accident. To run on such data, back it up and
+Node 9Router database can't be damaged by accident. To run on such data, back it up and
 point `DATA_DIR` at an empty directory, or migrate it with the upstream tool first.
 
 ## API
@@ -166,15 +193,22 @@ point `DATA_DIR` at an empty directory, or migrate it with the upstream tool fir
 Combo models fall back to the next member when a member sends no first response within 60s,
 or when an account is rate limited. `retry-after` and `resets_in_seconds` set the cooldown.
 
-## Tests
+## Documentation & Development
+
+- Contribution guide: [`CONTRIBUTING.md`](CONTRIBUTING.md) · Git & PR rules: [`docs/github/`](docs/github/) · Merge log: [`docs/MERGES.md`](docs/MERGES.md)
+- Setup repo hooks after cloning:
 
 ```sh
-cargo test
+git config core.hooksPath .githooks
+scripts/new-branch.sh feat-my-change   # cuts PLS-NNN/feat-my-change from origin/develop
 ```
 
-## Merge log
+- Run checks:
 
-Every feature branch lands on `develop` as a squash commit titled `improved: #<PR>`; the list is in [docs/MERGES.md](docs/MERGES.md).
+```sh
+cargo test --locked
+cargo clippy --all-targets
+```
 
 ## Star history
 

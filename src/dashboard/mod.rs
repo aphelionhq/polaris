@@ -1,5 +1,5 @@
 use axum::{
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -35,6 +35,8 @@ const MEDIA_DETAIL_HTML: &str = include_str!("media_detail.html");
 const MEDIA_COMBO_DETAIL_HTML: &str = include_str!("media_combo_detail.html");
 const STYLE_CSS: &str = include_str!("style.css");
 const APP_JS: &str = concat!(include_str!("session.js"), "\n", include_str!("app.js"));
+const POLARIS_THEME_CSS: &str = include_str!("../../scripts/upstream-ui/theme.css");
+const POLARIS_BRAND_JS: &str = include_str!("polaris_brand.js");
 
 pub async fn landing_page() -> Html<&'static str> {
     Html(include_str!("landing.html"))
@@ -181,6 +183,14 @@ pub async fn app_js(headers: HeaderMap) -> Response {
     static_asset(&headers, "application/javascript; charset=utf-8", "public, no-cache", APP_JS.as_bytes())
 }
 
+pub async fn polaris_theme_css(headers: HeaderMap) -> Response {
+    static_asset(&headers, "text/css; charset=utf-8", "public, no-cache", POLARIS_THEME_CSS.as_bytes())
+}
+
+pub async fn polaris_brand_js(headers: HeaderMap) -> Response {
+    static_asset(&headers, "application/javascript; charset=utf-8", "public, no-cache", POLARIS_BRAND_JS.as_bytes())
+}
+
 mod icons;
 
 /// GET /providers/{file}: upstream public/providers icons (embedded, public, cacheable).
@@ -192,13 +202,12 @@ pub async fn provider_icon(axum::extract::Path(file): axum::extract::Path<String
     static_asset(&headers, ctype, "public, max-age=86400", bytes)
 }
 
-pub async fn favicon() -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"))],
-        include_str!("../../assets/public/favicon.svg"),
-    )
-        .into_response()
+pub async fn favicon(headers: HeaderMap) -> Response {
+    static_asset(&headers, "image/svg+xml", "public, max-age=3600", include_bytes!("../../assets/public/favicon.svg"))
+}
+
+pub async fn favicon_ico(headers: HeaderMap) -> Response {
+    static_asset(&headers, "image/x-icon", "public, max-age=3600", include_bytes!("../../assets/public/favicon.ico"))
 }
 
 pub fn issue_auth_token(secret: &[u8]) -> String {

@@ -1,17 +1,17 @@
 :root {
-  --bg: #121214;
-  --bg-alt: #0d0d12;
-  --surface: #14141c;
-  --surface-2: #1a1a24;
-  --surface-3: #22222e;
-  --sidebar: #0c0c11;
-  --border: #26262f;
-  --border-subtle: #1c1c26;
-  --text: #f2f2f5;
-  --text-muted: #9b9ba8;
-  --text-subtle: #6a6a78;
-  --primary: #e56a4a;
-  --primary-hover: #cc5236;
+  --bg: #141213;
+  --bg-alt: #100E0F;
+  --surface: #1C181A;
+  --surface-2: #241F22;
+  --surface-3: #2E272B;
+  --sidebar: #100E0F;
+  --border: #342C30;
+  --border-subtle: #262023;
+  --text: #F5EFE4;
+  --text-muted: #AFA5A0;
+  --text-subtle: #7C726E;
+  --primary: #DC4E62;
+  --primary-hover: #C13A4F;
   --danger: #ef4444;
   --success: #22c55e;
   --warning: #fbbf24;
@@ -71,17 +71,18 @@ a {
   letter-spacing: -0.02em;
 }
 
-.brand-mark {
+.brand-logo {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--primary);
-  color: #fff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 800;
-  font-size: 14px;
+  object-fit: contain;
+  flex: none;
+  display: block;
+}
+
+.login-card .brand-logo {
+  width: 34px;
+  height: 34px;
 }
 
 .nav-list {
@@ -134,9 +135,9 @@ a {
 }
 
 .nav-link[aria-current="page"] {
-  background: rgba(229, 106, 74, 0.14);
+  background: rgba(220, 78, 98, 0.14);
   color: var(--primary);
-  border: 1px solid rgba(229, 106, 74, 0.28);
+  border: 1px solid rgba(220, 78, 98, 0.28);
 }
 
 .sidebar-footer {
@@ -283,7 +284,7 @@ select:focus,
 textarea:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(229, 106, 74, 0.2);
+  box-shadow: 0 0 0 3px rgba(220, 78, 98, 0.2);
 }
 
 .btn {
@@ -531,8 +532,8 @@ th {
 
 .chat-msg-user {
   align-self: flex-end;
-  background: rgba(229, 106, 74, 0.16);
-  border: 1px solid rgba(229, 106, 74, 0.3);
+  background: rgba(220, 78, 98, 0.16);
+  border: 1px solid rgba(220, 78, 98, 0.3);
 }
 
 .chat-msg-assistant {

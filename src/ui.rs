@@ -107,12 +107,22 @@ pub async fn serve(root: &Path, path: &str, dashboard: bool) -> Response {
     let status = if file.ends_with("404.html") && !path.trim_matches('/').eq("404") { StatusCode::NOT_FOUND } else { StatusCode::OK };
     match tokio::fs::read(&file).await {
         Ok(mut bytes) => {
-            if dashboard && status == StatusCode::OK && content_type(&file).starts_with("text/html") {
-                let script = b"<script defer src=\"/dashboard/session.js\"></script>";
-                if let Some(index) = bytes.windows(7).rposition(|part| part == b"</body>") {
-                    bytes.splice(index..index, script.iter().copied());
+            if status == StatusCode::OK && content_type(&file).starts_with("text/html") {
+                let theme_link = b"<link rel=\"stylesheet\" href=\"/dashboard/polaris-theme.css\">";
+                if let Some(index) = bytes.windows(7).rposition(|part| part.eq_ignore_ascii_case(b"</head>")) {
+                    bytes.splice(index..index, theme_link.iter().copied());
                 } else {
-                    bytes.extend_from_slice(script);
+                    bytes.splice(0..0, theme_link.iter().copied());
+                }
+                let mut scripts = Vec::new();
+                if dashboard {
+                    scripts.extend_from_slice(b"<script defer src=\"/dashboard/session.js\"></script>");
+                }
+                scripts.extend_from_slice(b"<script defer src=\"/dashboard/polaris-brand.js\"></script>");
+                if let Some(index) = bytes.windows(7).rposition(|part| part.eq_ignore_ascii_case(b"</body>")) {
+                    bytes.splice(index..index, scripts.iter().copied());
+                } else {
+                    bytes.extend_from_slice(&scripts);
                 }
             }
             // Hashed build assets never change; everything else must revalidate after deploys.
@@ -170,6 +180,22 @@ mod tests {
         assert_eq!(r("/../etc/passwd"), None);
         assert_eq!(r("/%2e%2e/etc/passwd"), None);
         assert_eq!(r("/dashboard/nope"), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn serve_injects_polaris_theme_and_branding_into_html() {
+        let root = std::env::temp_dir().join(format!("pls-ui-inject-{}", std::process::id()));
+        let p = root.join("dashboard/index.html");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "<html><head></head><body><h1>ok</h1></body></html>").unwrap();
+        let resp = serve(&root, "/dashboard", true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("/dashboard/polaris-theme.css"));
+        assert!(html.contains("/dashboard/session.js"));
+        assert!(html.contains("/dashboard/polaris-brand.js"));
         std::fs::remove_dir_all(&root).ok();
     }
 }

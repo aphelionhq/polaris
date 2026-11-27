@@ -31,6 +31,6 @@ jobs:
       - if: steps.crate.outputs.ok
         name: Health smoke test
         run: |
-          DATA_DIR=$(mktemp -d) PORT=20127 ./target/debug/ninerouter &
+          DATA_DIR=$(mktemp -d) PORT=20127 ./target/debug/polaris &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:20127/api/health && exit 0; sleep 1; done
           exit 1

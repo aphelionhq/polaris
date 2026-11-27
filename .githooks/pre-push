@@ -5,7 +5,7 @@ set -euo pipefail
 while read -r _local_ref _local_sha remote_ref _remote_sha; do
   case "$remote_ref" in
     refs/heads/develop|refs/heads/master)
-      echo "✖ Direct push to '${remote_ref#refs/heads/}' is not allowed. Open a PR from a NRR-NNN/* branch." >&2
+      echo "✖ Direct push to '${remote_ref#refs/heads/}' is not allowed. Open a PR from a PLS-NNN/* branch." >&2
       exit 1
       ;;
     refs/heads/*)

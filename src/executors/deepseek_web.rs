@@ -465,7 +465,8 @@ pub async fn execute(
         bail!("deepseek-web users/current HTTP {}", user_resp.status());
     }
     let user_bytes = user_resp.bytes().await?;
-    let user_json: Value = serde_json::from_slice(&user_bytes)?;
+    let user_json: Value = serde_json::from_slice(&user_bytes)
+        .context("DeepSeek Web returned empty or invalid JSON at users/current")?;
     let access_token = user_json
         .pointer("/data/biz_data/token")
         .or_else(|| user_json.pointer("/biz_data/token"))
@@ -487,7 +488,8 @@ pub async fn execute(
         bail!("deepseek-web chat_session/create HTTP {}", sess_resp.status());
     }
     let sess_bytes = sess_resp.bytes().await?;
-    let sess_json: Value = serde_json::from_slice(&sess_bytes)?;
+    let sess_json: Value = serde_json::from_slice(&sess_bytes)
+        .context("DeepSeek Web returned empty or invalid JSON at chat_session/create")?;
     let session_id = sess_json
         .pointer("/data/biz_data/chat_session/id")
         .or_else(|| sess_json.pointer("/biz_data/chat_session/id"))
@@ -513,7 +515,8 @@ pub async fn execute(
         );
     }
     let pow_bytes = pow_resp.bytes().await?;
-    let pow_json: Value = serde_json::from_slice(&pow_bytes)?;
+    let pow_json: Value = serde_json::from_slice(&pow_bytes)
+        .context("DeepSeek Web returned empty or invalid JSON at create_pow_challenge")?;
     let challenge = pow_json
         .pointer("/data/biz_data/challenge")
         .or_else(|| pow_json.pointer("/biz_data/challenge"))

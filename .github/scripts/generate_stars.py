@@ -45,11 +45,11 @@ def render(days):
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 288" role="img" aria-labelledby="title desc">
   <title id="title">GitHub star history</title>
   <desc id="desc">Cumulative dates of current stargazers. {total} stars.</desc>
-  <rect width="760" height="288" rx="16" fill="#101827"/>
-  <path d="M48 84 H712 M48 160 H712 M48 236 H712" stroke="#35445b" fill="none"/>
-  <path d="{path}" stroke="#69e4c0" stroke-width="3" fill="none"/>
-  <g font-family="system-ui,sans-serif" fill="#e0e9f4" font-size="14">
-    <text x="48" y="48" font-size="24" font-weight="bold">GitHub star history</text>
+  <rect width="760" height="288" rx="16" fill="#141213"/>
+  <path d="M48 84 H712 M48 160 H712 M48 236 H712" stroke="#342C30" fill="none"/>
+  <path d="{path}" stroke="#DC4E62" stroke-width="3" fill="none"/>
+  <g font-family="system-ui,sans-serif" fill="#F5EFE4" font-size="14">
+    <text x="48" y="48" font-size="24" font-weight="bold">Polaris — GitHub star history</text>
     <text x="712" y="48" text-anchor="end">Stars: {total}</text>
     {footer}
   </g>
@@ -58,7 +58,7 @@ def render(days):
 
 
 if __name__ == "__main__":
-    days = fetch_days(os.environ.get("GITHUB_REPOSITORY", "aphelion31/9router"), os.environ["GITHUB_TOKEN"])
+    days = fetch_days(os.environ.get("GITHUB_REPOSITORY", "aphelion31/polaris"), os.environ["GITHUB_TOKEN"])
     svg = render(days)
     output = Path(__file__).resolve().parents[2] / "docs/assets/stars.svg"
     output.parent.mkdir(parents=True, exist_ok=True)
