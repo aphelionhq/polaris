@@ -368,14 +368,27 @@ fn convert_openai_content_to_claude_blocks(content: &Value) -> Vec<Value> {
     blocks
 }
 
+/// (major, minor) from ids like `claude-opus-4-7`, `claude-sonnet-4.6`, `claude-haiku-5-5`.
+/// Date suffixes (`claude-opus-4-20250514`) and legacy `claude-3-5-sonnet` order are handled.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let nums: Vec<u32> = model
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty() && s.len() <= 2)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let major = *nums.first()?;
+    Some((major, nums.get(1).copied().unwrap_or(0)))
+}
+
 fn is_claude_46_or_later(model: &str) -> bool {
-    let lower = model.to_lowercase();
-    lower.contains("4-6") || lower.contains("4.6") || lower.contains("4-7") || lower.contains("4.7")
+    matches!(claude_version(model), Some((m, n)) if m > 4 || (m == 4 && n >= 6))
 }
 
 fn supports_thinking_claude(model: &str) -> bool {
     let lower = model.to_lowercase();
-    lower.contains("opus") || lower.contains("sonnet") || lower.contains("haiku-4")
+    lower.contains("opus")
+        || lower.contains("sonnet")
+        || matches!(claude_version(model), Some((m, _)) if m >= 4)
 }
 
 fn openai_to_claude_request_core(
@@ -560,7 +573,8 @@ fn openai_to_claude_request_core(
                     "xhigh" | "max" => "max",
                     _ => "high",
                 };
-                result.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+                // 4.7+ default display is "omitted": request summaries so clients get reasoning text
+                result.insert("thinking".to_string(), json!({ "type": "adaptive", "display": "summarized" }));
                 result.insert(
                     "output_config".to_string(),
                     json!({ "effort": mapped_effort }),
@@ -1322,6 +1336,23 @@ fn claude_usage_from_openai(u: &Value) -> Value {
         "output_tokens": completion,
         "cache_read_input_tokens": cached
     })
+}
+
+#[cfg(test)]
+mod claude_version_tests {
+    use super::*;
+
+    #[test]
+    fn effort_detection_covers_claude_5() {
+        for m in ["claude-haiku-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-opus-4-7", "claude-sonnet-4.6"] {
+            assert!(is_claude_46_or_later(m), "{m}");
+            assert!(supports_thinking_claude(m), "{m}");
+        }
+        for m in ["claude-opus-4-5", "claude-sonnet-4-20250514", "claude-3-5-haiku"] {
+            assert!(!is_claude_46_or_later(m), "{m}");
+        }
+        assert!(!supports_thinking_claude("claude-3-5-haiku"));
+    }
 }
 
 #[cfg(test)]
