@@ -8,7 +8,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{OriginalUri, Path, Query, State},
+    extract::{DefaultBodyLimit, OriginalUri, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -127,6 +127,7 @@ fn make_router_with_db(
             state.clone(),
             dashboard_auth,
         ));
+    const MAX_V1_BODY_BYTES: usize = 64 * 1024 * 1024;
     let v1 = Router::new()
         .route("/v1/chat/completions", post(completion))
         .route("/v1/messages", post(completion))
@@ -135,6 +136,7 @@ fn make_router_with_db(
         .route("/v1/models", get(models).options(models_preflight))
         .route("/v1beta/models/{*path}", post(gemini))
         .merge(crate::api::routes::v1())
+        .layer(DefaultBodyLimit::max(MAX_V1_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(state.clone(), api_auth));
     let dashboard_pages = Router::new()
         .route("/dashboard", get(dashboard::overview_page))
@@ -1810,7 +1812,8 @@ mod tests {
                     .into_response()
                 }
             }),
-        );
+        )
+        .layer(DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1941,6 +1944,49 @@ mod tests {
         event(&mut rx, json!({"event":"quota","data":{"keyName":"t","used":10,"limit":10,"windowHours":24,"costBlocked":false,"crossedMidRequest":true}})).await;
         assert_eq!(app.oneshot(request()).await.unwrap().status(), 429);
         event(&mut rx, json!({"event":"quota","data":{"keyName":"t","used":10,"limit":10,"windowHours":24,"costBlocked":false,"costUsed":null,"costLimit":null}})).await;
+    }
+
+    #[tokio::test]
+    async fn completion_accepts_payload_over_2mb_and_enforces_auth() {
+        let upstream = mock_upstream().await;
+        let (app, _) = e2e_router(&upstream);
+        let payload = json!({"model":"openai/gpt-test","messages":[{"role":"user","content":"a".repeat(2_500_000)}]}).to_string();
+
+        let public = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(public.status(), 413);
+
+        let unauthed = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthed.status(), 401);
+
+        let authed = app
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("authorization", "Bearer sk-test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), 200);
     }
 
     #[tokio::test]
