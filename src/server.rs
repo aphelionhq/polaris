@@ -46,7 +46,7 @@ impl ReadPool {
         let path = db.lock().unwrap_or_else(|e| e.into_inner())
             .path().filter(|path| !path.is_empty()).map(std::path::PathBuf::from);
         let Some(path) = path else { return Ok(Self::Shared(db)); };
-        let connections = (0..4).map(|_| crate::db::open_readonly(&path).map(Mutex::new))
+        let connections = (0..2).map(|_| crate::db::open_readonly(&path).map(Mutex::new))
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Self::Pool { connections, next: AtomicUsize::new(0) })
     }
@@ -1326,7 +1326,11 @@ mod tests {
         let path = dir.join("data.sqlite");
         {
             let db = std::sync::Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
-            db.lock().unwrap().execute_batch("CREATE TABLE pool_test(value INTEGER); INSERT INTO pool_test VALUES(42);").unwrap();
+            {
+                let writer = db.lock().unwrap();
+                writer.execute_batch("CREATE TABLE pool_test(value INTEGER); INSERT INTO pool_test VALUES(42);").unwrap();
+                assert_eq!(writer.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -1024);
+            }
             let pool = super::ReadPool::new(db.clone()).unwrap();
             let (held_tx, held_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1336,12 +1340,13 @@ mod tests {
                 release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             });
             held_rx.recv().unwrap();
-            // Holding each reader proves all four connections are independent.
-            let readers: Vec<_> = (0..4).map(|_| pool.get().unwrap()).collect();
+            // Holding each reader proves both connections are independent.
+            let readers: Vec<_> = (0..2).map(|_| pool.get().unwrap()).collect();
             for reader in &readers {
                 assert_eq!(reader.query_row("SELECT value FROM pool_test", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
                 assert_eq!(reader.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
                 assert_eq!(reader.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap(), 5000);
+                assert_eq!(reader.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -1024);
                 assert!(reader.execute("INSERT INTO pool_test VALUES(0)", []).is_err());
             }
             release_tx.send(()).unwrap();

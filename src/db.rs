@@ -13,6 +13,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+PRAGMA cache_size = -1024;
 ";
 
 /// Data file: `DATA_DIR` env, else `~/.9router`. Path = <dir>/db/data.sqlite.
@@ -42,7 +43,7 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
     ).context("open sqlite read-only")?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -1024;")?;
     Ok(conn)
 }
 
