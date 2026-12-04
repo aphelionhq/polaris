@@ -1,4 +1,8 @@
 #![recursion_limit = "256"]
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod api;
 mod config;
 mod crypto;
@@ -64,6 +68,14 @@ fn unsafe_set(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn worker_threads() -> usize {
+    std::env::var("POLARIS_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(2)
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
@@ -76,6 +88,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Ok(Command::Serve) => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads())
             .enable_all()
             .build()?
             .block_on(serve()),
@@ -130,5 +143,20 @@ mod tests {
         // SAFETY: test-only env mutation; this test does not run concurrently with another reader of HOST.
         unsafe { std::env::remove_var("HOST") };
         assert_eq!(config::host(), "127.0.0.1");
+    }
+
+    #[test]
+    fn worker_threads_defaults_to_two_and_accepts_override() {
+        // SAFETY: test-only env mutation; no other test reads POLARIS_WORKERS.
+        unsafe { std::env::remove_var("POLARIS_WORKERS") };
+        assert_eq!(worker_threads(), 2);
+        // SAFETY: single-test env check for POLARIS_WORKERS.
+        unsafe { std::env::set_var("POLARIS_WORKERS", "0") };
+        assert_eq!(worker_threads(), 2);
+        // SAFETY: single-test env check for POLARIS_WORKERS.
+        unsafe { std::env::set_var("POLARIS_WORKERS", "4") };
+        assert_eq!(worker_threads(), 4);
+        // SAFETY: cleanup POLARIS_WORKERS after test.
+        unsafe { std::env::remove_var("POLARIS_WORKERS") };
     }
 }
