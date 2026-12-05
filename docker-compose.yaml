@@ -1,0 +1,47 @@
+services:
+  polaris:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: polaris:${POLARIS_VERSION:-0.2.1}
+    pull_policy: build
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 768m
+    pids_limit: 256
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: 0.0.0.0
+      PORT: "20127"
+      DATA_DIR: /data
+      RUST_LOG: ${RUST_LOG:-polaris=info}
+    ports:
+      - "127.0.0.1:${PORT:-20127}:20127"
+    volumes:
+      - polaris_data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:20127/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - polaris-network
+
+volumes:
+  polaris_data:
+
+networks:
+  polaris-network:
+    driver: bridge
