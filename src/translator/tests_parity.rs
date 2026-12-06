@@ -87,7 +87,7 @@ fn vertex_request_and_schema_sanitization() {
     let params = &out["tools"][0]["functionDeclarations"][0]["parameters"];
     assert!(params.get("$schema").is_none());
     assert!(params.get("additionalProperties").is_none());
-    assert_eq!(params["required"], json!(["q", "missing_field"]));
+    assert_eq!(params["required"], json!(["q"]));
 
     let sanitized = sanitize_vertex_schema(&json!({
         "type": ["string", "null"],

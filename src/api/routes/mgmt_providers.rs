@@ -1233,6 +1233,8 @@ fn sanitize_client_connection(c: &Value) -> Value {
             "baseUrl",
             "azureEndpoint",
             "deployment",
+            "deploymentMode",
+            "enabledModels",
             "apiVersion",
             "accountId",
             "region",

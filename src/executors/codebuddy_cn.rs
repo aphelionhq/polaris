@@ -225,6 +225,151 @@ fn chrono_free_parse(date: &str, time: &str, tz: &str) -> Option<u64> {
     u64::try_from(secs).ok().map(|s| s * 1000)
 }
 
+#[derive(Default)]
+pub struct SseNormalizer {
+    open_choices: std::collections::BTreeMap<i64, bool>,
+    finished_choices: std::collections::HashSet<i64>,
+    buffer: String,
+    last_chunk: Option<Value>,
+    usage: Option<Value>,
+    error_seen: bool,
+    done_seen: bool,
+}
+
+impl SseNormalizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn process_line(&mut self, mut line: String, out: &mut Vec<u8>) {
+        if self.done_seen {
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed == "event: error" {
+            self.error_seen = true;
+        }
+        if let Some(after_data) = trimmed.strip_prefix("data:") {
+            let data = after_data.trim();
+            if data == "[DONE]" {
+                self.done_seen = true;
+                if !self.error_seen && !self.open_choices.is_empty() {
+                    if let Some(last) = &self.last_chunk {
+                        let choices: Vec<Value> = self
+                            .open_choices
+                            .iter()
+                            .map(|(&index, &tool_seen)| {
+                                json!({
+                                    "index": index,
+                                    "delta": {},
+                                    "finish_reason": if tool_seen { "tool_calls" } else { "stop" }
+                                })
+                            })
+                            .collect();
+                        let mut terminal = serde_json::Map::new();
+                        if let Some(id) = last.get("id") {
+                            terminal.insert("id".into(), id.clone());
+                        }
+                        if let Some(model) = last.get("model") {
+                            terminal.insert("model".into(), model.clone());
+                        }
+                        if let Some(created) = last.get("created") {
+                            terminal.insert("created".into(), created.clone());
+                        }
+                        terminal.insert("object".into(), json!("chat.completion.chunk"));
+                        terminal.insert("choices".into(), Value::Array(choices));
+                        if let Some(usage) = &self.usage {
+                            terminal.insert("usage".into(), usage.clone());
+                        }
+                        let serialized = serde_json::to_string(&Value::Object(terminal)).unwrap_or_default();
+                        out.extend_from_slice(format!("data: {serialized}\n\n").as_bytes());
+                    }
+                }
+                out.extend_from_slice(b"data: [DONE]\n\n");
+                return;
+            }
+            if let Ok(mut chunk) = serde_json::from_str::<Value>(data) {
+                if chunk.get("error").is_some_and(|v| !v.is_null())
+                    || chunk.get("type").and_then(Value::as_str) == Some("error")
+                {
+                    self.error_seen = true;
+                }
+                if let Some(u) = chunk.get("usage").filter(|v| !v.is_null()) {
+                    self.usage = Some(u.clone());
+                }
+                if let Some(choices) = chunk.get_mut("choices").and_then(Value::as_array_mut) {
+                    let mut changed = false;
+                    let mut pending_updates: Vec<(i64, Option<bool>, bool)> = Vec::new();
+                    for (pos, choice) in choices.iter_mut().enumerate() {
+                        let Some(c_obj) = choice.as_object_mut() else {
+                            continue;
+                        };
+                        let index = c_obj.get("index").and_then(Value::as_i64).unwrap_or(pos as i64);
+                        if c_obj.get("finish_reason").and_then(Value::as_str) == Some("") {
+                            c_obj.insert("finish_reason".into(), Value::Null);
+                            changed = true;
+                        }
+                        let has_finish = c_obj
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        if has_finish {
+                            pending_updates.push((index, None, true));
+                        } else if c_obj.get("delta").is_some_and(|d| !d.is_null())
+                            && !self.finished_choices.contains(&index)
+                        {
+                            let has_tool = c_obj["delta"]
+                                .get("tool_calls")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty());
+                            pending_updates.push((index, Some(has_tool), false));
+                        }
+                    }
+                    let mut save_last = false;
+                    for (index, tool_seen, finished) in pending_updates {
+                        if finished {
+                            self.finished_choices.insert(index);
+                            self.open_choices.remove(&index);
+                        } else if let Some(tool) = tool_seen {
+                            let prev = self.open_choices.get(&index).copied().unwrap_or(false);
+                            self.open_choices.insert(index, tool || prev);
+                            save_last = true;
+                        }
+                    }
+                    if save_last {
+                        self.last_chunk = Some(chunk.clone());
+                    }
+                    if changed {
+                        line = format!("data: {}", serde_json::to_string(&chunk).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        let mut out = Vec::new();
+        while let Some(pos) = self.buffer.find('\n') {
+            let line = self.buffer[..pos].to_owned();
+            self.buffer.drain(..=pos);
+            self.process_line(line, &mut out);
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.buffer.is_empty() {
+            let tail = std::mem::take(&mut self.buffer);
+            self.process_line(tail, &mut out);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +384,34 @@ mod tests {
         // Text reset instant: 2026-11-14 12:00:00 at UTC+8 is 2026-11-14 04:00:00 UTC.
         let msg = json!({"error": {"code": 6004, "message": "frequency limit 2026-11-14 12:00:00 UTC+8"}});
         assert_eq!(parse_code_6004_reset_ms(&msg, 0), Some(1_794_628_800_000));
+    }
+
+    #[test]
+    fn sse_normalizer_handles_empty_finish_synthesized_terminal_single_done_and_errors() {
+        let mut norm = SseNormalizer::new();
+        let input = concat!(
+            "data: {\"id\":\"1\",\"model\":\"m\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"\"}]}\n",
+            "data: [DONE]\n",
+            "data: [DONE]\n"
+        );
+        let mut out = norm.push(input.as_bytes());
+        out.extend(norm.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\"finish_reason\":null"));
+        assert!(text.contains("\"finish_reason\":\"stop\""));
+        assert_eq!(text.matches("data: [DONE]").count(), 1);
+
+        let mut err_norm = SseNormalizer::new();
+        let err_in = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n",
+            "event: error\n",
+            "data: {\"error\":{\"message\":\"boom\"}}\n",
+            "data: [DONE]\n"
+        );
+        let mut err_out = err_norm.push(err_in.as_bytes());
+        err_out.extend(err_norm.finish());
+        let err_text = String::from_utf8(err_out).unwrap();
+        assert!(!err_text.contains("\"finish_reason\":\"stop\""));
+        assert_eq!(err_text.matches("data: [DONE]").count(), 1);
     }
 }

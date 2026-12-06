@@ -1,5 +1,6 @@
 #[cfg(test)]
 pub mod antigravity_ide_version;
+pub mod antigravity_429_guard;
 pub mod antigravity_quota;
 pub mod auto_routing;
 pub mod aws_event_stream;
@@ -10,6 +11,7 @@ pub mod claude_cloak;
 pub mod claude_signature;
 pub mod client_detector;
 pub mod clinepass_models;
+pub mod codex_quota_recovery;
 pub mod connection_proxy;
 pub mod copilot_models;
 pub mod cursor_models;
@@ -48,6 +50,7 @@ pub mod rtk_ponytail_prompt;
 pub mod rtk_system_inject;
 pub mod stream_helpers;
 pub mod systemone_router;
+pub mod thought_signature_store;
 pub mod tool_deduper;
 pub mod upstream_headers;
 pub mod usage;

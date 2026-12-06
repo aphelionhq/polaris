@@ -1091,6 +1091,16 @@ pub async fn handle_chat_core(
     };
 
     let creds_val = options.credentials.to_translator_value();
+    if source_format == FORMAT_ANTIGRAVITY
+        && let Err(msg) = crate::translator::gemini::validate_antigravity_inline_data(&options.body)
+    {
+        return ChatCoreResult::Error {
+            status: 400,
+            message: msg,
+            headers: vec![],
+            retry_after: None,
+        };
+    }
     let upstream_model = strip_thinking_suffix(&options.model).to_string();
     let passthrough = options.client_tool.as_deref().is_some_and(|client| {
         crate::services::client_detector::is_native_passthrough(client, &options.provider)
@@ -1419,6 +1429,29 @@ pub async fn handle_chat_core(
         };
     }
 
+    if let Some((_, ct)) = provider_resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        let ct_lower = ct.trim().to_ascii_lowercase();
+        let is_ollama_ndjson = ct_lower.contains("application/x-ndjson")
+            && crate::providers::lookup(&options.provider)
+                .is_some_and(|p| p.format.as_deref() == Some("ollama"));
+        if !ct_lower.is_empty()
+            && !is_ollama_ndjson
+            && !ct_lower.contains("text/event-stream")
+            && !ct_lower.contains("application/json")
+        {
+            return ChatCoreResult::Error {
+                status: 502,
+                message: format!("upstream non-SSE ({}): {ct_lower}", provider_resp.status),
+                headers: provider_resp.headers,
+                retry_after: None,
+            };
+        }
+    }
+
     // Streaming path
     let rx = match provider_resp.body {
         ExecutorBody::Stream(rx) => rx,
@@ -1658,5 +1691,83 @@ mod usage_cache_tests {
         assert_eq!(out["usage"]["total_tokens"], 2570);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cached_tokens"], 2000);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cache_creation_tokens"], 560);
+    }
+
+    #[tokio::test]
+    async fn antigravity_bad_inline_data_returns_400_and_ollama_ndjson_is_allowed() {
+        struct StubNdjson(&'static str, &'static [u8]);
+        impl Executor for StubNdjson {
+            fn execute<'a>(&'a self, _: ExecutorRequest) -> BoxFuture<'a, Result<ExecutorResponse, String>> {
+                Box::pin(async move {
+                    Ok(ExecutorResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), self.0.into())],
+                        body: ExecutorBody::Bytes(self.1.to_vec()),
+                        url: None,
+                        response_format: None,
+                    })
+                })
+            }
+        }
+        let bad_inline = ChatCoreOptions {
+            body: json!({"request":{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"application/octet-stream","data":"QQ=="}}]}]}}),
+            provider: "claude".into(),
+            model: "claude-sonnet-4-6".into(),
+            credentials: Credentials::default(),
+            source_format_override: Some(FORMAT_ANTIGRAVITY.into()),
+            endpoint_path: None,
+            accept_header: None,
+            user_agent: None,
+            client_tool: None,
+            provider_session_id: None,
+            first_response_timeout: None,
+            token_saver: None,
+            prompt_injections: vec![],
+        };
+        assert!(matches!(
+            handle_chat_core(bad_inline, &StubNdjson("text/event-stream", b""), &ChatCoreHooks::default()).await,
+            ChatCoreResult::Error { status: 400, .. }
+        ));
+
+        let ndjson = br#"{"model":"qwen3","message":{"role":"assistant","content":"OK"},"done":true}"#;
+        let ok_ollama = ChatCoreOptions {
+            body: json!({"stream":true,"messages":[{"role":"user","content":"hi"}]}),
+            provider: "ollama".into(),
+            model: "qwen3".into(),
+            credentials: Credentials::default(),
+            source_format_override: None,
+            endpoint_path: None,
+            accept_header: None,
+            user_agent: None,
+            client_tool: None,
+            provider_session_id: None,
+            first_response_timeout: None,
+            token_saver: None,
+            prompt_injections: vec![],
+        };
+        assert!(matches!(
+            handle_chat_core(ok_ollama, &StubNdjson("application/x-ndjson", ndjson), &ChatCoreHooks::default()).await,
+            ChatCoreResult::Success(_)
+        ));
+
+        let html_err = ChatCoreOptions {
+            body: json!({"stream":true,"messages":[{"role":"user","content":"hi"}]}),
+            provider: "ollama".into(),
+            model: "qwen3".into(),
+            credentials: Credentials::default(),
+            source_format_override: None,
+            endpoint_path: None,
+            accept_header: None,
+            user_agent: None,
+            client_tool: None,
+            provider_session_id: None,
+            first_response_timeout: None,
+            token_saver: None,
+            prompt_injections: vec![],
+        };
+        assert!(matches!(
+            handle_chat_core(html_err, &StubNdjson("text/html", b"<html>bad</html>"), &ChatCoreHooks::default()).await,
+            ChatCoreResult::Error { status: 502, .. }
+        ));
     }
 }

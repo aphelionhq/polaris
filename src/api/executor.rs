@@ -48,7 +48,10 @@ impl Executor for HttpExecutor {
                     .build().map_err(|e| e.to_string())?;
                 Some(client)
             } else { None };
-            let response = crate::executors::execute(
+            let mut provider_name = req.provider.clone();
+            let available_account_count = req.credentials.available_account_count;
+            let session_id = req.body.get("request").and_then(|r| r.get("sessionId")).and_then(|v| v.as_str()).map(str::to_owned);
+            let mut response = crate::executors::execute(
                 proxy_client.as_ref().unwrap_or(&self.0),
                 crate::executors::ExecutorRequest {
                     provider: req.provider,
@@ -80,7 +83,7 @@ impl Executor for HttpExecutor {
                 }
             }
             let url = (!relay).then(|| response_url.to_string());
-            let headers = response
+            let mut headers: Vec<(String, String)> = response
                 .headers()
                 .iter()
                 .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
@@ -94,10 +97,121 @@ impl Executor for HttpExecutor {
             let perplexity_stream = perplexity_stream && (200..300).contains(&status);
             let trae_ok = trae_provider && (200..300).contains(&status);
             let windsurf_ok = windsurf_provider && (200..300).contains(&status);
+            let codebuddy_ok = provider_name == "codebuddy-cn"
+                && req.stream
+                && (200..300).contains(&status)
+                && headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("content-type")
+                        && v.to_ascii_lowercase().contains("text/event-stream")
+                });
+            if codebuddy_ok {
+                headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-length")
+                        && !k.eq_ignore_ascii_case("content-encoding")
+                });
+            }
+            if req.stream
+                && (bedrock_stream
+                    || commandcode_stream
+                    || qoder_stream
+                    || cursor_stream
+                    || deepseek_stream
+                    || grok_stream
+                    || perplexity_stream
+                    || trae_ok
+                    || windsurf_ok)
+            {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                headers.push(("content-type".into(), "text/event-stream".into()));
+            }
+            let mut codex_prefix: Option<Vec<u8>> = None;
+            let codex_sse = provider_name == "codex"
+                && req.stream
+                && (200..300).contains(&status)
+                && headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .is_none_or(|(_, v)| v.to_ascii_lowercase().contains("text/event-stream"));
+            if codex_sse {
+                match crate::executors::codex::peek_startup_overload(response, available_account_count).await {
+                    crate::executors::codex::CodexPeekResult::Overload { message } => {
+                        return Ok(ExecutorResponse {
+                            status: 503,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: ExecutorBody::Json(serde_json::json!({
+                                "error": {
+                                    "type": "server_error",
+                                    "code": "model_at_capacity",
+                                    "message": message
+                                }
+                            })),
+                            url,
+                            response_format: None,
+                        });
+                    }
+                    crate::executors::codex::CodexPeekResult::Stream { buffered, response: resp } => {
+                        response = resp;
+                        if !buffered.is_empty() {
+                            codex_prefix = Some(buffered);
+                        }
+                    }
+                    crate::executors::codex::CodexPeekResult::Error(e) => return Err(e),
+                }
+            }
+            let mut first_ag_chunk: Option<Vec<u8>> = None;
+            if provider_name == "antigravity" && req.stream && (200..300).contains(&status) {
+                let timeout_ms = crate::config::antigravity_stream_readiness_timeout_ms();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                loop {
+                    match tokio::time::timeout_at(deadline, response.chunk()).await {
+                        Ok(Ok(Some(bytes))) if bytes.is_empty() => continue,
+                        Ok(Ok(Some(bytes))) => {
+                            first_ag_chunk = Some(bytes.to_vec());
+                            break;
+                        }
+                        Ok(Ok(None)) | Ok(Err(_)) => {
+                            return Ok(ExecutorResponse {
+                                status: 502,
+                                headers: vec![("content-type".into(), "application/json".into())],
+                                body: ExecutorBody::Json(serde_json::json!({
+                                    "error": { "code": 502, "message": "Antigravity closed the stream before sending any data." }
+                                })),
+                                url,
+                                response_format: None,
+                            });
+                        }
+                        Err(_) => {
+                            return Ok(ExecutorResponse {
+                                status: 504,
+                                headers: vec![("content-type".into(), "application/json".into())],
+                                body: ExecutorBody::Json(serde_json::json!({
+                                    "error": { "code": 504, "message": "Antigravity accepted the request but returned no stream data before the readiness timeout." }
+                                })),
+                                url,
+                                response_format: None,
+                            });
+                        }
+                    }
+                }
+            }
             let body = if req.stream {
                 let (tx, rx) = tokio::sync::mpsc::channel(16);
                 tokio::spawn(async move {
                     let mut response = response;
+                    let is_antigravity = provider_name == "antigravity";
+                    let _ = &mut provider_name;
+                    let mut ag_sig_buf = Vec::new();
+                    if let Some(prefix) = codex_prefix
+                        && tx.send(Ok(prefix)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(first) = first_ag_chunk {
+                        record_ag_sse_signatures(&mut ag_sig_buf, &first, session_id.as_deref(), &model);
+                        if !first.is_empty() && tx.send(Ok(first)).await.is_err() {
+                            return;
+                        }
+                    }
                     let mut decoder = bedrock_stream
                         .then(|| crate::executors::bedrock::Decoder::new(bedrock_xai));
                     let mut cc_decoder = commandcode_stream
@@ -116,9 +230,14 @@ impl Executor for HttpExecutor {
                         .then(|| crate::executors::trae::Decoder::new(&model));
                     let mut ws_decoder = windsurf_ok
                         .then(|| crate::executors::windsurf::Decoder::new(&model));
+                    let mut cb_normalizer = codebuddy_ok
+                        .then(crate::executors::codebuddy_cn::SseNormalizer::new);
                     loop {
                         match response.chunk().await {
                             Ok(Some(bytes)) => {
+                                if is_antigravity {
+                                    record_ag_sse_signatures(&mut ag_sig_buf, &bytes, session_id.as_deref(), &model);
+                                }
                                 let bytes = if let Some(decoder) = decoder.as_mut() {
                                     match decoder.push(&bytes) {
                                         Ok(bytes) => bytes,
@@ -191,6 +310,8 @@ impl Executor for HttpExecutor {
                                             break;
                                         }
                                     }
+                                } else if let Some(norm) = cb_normalizer.as_mut() {
+                                    norm.push(&bytes)
                                 } else {
                                     bytes.to_vec()
                                 };
@@ -250,6 +371,11 @@ impl Executor for HttpExecutor {
                                     if !tail.is_empty() {
                                         let _ = tx.send(Ok(tail)).await;
                                     }
+                                } else if let Some(norm) = cb_normalizer.as_mut() {
+                                    let tail = norm.finish();
+                                    if !tail.is_empty() {
+                                        let _ = tx.send(Ok(tail)).await;
+                                    }
                                 }
                                 break;
                             }
@@ -263,6 +389,16 @@ impl Executor for HttpExecutor {
                 ExecutorBody::Stream(rx)
             } else {
                 let raw = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                if provider_name == "antigravity"
+                    && (200..300).contains(&status)
+                    && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
+                {
+                    crate::services::thought_signature_store::record_signatures_from_response_json(
+                        &parsed,
+                        session_id.as_deref(),
+                        Some(&model),
+                    );
+                }
                 if trae_ok {
                     ExecutorBody::Bytes(crate::executors::trae::decode_non_stream(&raw, &model))
                 } else if windsurf_ok {
@@ -309,6 +445,31 @@ impl Executor for HttpExecutor {
     }
 }
 
+fn record_ag_sse_signatures(buf: &mut Vec<u8>, chunk: &[u8], session_id: Option<&str>, model: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    buf.extend_from_slice(chunk);
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = buf.drain(..=pos).collect();
+        let text = String::from_utf8_lossy(&line);
+        let trimmed = text.trim();
+        let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" || !data.contains("thoughtSignature") {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+            crate::services::thought_signature_store::record_signatures_from_response_json(
+                &v,
+                session_id,
+                Some(model),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::*;
@@ -345,6 +506,42 @@ mod relay_tests {
             };
             assert_eq!(bytes, if stream { b"data: hello\n\ndata: [DONE]\n\n".as_slice() } else { b"{\"ok\":true}".as_slice() });
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_premature_close_returns_502() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1internal:streamGenerateContent",
+            post(|| async move {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "text/event-stream")],
+                    "",
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let executor = HttpExecutor(reqwest::Client::new());
+        let response = executor
+            .execute(ExecutorRequest {
+                provider: "antigravity".into(),
+                model: "claude-sonnet-4-6".into(),
+                body: json!({"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}),
+                stream: true,
+                credentials: Credentials {
+                    access_token: Some("tok".into()),
+                    provider_specific_data: json!({"projectId":"p1","baseUrl":format!("http://{addr}")}),
+                    ..Default::default()
+                },
+                provider_session_id: None,
+                client_tool: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 502);
         server.abort();
     }
 }

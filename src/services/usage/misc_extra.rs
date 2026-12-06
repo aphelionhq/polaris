@@ -197,8 +197,31 @@ pub async fn ollama(client: &reqwest::Client, base: &str, key: &str) -> Value {
         }
     }
     if quotas.is_empty() {
-        json!({"plan":plan,"message":"Ollama Cloud connected. No usage limits reported.","quotas":{}})
+        json!({"plan":plan,"message":"Ollama Cloud did not report quota data for this connection.","quotas":{}})
     } else {
         json!({"plan":plan,"quotas":quotas})
+    }
+}
+
+#[cfg(test)]
+mod ollama_tests {
+    use super::*;
+    use axum::{Router, routing::get};
+
+    #[tokio::test]
+    async fn ollama_empty_quotas_message_matches_upstream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/api/usage", get(|| async { "{}" })),
+            )
+            .await
+            .unwrap();
+        });
+        let res = ollama(&reqwest::Client::new(), &base, "k").await;
+        task.abort();
+        assert_eq!(res["message"], "Ollama Cloud did not report quota data for this connection.");
     }
 }

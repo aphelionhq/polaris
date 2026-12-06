@@ -1376,7 +1376,14 @@ async fn codex_reset_credits_post(
         }
     };
     match crate::services::usage::codex::consume_reset_credit(&client,"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume",token,&id).await {
-        Ok(result) if result["ok"] == true => Json(json!({"code":result["code"],"reset":true,"windows_reset":result["windowsReset"],"redeemRequestId":id,"credit":result["raw"]["credit"]})).into_response(),
+        Ok(result) if result["ok"] == true => {
+            if let Ok(db) = state.db.lock()
+                && let Err(e) = crate::services::codex_quota_recovery::clear_connection_model_locks(&db, &connection_id)
+            {
+                tracing::warn!("Codex reset credits: failed to clear local locks: {e}");
+            }
+            Json(json!({"code":result["code"],"reset":true,"windows_reset":result["windowsReset"],"redeemRequestId":id,"credit":result["raw"]["credit"]})).into_response()
+        }
         Ok(result) if result["noCredit"] == true => (StatusCode::CONFLICT,Json(json!({"code":"no_credit","reset":false,"windows_reset":result["windowsReset"],"message":"No Codex reset credits available."}))).into_response(),
         Ok(result) => { let code=result["status"].as_u64().unwrap_or(502); let status=StatusCode::from_u16(if (400..500).contains(&code) {code as u16} else {502}).unwrap_or(StatusCode::BAD_GATEWAY); (status,Json(json!({"code":result["code"].as_str().unwrap_or("unknown_response"),"reset":false,"windows_reset":result["windowsReset"],"message":result["message"].as_str().unwrap_or("Codex reset credit consume returned an unexpected response.")}))).into_response() },
         Err(e) => (StatusCode::BAD_GATEWAY,Json(json!({"error":e}))).into_response(),

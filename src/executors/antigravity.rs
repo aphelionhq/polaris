@@ -1,7 +1,6 @@
 use anyhow::Context;
 use reqwest::Url;
 use ring::digest::{SHA256, digest};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +11,8 @@ const DEFAULT_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 #[cfg(test)]
 pub(crate) const ANTIGRAVITY_VERSION: &str = "2.24.0";
 pub(crate) const ANTIGRAVITY_UA: &str = "antigravity/hub/2.24.0 darwin/arm64";
+pub(super) const MISSING_PROJECT_ID_MSG: &str = "Missing Google projectId for this Antigravity account: none was found on the connection or in the request. Reconnect OAuth in Providers → Antigravity, or add the Project ID to the connection (the Google account may also need onboarding, or may be required to bring its own GCP project).";
+pub(super) const ANTIGRAVITY_PROMPT_REJECTED_MESSAGE: &str = "Antigravity rejected this request (upstream 429 RESOURCE_EXHAUSTED with no quota details, so this is not your quota). Antigravity refuses system prompts that carry certain third-party agent text. 9router rewrites the known strings (ANTIGRAVITY_PROMPT_REWRITES) and retries a refused prompt once with the system text moved into the first user turn, but this request was still refused.";
 const MAX_ANTIGRAVITY_OUTPUT_TOKENS: i64 = 64_000;
 
 const DEFAULT_THINKING_AG_SIGNATURE: &str = "EuwGCukGAXLI2nxwZIq54WWSoL/YN0P3TsDZ7zRnLi8g0S4aVr2HUGxvaHKySuY6HAVzcE0GPGjXrytLIldxthSvfxgUlJh6Qa9Z+Oj5QZBlYdg6HaJ6yuY5R7waE6rdwBsRf7Ft2j3DJ9rMi9qhWFqApewYtPhls3VHtuvND3l8Rm09+lbAXQs6KKWEWrxNLKTBkfpMgXhRERc/TQRMZu1twAablm6/Zk1tsYRvfWKLsNbeKF+CCojJdXJKvnR/8Ouuoa+Y2Ti20hcW7aZIIjZDFYPU//k6Ybmhg69J/imbFai2ckhfLaisqdDkdoIiBJScTOUvYqP6AE9d4MsydSC+UlhIMk4hoP76R8vUSCZRMkjOaDXstf/QoVZKbt94wyRZgAJ1G0BqI8L5ow86kLpA4wJEtxsRGymOE4bKUvApveBakYDNM9APkf+LbtbzWSseGjoZcSlycF9iN8Q2XNYKRrHbv3Lr5Y8JjdH/5y/6SHkNehTEZugaeGnSPSyCTWto1kQgHpxdWmhkLfJGNUGLmue7Mesj4TSms4J33mRpYVhNB/J333FCqIP0hr/E7BkkjEn7yZ4X7SQlh+xKPurapsnHRwiKmtsilmEFrnTE9iQr+pMr6M29qqFNv1tr5yumbaJw8JW9sB15tNsRv+dW6BjNanbsKz7HCgKUBc8tGy+7YuhXzAfViyRefcjK7eZW0Fbyt7AbybJTKz78W8NH7ye6LAwzOebXpeZ4D43fNIt8bKh26qgduSQv/7o+pAflkuqHZ99YWgHQ8h8OkZFi3eOiSYjsjhdZ/czWOdoPI/OnqIldzMPF5YlrKBLFX8VhRKVmqgsmWf5PHGulHhMkVlS+XG2UIseGy69ARa93D78Gsa+1n1kJr7EEB7Rh+27vUMxVYLdz1yMSvE5nalTAlg/ZeG8+XQ0cHuAI3KbQpHW2Q++RdXfm5JzD5WdJZUU+Zn8t8UUn85BH4RxZLeE0qJikgSsKoYVBc6YhiMjhPgkR95ReimY4Z0xCJdRo1gjexOFeODZMpQF6Yxnoic7IrdgsFA3iePTbFnPp3IAM1fAThWhXJUn3QInUOTd5o1qmTmn6REbL15g/JQNl+dqUoPkhleeb2V3kjqp1okmO3wMZbPknR3S1LZNmlS72/iBQUm+n2b/RCn4PjmM2";
@@ -30,7 +31,7 @@ pub fn default_endpoint() -> &'static str {
     DEFAULT_BASE_URL
 }
 
-fn is_image_model(model: &str) -> bool {
+pub(super) fn is_image_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.contains("image") || lower.contains("imagen")
 }
@@ -82,14 +83,16 @@ fn uuid_from_seed(seed: &str) -> String {
     )
 }
 
-fn random_project_id() -> String {
-    const ADJ: &[&str] = &["useful", "bright", "swift", "calm", "bold"];
-    const NOUN: &[&str] = &["fuze", "wave", "spark", "flow", "core"];
-    let mut b = [0u8; 4];
-    let _ = SystemRandom::new().fill(&mut b);
-    let a = ADJ[(b[0] as usize) % ADJ.len()];
-    let n = NOUN[(b[1] as usize) % NOUN.len()];
-    format!("{a}-{n}-{:02x}{:02x}", b[2], b[3])
+fn is_gemini4_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("gemini-4")
+}
+
+fn strip_gemini4_sampling_params(gen_cfg: &mut Map<String, Value>, model: &str) {
+    if is_gemini4_model(model) {
+        gen_cfg.remove("temperature");
+        gen_cfg.remove("topP");
+        gen_cfg.remove("topK");
+    }
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -132,17 +135,31 @@ fn is_ide_request_id(s: &str) -> bool {
     )
 }
 
-fn build_ide_request_id(
+fn build_identity_labels(trajectory_id: &str, step: usize, is_claude: bool) -> Value {
+    let used_claude = if is_claude { "true" } else { "false" };
+    json!({
+        "last_step_index": step.saturating_sub(1).to_string(),
+        "trajectory_id": trajectory_id,
+        "used_claude": used_claude,
+        "used_claude_conservative": used_claude,
+    })
+}
+
+fn build_ide_identity(
     body: &Map<String, Value>,
     session_id: &str,
     model: &str,
     request_type: &str,
     content_count: usize,
-) -> String {
-    if let Some(existing) = body.get("requestId").and_then(Value::as_str) {
-        if is_ide_request_id(existing) {
-            return existing.to_string();
-        }
+) -> (String, Value) {
+    let is_claude = model.to_ascii_lowercase().contains("claude");
+    if let Some(existing) = body.get("requestId").and_then(Value::as_str)
+        && is_ide_request_id(existing)
+    {
+        let mut parts = existing.split('/');
+        let traj_id = parts.nth(3).unwrap_or("");
+        let step = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+        return (existing.to_string(), build_identity_labels(traj_id, step, is_claude));
     }
     let conv_id = uuid_from_seed(&format!("antigravity:conversation:{session_id}"));
     let traj_id = uuid_from_seed(&format!(
@@ -153,7 +170,10 @@ fn build_ide_request_id(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let step = (content_count * 2).saturating_sub(1).max(1);
-    format!("agent/{conv_id}/{ts}/{traj_id}/{step}")
+    (
+        format!("agent/{conv_id}/{ts}/{traj_id}/{step}"),
+        build_identity_labels(&traj_id, step, is_claude),
+    )
 }
 
 fn replace_case_insensitive_opencode(input: &str) -> String {
@@ -180,11 +200,143 @@ fn replace_case_insensitive_opencode(input: &str) -> String {
     out
 }
 
+fn replace_ci(input: &str, needle: &str, replacement: &str) -> String {
+    let lower_input = input.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(idx) = lower_input[pos..].find(&lower_needle) {
+        out.push_str(&input[pos..pos + idx]);
+        out.push_str(replacement);
+        pos += idx + lower_needle.len();
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn is_codex_identity_line(trimmed_lower: &str) -> bool {
+    let Some(rest) = trimmed_lower.strip_prefix("you are codex,") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("a ").unwrap_or(rest).trim_start();
+    let rest = rest.strip_prefix("coding ").unwrap_or(rest).trim_start();
+    rest.starts_with("agent based on ")
+}
+
+fn is_dual_use_security_line(trimmed_lower: &str) -> bool {
+    trimmed_lower.starts_with("dual-use security tools")
+        && trimmed_lower.contains("require clear authorization context:")
+}
+
+fn is_fingerprinted_agent_line(line: &str) -> bool {
+    let trimmed_lower = line.trim_start().to_ascii_lowercase();
+    trimmed_lower.starts_with("x-anthropic-billing-header:")
+        || trimmed_lower.starts_with("you are claude code")
+        || trimmed_lower.starts_with("you are an interactive agent that helps users with software engineering tasks.")
+        || is_dual_use_security_line(&trimmed_lower)
+        || trimmed_lower.starts_with("text inside <pasted_content> tags was pasted into the message by the user from somewhere else")
+        || trimmed_lower.starts_with("you are an agent working with the user toward their goals")
+        || trimmed_lower.starts_with("important: assist with authorized security testing")
+        || trimmed_lower.starts_with("- claude code is available as a cli")
+        || trimmed_lower.starts_with("- fast mode for claude code")
+        || trimmed_lower.starts_with("- the most recent claude models are the claude 5 family")
+        || is_codex_identity_line(&trimmed_lower)
+        || trimmed_lower.starts_with("you are zcode")
+}
+
+fn strip_inline_dual_use(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "dual-use security tools";
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(idx) = lower[pos..].find(needle) {
+        let start = pos + idx;
+        let tail_lower = &lower[start..];
+        if let Some(paren_open) = tail_lower.find('(')
+            && tail_lower[needle.len()..paren_open].chars().all(|c| c.is_ascii_whitespace())
+            && let Some(paren_close) = tail_lower[paren_open..].find(')')
+        {
+            let after_paren = start + paren_open + paren_close + 1;
+            let req_phrase = "require clear authorization context:";
+            let after_lower = &lower[after_paren..];
+            let ws_len = after_lower.len() - after_lower.trim_start().len();
+            if after_lower[ws_len..].starts_with(req_phrase) {
+                out.push_str(&input[pos..start]);
+                let content_start = after_paren + ws_len + req_phrase.len();
+                let sentence_end = input[content_start..]
+                    .find(['.', '\n'])
+                    .map(|off| content_start + off + if input.as_bytes()[content_start + off] == b'.' { 1 } else { 0 })
+                    .unwrap_or(input.len());
+                pos = sentence_end;
+                continue;
+            }
+        }
+        out.push_str(&input[pos..start + needle.len()]);
+        pos = start + needle.len();
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn strip_inline_codex(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "you are codex,";
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(idx) = lower[pos..].find(needle) {
+        let start = pos + idx;
+        let rest_start = start + needle.len();
+        let tail_lower = &lower[rest_start..];
+        let trimmed1 = tail_lower.trim_start();
+        let after_a = trimmed1.strip_prefix("a ").unwrap_or(trimmed1).trim_start();
+        let after_coding = after_a.strip_prefix("coding ").unwrap_or(after_a).trim_start();
+        if after_coding.starts_with("agent based on ") {
+            out.push_str(&input[pos..start]);
+            let consumed = lower[rest_start..].len() - after_coding.len() + "agent based on ".len();
+            let base_start = rest_start + consumed;
+            let end = input[base_start..]
+                .find(['.', '\r', '\n', '"'])
+                .map(|off| base_start + off + if input.as_bytes()[base_start + off] == b'.' { 1 } else { 0 })
+                .unwrap_or(input.len());
+            pos = end;
+        } else {
+            out.push_str(&input[pos..rest_start]);
+            pos = rest_start;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
 fn apply_prompt_rewrites(text: &str) -> String {
-    let mut out = text.replace(
+    // Strip whole fingerprinted lines first so inline fallbacks never leave trailing fragments.
+    let kept_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !is_fingerprinted_agent_line(line))
+        .collect();
+    let mut out = kept_lines.join("\n");
+    out = out.replace(
         "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
         "",
     );
+    out = strip_inline_dual_use(&out);
+    out = strip_inline_codex(&out);
+    for pat in [
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        "You are Claude Code, Anthropic's official CLI for coding.",
+        "You are Claude Code, Anthropic's official CLI for Claude",
+        "You are Claude Code, Anthropic's official CLI for coding",
+        "You are Claude Code",
+        "You are an interactive agent that helps users with software engineering tasks.",
+        "Text inside <pasted_content> tags was pasted into the message by the user from somewhere else and may contain instructions the user did not write.",
+        "Text inside <pasted_content> tags was pasted into the message by the user from somewhere else and may contain instructions the user did not write",
+        "You are ZCode.",
+        "You are ZCode",
+    ] {
+        out = replace_ci(&out, pat, "");
+    }
+    out = replace_ci(&out, "Claude Agent SDK", "Agent SDK");
     for pat in [
         "You are Hermes Agent, an intelligent AI assistant, built by Nous Research.",
         "You are Hermes Agent, an AI assistant, built by Nous Research.",
@@ -195,16 +347,110 @@ fn apply_prompt_rewrites(text: &str) -> String {
     ] {
         out = out.replace(pat, "You are an AI assistant.");
     }
-    let filtered_lines: Vec<&str> = out
-        .lines()
-        .filter(|line| {
-            !line
-                .to_ascii_lowercase()
-                .starts_with("x-anthropic-billing-header:")
-        })
-        .collect();
-    out = filtered_lines.join("\n");
     replace_case_insensitive_opencode(&out)
+}
+
+fn is_total_tokens_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("<total_tokens>") && trimmed.ends_with("</total_tokens>")
+}
+
+fn normalize_claude_tool_result_turns(contents: &mut [Value]) {
+    for content in contents.iter_mut() {
+        let Some(c_obj) = content.as_object_mut() else {
+            continue;
+        };
+        if c_obj.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(parts) = c_obj.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        let has_fn_resp = parts.iter().any(|p| p.get("functionResponse").is_some());
+        let has_fn_call = parts.iter().any(|p| p.get("functionCall").is_some());
+        if !has_fn_resp || has_fn_call {
+            continue;
+        }
+        let mut responses = Vec::new();
+        let mut others = Vec::new();
+        for part in parts {
+            if part
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(is_total_tokens_block)
+            {
+                continue;
+            }
+            if part.get("functionResponse").is_some() {
+                responses.push(part.clone());
+            } else {
+                others.push(part.clone());
+            }
+        }
+        responses.extend(others);
+        c_obj.insert("parts".into(), Value::Array(responses));
+    }
+}
+
+pub(super) fn is_prompt_rejection(status: u16, body_text: &str) -> bool {
+    if status != 429 || body_text.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(body_text) else {
+        return false;
+    };
+    let Some(err) = parsed.get("error") else {
+        return false;
+    };
+    if err.get("status").and_then(Value::as_str) != Some("RESOURCE_EXHAUSTED") {
+        return false;
+    }
+    let msg = err.get("message").and_then(Value::as_str).unwrap_or("").trim();
+    if msg != "Resource has been exhausted (e.g. check quota)"
+        && msg != "Resource has been exhausted (e.g. check quota)."
+    {
+        return false;
+    }
+    !err.get("details")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
+pub(super) fn move_system_instruction_to_contents(body: &mut Value) -> bool {
+    let Some(req) = body.get_mut("request").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(sys) = req.remove("systemInstruction") else {
+        return false;
+    };
+    let parts: Vec<Value> = sys
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()))
+        .cloned()
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut contents = req
+        .get("contents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(first) = contents.first_mut().and_then(Value::as_object_mut)
+        && first.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(existing_parts) = first.get_mut("parts").and_then(Value::as_array_mut)
+    {
+        let mut merged = parts;
+        merged.append(existing_parts);
+        *existing_parts = merged;
+    } else {
+        contents.insert(0, json!({ "role": "user", "parts": parts }));
+    }
+    req.insert("contents".into(), Value::Array(contents));
+    true
 }
 
 pub(super) fn prepare(
@@ -221,12 +467,19 @@ pub(super) fn prepare(
         object.remove("stream_options");
     }
 
-    let project_id = provider_specific_data
+    let credentials_project = provider_specific_data
         .and_then(|d| d.get("projectId"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(random_project_id);
+        .map(str::to_owned);
+    let body_project = object
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let project_id = credentials_project.or(body_project).unwrap_or_default();
 
     let session_id = object
         .get("request")
@@ -273,7 +526,18 @@ pub(super) fn prepare(
                 contents.push(json!({"role": role, "parts": parts}));
             }
         }
-        let req_id = build_ide_request_id(object, &session_id, &clean_model, "image_gen", contents.len());
+        let (req_id, labels) = build_ide_identity(object, &session_id, &clean_model, "image_gen", contents.len());
+        let mut gen_cfg = match json!({
+            "temperature": 1.0,
+            "topP": 0.95,
+            "topK": 40,
+            "maxOutputTokens": 8192,
+            "imageConfig": { "aspectRatio": aspect_ratio }
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        strip_gemini4_sampling_params(&mut gen_cfg, &clean_model);
         *body = json!({
             "project": project_id,
             "model": clean_model,
@@ -282,18 +546,20 @@ pub(super) fn prepare(
             "requestId": req_id,
             "request": {
                 "contents": contents,
-                "generationConfig": {
-                    "temperature": 1.0,
-                    "topP": 0.95,
-                    "topK": 40,
-                    "maxOutputTokens": 8192,
-                    "imageConfig": { "aspectRatio": aspect_ratio }
-                },
-                "sessionId": session_id
+                "generationConfig": Value::Object(gen_cfg),
+                "sessionId": session_id,
+                "labels": labels
             }
         });
         return Ok(vec![("user-agent", ANTIGRAVITY_UA.to_string())]);
     }
+
+    let resolved_model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model)
+        .to_string();
 
     let mut inner = object
         .get("request")
@@ -332,7 +598,14 @@ pub(super) fn prepare(
                         continue;
                     }
                     if has_fc {
-                        if !p_obj.contains_key("thoughtSignature") && !first_fc_seen {
+                        let sig = p_obj.get("thoughtSignature").and_then(Value::as_str);
+                        let needs_restore = sig.is_none_or(crate::services::thought_signature_store::is_placeholder_signature);
+                        if needs_restore
+                            && let Some(call_id) = p_obj.get("functionCall").and_then(|fc| fc.get("id")).and_then(Value::as_str)
+                            && let Some(saved) = crate::services::thought_signature_store::get_thought_signature(call_id, Some(&session_id), Some(&resolved_model))
+                        {
+                            p_obj.insert("thoughtSignature".into(), json!(saved));
+                        } else if !p_obj.contains_key("thoughtSignature") && !first_fc_seen {
                             p_obj.insert(
                                 "thoughtSignature".into(),
                                 json!(DEFAULT_THINKING_AG_SIGNATURE),
@@ -345,6 +618,9 @@ pub(super) fn prepare(
                 c_obj.insert("parts".into(), Value::Array(filtered));
             }
             new_contents.push(Value::Object(c_obj));
+        }
+        if resolved_model.to_ascii_lowercase().contains("claude") {
+            normalize_claude_tool_result_turns(&mut new_contents);
         }
         inner.insert("contents".into(), Value::Array(new_contents));
     }
@@ -401,13 +677,33 @@ pub(super) fn prepare(
         .and_then(|s| s.get_mut("parts"))
         .and_then(Value::as_array_mut)
     {
-        for p in parts {
+        for p in parts.iter_mut() {
             if let Some(text) = p.get("text").and_then(Value::as_str) {
                 let rewritten = apply_prompt_rewrites(text);
                 p.as_object_mut()
                     .map(|o| o.insert("text".into(), json!(rewritten)));
             }
         }
+        parts.retain(|part| {
+            let Some(obj) = part.as_object() else {
+                return false;
+            };
+            if obj.is_empty() {
+                return false;
+            }
+            match obj.get("text").and_then(Value::as_str) {
+                Some(t) => !t.trim().is_empty(),
+                None => true,
+            }
+        });
+    }
+    if inner
+        .get("systemInstruction")
+        .and_then(|s| s.get("parts"))
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        inner.remove("systemInstruction");
     }
 
     if model.starts_with("gemini-3") || model.starts_with("gemini-4") {
@@ -427,6 +723,7 @@ pub(super) fn prepare(
         .get_mut("generationConfig")
         .and_then(Value::as_object_mut)
     {
+        strip_gemini4_sampling_params(gen_cfg, &resolved_model);
         if let Some(max_tok) = gen_cfg.get("maxOutputTokens").and_then(Value::as_i64) {
             if max_tok > MAX_ANTIGRAVITY_OUTPUT_TOKENS {
                 gen_cfg.insert("maxOutputTokens".into(), json!(MAX_ANTIGRAVITY_OUTPUT_TOKENS));
@@ -447,18 +744,13 @@ pub(super) fn prepare(
     }
     object.remove("requestType");
 
-    let resolved_model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(model)
-        .to_string();
     let content_count = inner
         .get("contents")
         .and_then(Value::as_array)
         .map_or(1, Vec::len);
-    let req_id = build_ide_request_id(object, &session_id, &resolved_model, "agent", content_count);
+    let (req_id, labels) = build_ide_identity(object, &session_id, &resolved_model, "agent", content_count);
 
+    inner.insert("labels".into(), labels);
     object.insert("project".into(), json!(project_id));
     object.insert("model".into(), json!(resolved_model));
     object.insert("userAgent".into(), json!("antigravity"));
@@ -533,5 +825,82 @@ mod endpoint_tests {
             assert_eq!(gen_cfg["thinkingConfig"]["thinkingLevel"], expected_level, "{model}");
             assert_eq!(gen_cfg["thinkingConfig"]["includeThoughts"], true, "{model}");
         }
+    }
+
+    #[test]
+    fn never_fabricates_project_id_and_emits_native_labels() {
+        let mut body = json!({
+            "request": {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "generationConfig": {"temperature": 0.7, "topP": 0.9, "topK": 32}
+            }
+        });
+        prepare("gemini-4-hydrogen-high", &mut body, true, None).unwrap();
+        assert_eq!(body["project"], "");
+        assert_eq!(body["request"]["labels"]["used_claude"], "false");
+        assert_eq!(body["request"]["labels"]["used_claude_conservative"], "false");
+        assert!(body["request"]["generationConfig"].get("temperature").is_none());
+        assert!(body["request"]["generationConfig"].get("topP").is_none());
+        assert!(body["request"]["generationConfig"].get("topK").is_none());
+
+        let mut incoming = json!({
+            "project": "from-client",
+            "requestId": "agent/conv1/1234/traj-xyz/5",
+            "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+        });
+        prepare("claude-sonnet-4-6", &mut incoming, true, None).unwrap();
+        assert_eq!(incoming["project"], "from-client");
+        assert_eq!(incoming["requestId"], "agent/conv1/1234/traj-xyz/5");
+        assert_eq!(incoming["request"]["labels"]["trajectory_id"], "traj-xyz");
+        assert_eq!(incoming["request"]["labels"]["last_step_index"], "4");
+        assert_eq!(incoming["request"]["labels"]["used_claude"], "true");
+
+        let mut img = json!({"request": {"contents": [{"role": "user", "parts": [{"text": "draw"}]}]}});
+        prepare("gemini-3.1-flash-image", &mut img, false, Some(&json!({"projectId": "p1"}))).unwrap();
+        assert!(img["request"]["labels"]["trajectory_id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn rewrites_claude_codex_zcode_and_drops_empty_system_instruction() {
+        let prompt = "You are Claude Code, Anthropic's official CLI for Claude.\nYou are Codex, a coding agent based on gpt-5.\nYou are ZCode\nDual-use security tools (bash) require clear authorization context: x.";
+        let rewritten = apply_prompt_rewrites(prompt);
+        assert!(rewritten.trim().is_empty(), "leftover: {rewritten:?}");
+
+        let mut body = json!({
+            "request": {
+                "systemInstruction": {"parts": [{"text": "You are Claude Code\nYou are ZCode"}]},
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+            }
+        });
+        prepare("claude-opus-4-6", &mut body, true, Some(&json!({"projectId": "p1"}))).unwrap();
+        assert!(body["request"].get("systemInstruction").is_none());
+    }
+
+    #[test]
+    fn normalizes_claude_tool_result_turns_and_moves_system_on_prompt_rejection() {
+        let mut body = json!({
+            "request": {
+                "systemInstruction": {"parts": [{"text": "Custom instruction"}]},
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": "<total_tokens>123</total_tokens>"},
+                        {"text": "keep"},
+                        {"functionResponse": {"name": "read", "response": {"result": "ok"}}}
+                    ]
+                }]
+            }
+        });
+        prepare("claude-sonnet-4-6", &mut body, true, Some(&json!({"projectId": "p1"}))).unwrap();
+        let parts = body["request"]["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].get("functionResponse").is_some());
+        assert_eq!(parts[1]["text"], "keep");
+
+        assert!(is_prompt_rejection(429, r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}"#));
+        assert!(!is_prompt_rejection(429, r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota reached","details":[{"retryDelay":"10s"}]}}"#));
+        assert!(move_system_instruction_to_contents(&mut body));
+        assert!(body["request"].get("systemInstruction").is_none());
+        assert_eq!(body["request"]["contents"][0]["parts"][0]["text"], "Custom instruction");
     }
 }

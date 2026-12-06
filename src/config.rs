@@ -15,6 +15,24 @@ pub const COMBO_FIRST_RESPONSE_GRACE_MS: u64 = 5 * 60 * 1000;
 pub const FETCH_CONNECT_TIMEOUT_MS: u64 = 60 * 1000;
 pub const TOTAL_REQUEST_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 
+/// MiniMax Code gateways can delay response headers until generation has finished.
+pub fn minimax_code_response_headers_timeout_ms() -> u64 {
+    std::env::var("MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(FETCH_CONNECT_TIMEOUT_MS)
+}
+
+/// First SSE chunk timeout for Antigravity streaming responses.
+pub fn antigravity_stream_readiness_timeout_ms() -> u64 {
+    std::env::var("ANTIGRAVITY_STREAM_READINESS_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(STREAM_FIRST_CHUNK_TIMEOUT_MS)
+}
+
 /// Bind host: `HOST` env, else loopback. Set `HOST=0.0.0.0` to expose on the network.
 pub fn host() -> String {
     std::env::var("HOST")
