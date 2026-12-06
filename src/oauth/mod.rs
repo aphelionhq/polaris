@@ -968,4 +968,33 @@ mod tests {
         );
         assert!(tokens(json!({"error":"authorization_pending"})).is_err());
     }
+
+    #[tokio::test]
+    async fn kiro_refresh_handles_network_and_malformed_json_without_leaking_secrets() {
+        let mut social_cfg = provider("kiro").unwrap();
+        social_cfg.token_url = "http://127.0.0.1:1/unreachable".to_string();
+        let secret = "super-secret-refresh-token-xyz";
+        let Err(e) = refresh_kiro(&social_cfg, secret, &json!({})).await else {
+            panic!("expected network error");
+        };
+        assert!(!e.to_string().contains(secret), "{e}");
+
+        let (bad_json_url, _) = mock_token(200, "<html>not-json</html>").await;
+        social_cfg.token_url = bad_json_url;
+        let Err(json_err) = refresh_kiro(&social_cfg, secret, &json!({})).await else {
+            panic!("expected json error");
+        };
+        assert!(!json_err.to_string().contains(secret), "{json_err}");
+
+        let Err(idp_err) = refresh_kiro(
+            &social_cfg,
+            secret,
+            &json!({"authMethod": "external_idp", "tokenEndpoint": "https://login.microsoftonline.com/common/oauth2/v2.0/token"}),
+        )
+        .await
+        else {
+            panic!("expected idp error");
+        };
+        assert!(!idp_err.to_string().contains(secret), "{idp_err}");
+    }
 }

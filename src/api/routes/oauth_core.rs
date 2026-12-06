@@ -87,6 +87,128 @@ fn take_verified_session(state: &str, provider: &str) -> Option<OAuthSession> {
     map.remove(state)
 }
 
+fn canonical_oauth_provider(provider: &str) -> &str {
+    if provider == "kimi-coding" { "kimi" } else { provider }
+}
+
+fn reconnect_lookup_error(db: &Connection, provider: &str, reconnect_id: Option<&str>) -> Option<Response> {
+    let target_id = reconnect_id?;
+    let expected = canonical_oauth_provider(provider);
+    let found = db
+        .query_row(
+            "SELECT provider FROM providerConnections WHERE id=?1",
+            [target_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    if found.as_deref() == Some(expected) {
+        None
+    } else {
+        Some(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Connection to reconnect not found for this provider" })),
+            )
+                .into_response(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconnect_oauth_connection(
+    db: &Connection,
+    connection_id: &str,
+    provider: &str,
+    access_token: Option<&str>,
+    refresh_token: Option<&str>,
+    expires_in: Option<i64>,
+    email: Option<&str>,
+    display_name: Option<&str>,
+    provider_specific: Value,
+) -> rusqlite::Result<Value> {
+    let canonical = canonical_oauth_provider(provider);
+    let (row_provider, raw_data, row_email): (String, String, Option<String>) = db.query_row(
+        "SELECT provider, data, email FROM providerConnections WHERE id=?1",
+        [connection_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if row_provider != canonical {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let now = now_iso(db);
+    let expires_at = expires_in.and_then(|secs| {
+        db.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('%+d seconds',?1))",
+            [secs],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+    let mut data = crate::crypto::parse_data(&raw_data).unwrap_or_else(|| json!({}));
+    let Some(obj) = data.as_object_mut() else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    obj.retain(|k, _| !k.starts_with("modelLock_"));
+    for k in ["lastError", "errorCode", "lastErrorAt", "rateLimitedUntil", "quarantinedAt", "quarantineReason"] {
+        obj.remove(k);
+    }
+    obj.insert("testStatus".into(), json!("active"));
+    obj.insert("backoffLevel".into(), json!(0));
+    obj.insert("consecutiveAuthFailures".into(), json!(0));
+    if let Some(at) = access_token {
+        obj.insert("accessToken".into(), json!(at));
+    }
+    if let Some(rt) = refresh_token {
+        obj.insert("refreshToken".into(), json!(rt));
+    }
+    if let Some(ea) = &expires_at {
+        obj.insert("expiresAt".into(), json!(ea));
+    }
+    let next_email = email.filter(|s| !s.is_empty());
+    if let Some(em) = next_email {
+        obj.insert("email".into(), json!(em));
+    }
+    let next_display = display_name.filter(|s| !s.is_empty());
+    if let Some(dn) = next_display {
+        obj.insert("displayName".into(), json!(dn));
+    }
+    if let Some(new_psd) = provider_specific.as_object()
+        && !new_psd.is_empty()
+    {
+        let merged = obj
+            .entry("providerSpecificData")
+            .or_insert_with(|| json!({}));
+        if let Some(merged_obj) = merged.as_object_mut() {
+            for (k, v) in new_psd {
+                if !v.is_null() {
+                    merged_obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let final_email = next_email
+        .map(str::to_owned)
+        .or(row_email)
+        .or_else(|| obj.get("email").and_then(Value::as_str).map(str::to_owned));
+    let final_display = obj
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut stored = data;
+    crate::crypto::encrypt_fields(&mut stored);
+    db.execute(
+        "UPDATE providerConnections SET email=?1, updatedAt=?2, data=?3 WHERE id=?4",
+        params![final_email, now, stored.to_string(), connection_id],
+    )?;
+    Ok(json!({
+        "id": connection_id,
+        "provider": canonical,
+        "email": final_email,
+        "displayName": final_display,
+    }))
+}
+
 pub(crate) fn save_oauth_connection(
     db: &Connection,
     provider: &str,
@@ -412,7 +534,17 @@ fn decode_jwt_payload(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
+#[cfg(test)]
 fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
+    save_device_result_with_reconnect(app, provider, v, None)
+}
+
+fn save_device_result_with_reconnect(
+    app: &AppState,
+    provider: &str,
+    v: Value,
+    reconnect_id: Option<&str>,
+) -> Response {
     if let Some(error) = v["error"].as_str() {
         return Json(json!({"success":false,"error":error,"errorDescription":v["error_description"],"pending":matches!(error,"authorization_pending"|"slow_down")})).into_response();
     }
@@ -421,25 +553,36 @@ fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
             .into_response();
     };
     let db = app.db.lock().unwrap();
-    let pid = if provider == "kimi-coding" {
-        "kimi"
-    } else {
-        provider
+    let pid = canonical_oauth_provider(provider);
+    let psd = v["providerSpecificData"]
+        .as_object()
+        .map(|m| Value::Object(m.clone()))
+        .unwrap_or(json!({}));
+    let save_res = match reconnect_id {
+        Some(target_id) => reconnect_oauth_connection(
+            &db,
+            target_id,
+            pid,
+            Some(access),
+            v["refresh_token"].as_str(),
+            v["expires_in"].as_i64(),
+            v["email"].as_str().filter(|s| !s.is_empty()),
+            v["displayName"].as_str().filter(|s| !s.is_empty()),
+            psd,
+        ),
+        None => save_oauth_connection(
+            &db,
+            pid,
+            "oauth",
+            Some(access),
+            v["refresh_token"].as_str(),
+            v["expires_in"].as_i64(),
+            v["email"].as_str().filter(|s| !s.is_empty()),
+            v["displayName"].as_str().filter(|s| !s.is_empty()),
+            psd,
+        ),
     };
-    match save_oauth_connection(
-        &db,
-        pid,
-        "oauth",
-        Some(access),
-        v["refresh_token"].as_str(),
-        v["expires_in"].as_i64(),
-        v["email"].as_str().filter(|s| !s.is_empty()),
-        v["displayName"].as_str().filter(|s| !s.is_empty()),
-        v["providerSpecificData"]
-            .as_object()
-            .map(|m| Value::Object(m.clone()))
-            .unwrap_or(json!({})),
-    ) {
+    match save_res {
         Ok(connection) => {
             let result = (|| -> rusqlite::Result<()> {
                 let id = connection["id"].as_str().unwrap();
@@ -461,7 +604,7 @@ fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
                         data[to] = v[from].clone();
                     }
                 }
-                if provider == "codex" {
+                if pid == "codex" {
                     data["lastRefreshAt"] = json!(now_iso(&db));
                 }
                 crate::crypto::encrypt_fields(&mut data);
@@ -480,6 +623,11 @@ fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
                     .into_response(),
             }
         }
+        Err(rusqlite::Error::QueryReturnedNoRows) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Connection to reconnect not found for this provider"})),
+        )
+            .into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"OAuth connection save failed"})),
@@ -489,11 +637,20 @@ fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
 }
 
 async fn finish_tokens(app: &AppState, provider: &str, v: Value) -> Response {
+    finish_tokens_with_reconnect(app, provider, v, None).await
+}
+
+async fn finish_tokens_with_reconnect(
+    app: &AppState,
+    provider: &str,
+    v: Value,
+    reconnect_id: Option<&str>,
+) -> Response {
     if v["error"].is_string() {
-        return save_device_result(app, provider, v);
+        return save_device_result_with_reconnect(app, provider, v, reconnect_id);
     }
     match crate::oauth::identity::enrich(provider,v).await {
-        Ok(v) => save_device_result(app,provider,v),
+        Ok(v) => save_device_result_with_reconnect(app, provider, v, reconnect_id),
         Err(e) => (StatusCode::BAD_GATEWAY,Json(json!({"success":false,"error":"exchange_failed","errorDescription":e.to_string(),"fatal":true}))).into_response(),
     }
 }
@@ -511,8 +668,22 @@ async fn oauth_post(
             .into_response();
     };
 
+    let reconnect_id = payload
+        .get("reconnectConnectionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     match action.as_str() {
         "exchange" => {
+            if let Some(target_id) = reconnect_id
+                && let Some(err_resp) = {
+                    let db = state_app.db.lock().unwrap();
+                    reconnect_lookup_error(&db, &provider, Some(target_id))
+                }
+            {
+                return err_resp;
+            }
             let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
             if code.starts_with("eyJ") && code.contains('.') {
                 let claims = decode_jwt_payload(code).unwrap_or(json!({}));
@@ -525,20 +696,39 @@ async fn oauth_post(
                     psd["chatgptPlanType"] = json!(plan);
                 }
                 let db = state_app.db.lock().unwrap();
-                return match save_oauth_connection(
-                    &db,
-                    &provider,
-                    "access_token",
-                    Some(code),
-                    None,
-                    None,
-                    email,
-                    None,
-                    psd,
-                ) {
+                let res = match reconnect_id {
+                    Some(target_id) => reconnect_oauth_connection(
+                        &db,
+                        target_id,
+                        &provider,
+                        Some(code),
+                        None,
+                        None,
+                        email,
+                        None,
+                        psd,
+                    ),
+                    None => save_oauth_connection(
+                        &db,
+                        canonical_oauth_provider(&provider),
+                        "access_token",
+                        Some(code),
+                        None,
+                        None,
+                        email,
+                        None,
+                        psd,
+                    ),
+                };
+                return match res {
                     Ok(conn) => {
                         Json(json!({ "success": true, "connection": conn })).into_response()
                     }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": "Connection to reconnect not found for this provider" })),
+                    )
+                        .into_response(),
                     Err(e) => (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": e.to_string() })),
@@ -626,7 +816,7 @@ async fn oauth_post(
                 )
                 .await
                 {
-                    Ok(v) => save_device_result(&state_app, &provider, v),
+                    Ok(v) => save_device_result_with_reconnect(&state_app, &provider, v, reconnect_id),
                     Err(e) => (
                         StatusCode::BAD_GATEWAY,
                         Json(json!({"error":e.to_string()})),
@@ -644,10 +834,11 @@ async fn oauth_post(
             .await
             {
                 Ok(tokens) => {
-                    finish_tokens(
+                    finish_tokens_with_reconnect(
                         &state_app,
                         &provider,
                         serde_json::to_value(tokens).unwrap_or(json!({})),
+                        reconnect_id,
                     )
                     .await
                 }
@@ -659,6 +850,14 @@ async fn oauth_post(
             }
         }
         "poll" => {
+            if let Some(target_id) = reconnect_id
+                && let Some(err_resp) = {
+                    let db = state_app.db.lock().unwrap();
+                    reconnect_lookup_error(&db, &provider, Some(target_id))
+                }
+            {
+                return err_resp;
+            }
             let device_code = payload
                 .get("deviceCode")
                 .and_then(Value::as_str)
@@ -672,7 +871,7 @@ async fn oauth_post(
             }
             if crate::oauth::device::supports(&provider) {
                 return match crate::oauth::device::poll(&provider, &payload).await {
-                    Ok(v) => finish_tokens(&state_app, &provider, v).await,
+                    Ok(v) => finish_tokens_with_reconnect(&state_app, &provider, v, reconnect_id).await,
                     Err(e) => {
                         let fatal = e.to_string().contains("exchange_failed");
                         Json(json!({"success":false,"error":if fatal {"exchange_failed"} else {"poll_failed"},"errorDescription":e.to_string(),"pending":false,"fatal":fatal})).into_response()
@@ -688,10 +887,11 @@ async fn oauth_post(
             };
             match crate::oauth::poll_device(&cfg, device_code).await {
                 Ok(tokens) => {
-                    finish_tokens(
+                    finish_tokens_with_reconnect(
                         &state_app,
                         &provider,
                         serde_json::to_value(tokens).unwrap_or(json!({})),
+                        reconnect_id,
                     )
                     .await
                 }
@@ -909,5 +1109,134 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM providerConnections", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_updates_connection_in_place_and_rejects_cross_provider() {
+        let (app, db) = test_app();
+        let state_app = AppState::new(
+            Arc::clone(&db),
+            Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
+            None,
+        );
+        {
+            let conn = db.lock().unwrap();
+            let seed = json!({
+                "id": "conn-keep-1",
+                "provider": "codex",
+                "authType": "oauth",
+                "name": "my-codex-main",
+                "priority": 7,
+                "isActive": true,
+                "testStatus": "unavailable",
+                "errorCode": 401,
+                "lastError": "token revoked",
+                "modelLock_gpt-5": "2099-01-01T00:00:00Z",
+                "accessToken": "old-access",
+                "providerSpecificData": { "proxyPoolId": "pool-a" }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO providerConnections(id,provider,authType,name,email,isActive,createdAt,updatedAt,data,priority)
+                 VALUES('conn-keep-1','codex','oauth','my-codex-main','old@example.com',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',?1,7)",
+                [seed],
+            )
+            .unwrap();
+            let kimi_seed = json!({
+                "id": "conn-kimi-1",
+                "provider": "kimi",
+                "authType": "oauth",
+                "name": "my-kimi",
+                "priority": 2,
+                "isActive": true,
+                "errorCode": 429,
+                "modelLock___all": "2099-01-01T00:00:00Z",
+                "accessToken": "old-kimi"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO providerConnections(id,provider,authType,name,email,isActive,createdAt,updatedAt,data,priority)
+                 VALUES('conn-kimi-1','kimi','oauth','my-kimi','k@example.com',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',?1,2)",
+                [kimi_seed],
+            )
+            .unwrap();
+        }
+
+        // Cross-provider reconnect must return 404 without hitting upstream or mutating the row.
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::post("/api/oauth/claude/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"code":"x","reconnectConnectionId":"conn-keep-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::NOT_FOUND);
+
+        let bad_poll = app
+            .clone()
+            .oneshot(
+                Request::post("/api/oauth/github/poll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"deviceCode":"d","reconnectConnectionId":"conn-keep-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_poll.status(), StatusCode::NOT_FOUND);
+
+        // JWT exchange with reconnectConnectionId updates in-place and clears health/locks.
+        let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let pay = URL_SAFE_NO_PAD.encode(r#"{"email":"new@example.com","account_id":"acc-new"}"#);
+        let jwt = format!("{hdr}.{pay}.sig");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/oauth/codex/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"code": jwt, "reconnectConnectionId": "conn-keep-1"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        {
+            let conn = db.lock().unwrap();
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM providerConnections WHERE provider='codex'", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+            let (name, prio, raw): (String, i64, String) = conn.query_row(
+                "SELECT name, priority, data FROM providerConnections WHERE id='conn-keep-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(name, "my-codex-main");
+            assert_eq!(prio, 7);
+            let parsed = crate::crypto::parse_data(&raw).unwrap();
+            assert_eq!(parsed["testStatus"], "active");
+            assert!(parsed.get("errorCode").is_none());
+            assert!(parsed.get("modelLock_gpt-5").is_none());
+            assert_eq!(parsed["providerSpecificData"]["proxyPoolId"], "pool-a");
+            assert_eq!(parsed["providerSpecificData"]["chatgptAccountId"], "acc-new");
+        }
+
+        // Device poll save helper canonicalizes kimi-coding -> kimi and reconnects in place.
+        let poll_resp = save_device_result_with_reconnect(
+            &state_app,
+            "kimi-coding",
+            json!({"access_token": "kimi-fresh", "refresh_token": "kimi-r2", "expires_in": 3600}),
+            Some("conn-kimi-1"),
+        );
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let kimi_raw: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT data FROM providerConnections WHERE id='conn-kimi-1'", [], |r| r.get(0))
+            .unwrap();
+        let kimi_parsed = crate::crypto::parse_data(&kimi_raw).unwrap();
+        assert_eq!(kimi_parsed["accessToken"], "kimi-fresh");
+        assert!(kimi_parsed.get("modelLock___all").is_none());
+        assert_eq!(kimi_parsed["name"], "my-kimi");
     }
 }
