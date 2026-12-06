@@ -14,7 +14,7 @@ import sys
 def build_psql_base(args: argparse.Namespace) -> list[str]:
     if args.database_url:
         return ["psql", args.database_url, "-v", "ON_ERROR_STOP=1", "-X"]
-    cmd = shlex.split(args.psql_cmd) if len(args.psql_cmd) == 1 else list(args.psql_cmd)
+    cmd = shlex.split(args.psql_cmd[0]) if len(args.psql_cmd) == 1 else list(args.psql_cmd)
     return [*cmd, "-v", "ON_ERROR_STOP=1", "-X"]
 
 
@@ -81,15 +81,18 @@ def main() -> int:
 
     pg_cols_raw = run_psql_query(
         psql_base,
-        "SELECT table_name, column_name FROM information_schema.columns "
+        "SELECT table_name, column_name, COALESCE(column_default, '') FROM information_schema.columns "
         "WHERE table_schema = 'public' ORDER BY table_name, ordinal_position",
     )
     pg_schema: dict[str, list[str]] = {}
+    pg_serials: dict[str, list[str]] = {}
     for line in pg_cols_raw.splitlines():
         if not line:
             continue
-        tbl, col = line.split("\t", 1)
+        tbl, col, col_default = line.split("\t", 2)
         pg_schema.setdefault(tbl, []).append(col)
+        if col_default.startswith("nextval("):
+            pg_serials.setdefault(tbl, []).append(col)
 
     migrations: list[tuple[str, str, list[tuple[str, str]], int]] = []
     for sq_table in sqlite_tables:
@@ -127,39 +130,48 @@ def main() -> int:
     assert proc.stdin is not None
 
     truncate_list = ", ".join(pg_quote_ident(pg_t) for _, pg_t, _, _ in migrations)
-    proc.stdin.write("BEGIN;\n")
-    proc.stdin.write(f"TRUNCATE TABLE {truncate_list} RESTART IDENTITY CASCADE;\n")
+    try:
+        proc.stdin.write("BEGIN;\n")
+        proc.stdin.write(f"TRUNCATE TABLE {truncate_list} RESTART IDENTITY CASCADE;\n")
 
-    for sq_table, pg_table, matched, expected_count in migrations:
-        if expected_count > 0:
-            sq_select = ", ".join(pg_quote_ident(sc) for sc, _ in matched)
-            pg_cols_sql = ", ".join(pg_quote_ident(pc) for _, pc in matched)
-            proc.stdin.write(
-                f"COPY {pg_quote_ident(pg_table)} ({pg_cols_sql}) FROM STDIN;\n"
-            )
-            cur = sq.execute(f"SELECT {sq_select} FROM {pg_quote_ident(sq_table)}")
-            while True:
-                batch = cur.fetchmany(2000)
-                if not batch:
-                    break
-                lines = [
-                    "\t".join(escape_copy_cell(cell) for cell in row) for row in batch
-                ]
-                proc.stdin.write("\n".join(lines) + "\n")
-            proc.stdin.write("\\.\n")
+        for sq_table, pg_table, matched, expected_count in migrations:
+            if expected_count > 0:
+                sq_select = ", ".join(pg_quote_ident(sc) for sc, _ in matched)
+                pg_cols_sql = ", ".join(pg_quote_ident(pc) for _, pc in matched)
+                proc.stdin.write(
+                    f"COPY {pg_quote_ident(pg_table)} ({pg_cols_sql}) FROM STDIN;\n"
+                )
+                cur = sq.execute(f"SELECT {sq_select} FROM {pg_quote_ident(sq_table)}")
+                while True:
+                    batch = cur.fetchmany(2000)
+                    if not batch:
+                        break
+                    lines = [
+                        "\t".join(escape_copy_cell(cell) for cell in row) for row in batch
+                    ]
+                    proc.stdin.write("\n".join(lines) + "\n")
+                proc.stdin.write("\\.\n")
 
-        if any(pc == "id" for _, pc in matched):
-            tbl_lit = pg_quote_ident(pg_table).replace("'", "''")
-            qtbl = pg_quote_ident(pg_table)
-            proc.stdin.write(
-                f"SELECT setval(pg_get_serial_sequence('{tbl_lit}', 'id'), "
-                f"COALESCE((SELECT MAX(id) FROM {qtbl}), 1), "
-                f"EXISTS(SELECT 1 FROM {qtbl})) "
-                f"WHERE pg_get_serial_sequence('{tbl_lit}', 'id') IS NOT NULL;\n"
-            )
+            for serial_col in pg_serials.get(pg_table, []):
+                tbl_lit = pg_quote_ident(pg_table).replace("'", "''")
+                col_lit = serial_col.replace("'", "''")
+                qtbl = pg_quote_ident(pg_table)
+                qcol = pg_quote_ident(serial_col)
+                proc.stdin.write(
+                    f"SELECT setval(pg_get_serial_sequence('{tbl_lit}', '{col_lit}'), "
+                    f"COALESCE((SELECT MAX({qcol}) FROM {qtbl}), 1), "
+                    f"EXISTS(SELECT 1 FROM {qtbl}));\n"
+                )
 
-    proc.stdin.write("COMMIT;\n")
-    proc.stdin.close()
+        proc.stdin.write("COMMIT;\n")
+    except BrokenPipeError:
+        pass
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        proc.stdin = None
     stdout, stderr = proc.communicate()
     if proc.returncode != 0:
         print(f"ERROR: PostgreSQL COPY failed (exit {proc.returncode}):\n{stderr}", file=sys.stderr)
