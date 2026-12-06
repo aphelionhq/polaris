@@ -1,4 +1,6 @@
 use crate::services::rtk_constants as caps;
+use serde_json::Value;
+use std::collections::HashMap;
 
 pub fn smart_truncate(input: &str) -> String {
     truncate(input, false)
@@ -182,21 +184,39 @@ pub fn find(input: &str) -> String {
 }
 
 pub fn git_status(input: &str) -> String {
-    if input.trim().is_empty() {
+    let lines: Vec<&str> = input.split('\n').collect();
+    if lines.is_empty() || (lines.len() == 1 && lines[0].trim().is_empty()) {
         return "Clean working tree".into();
     }
     let mut branch = "";
     let mut staged = Vec::new();
     let mut modified = Vec::new();
     let mut untracked = Vec::new();
-    let mut conflicts = 0;
-    for raw in input.split('\n') {
+    let mut conflict_files = Vec::new();
+    let mut in_untracked_section = false;
+
+    for raw in lines {
+        if raw.trim().is_empty() {
+            in_untracked_section = false;
+            continue;
+        }
         if let Some(value) = raw.strip_prefix("On branch ") {
             branch = value.split_whitespace().next().unwrap_or("");
             continue;
         }
         if let Some(value) = raw.strip_prefix("##") {
             branch = value.trim_start();
+            continue;
+        }
+        if raw.starts_with("Untracked files:") {
+            in_untracked_section = true;
+            continue;
+        }
+        if in_untracked_section {
+            let path = raw.trim();
+            if !path.starts_with('(') {
+                untracked.push(path);
+            }
             continue;
         }
         let bytes = raw.as_bytes();
@@ -213,47 +233,61 @@ pub fn git_status(input: &str) -> String {
             if b"MADRC".contains(&bytes[0]) {
                 staged.push(file);
             } else if bytes[0] == b'U' {
-                conflicts += 1;
+                conflict_files.push(file);
             }
             if b"MD".contains(&bytes[1]) {
                 modified.push(file);
             }
             continue;
         }
-        if let Some((kind, path)) = raw.trim_start().split_once(':') {
-            let path = path.trim();
+        if let Some((kind_raw, rest)) = raw.trim_start().split_once(':')
+            && rest.starts_with(char::is_whitespace)
+        {
+            let path = rest.trim();
             if path.is_empty() {
                 continue;
             }
-            match kind {
-                "both modified" => conflicts += 1,
+            match kind_raw {
+                "both modified" => conflict_files.push(path),
                 "modified" | "deleted" => modified.push(path),
                 "new file" | "renamed" => staged.push(path),
                 _ => {}
             }
         }
     }
+
+    // Nothing parsed as status, no branch, and no clean marker -> return untouched (#5957).
+    let has_clean_marker = input.to_ascii_lowercase().contains("nothing to commit");
+    if staged.is_empty()
+        && modified.is_empty()
+        && untracked.is_empty()
+        && conflict_files.is_empty()
+        && branch.is_empty()
+        && !has_clean_marker
+    {
+        return input.to_owned();
+    }
+
     let mut out = Vec::new();
     if !branch.is_empty() {
         out.push(format!("* {branch}"));
     }
-    for (prefix, files, limit) in [
-        ("+ Staged", &staged, caps::STATUS_MAX_FILES),
-        ("~ Modified", &modified, caps::STATUS_MAX_FILES),
-        ("? Untracked", &untracked, caps::STATUS_MAX_UNTRACKED),
+    for (prefix, files) in [
+        ("+ Staged", &staged),
+        ("~ Modified", &modified),
+        ("? Untracked", &untracked),
+        ("conflicts", &conflict_files),
     ] {
         if !files.is_empty() {
             out.push(format!("{prefix}: {} files", files.len()));
-            out.extend(files.iter().take(limit).map(|f| format!("   {f}")));
-            if files.len() > limit {
-                out.push(format!("   ... +{} more", files.len() - limit));
-            }
+            out.extend(files.iter().map(|f| format!("   {f}")));
         }
     }
-    if conflicts > 0 {
-        out.push(format!("conflicts: {conflicts} files"));
-    }
-    if staged.is_empty() && modified.is_empty() && untracked.is_empty() && conflicts == 0 {
+    if staged.is_empty()
+        && modified.is_empty()
+        && untracked.is_empty()
+        && conflict_files.is_empty()
+    {
         out.push("clean — nothing to commit".into());
     }
     out.join("\n")
@@ -271,13 +305,6 @@ pub fn tree(input: &str) -> String {
     }
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
-    }
-    if lines.len() > caps::TREE_MAX_LINES {
-        return format!(
-            "{}\n... +{} more lines",
-            lines[..caps::TREE_MAX_LINES].join("\n"),
-            lines.len() - caps::TREE_MAX_LINES
-        );
     }
     lines.join("\n")
 }
@@ -328,153 +355,146 @@ pub fn dedup_log(input: &str) -> String {
         out.push(line.to_owned());
         previous = Some(line);
         count = 1;
-        if out.len() >= caps::DEDUP_LINE_MAX {
-            out.push("... (truncated at 2000 lines)".to_owned());
-            return out.join("\n");
-        }
     }
     flush(&mut out, previous, count);
     out.join("\n")
 }
 
-pub fn build_output(input: &str) -> String {
-    let lines: Vec<&str> = input.split('\n').collect();
-    if lines.is_empty() {
-        return input.to_owned();
-    }
-    let mut errors: Vec<&str> = Vec::new();
-    let mut warnings: Vec<&str> = Vec::new();
-    let mut deprecations: Vec<&str> = Vec::new();
-    let mut summary: Vec<&str> = Vec::new();
-    let mut compiling_count = 0usize;
-    let mut downloading_count = 0usize;
-    let mut in_cargo_error = false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressKind {
+    Compiling,
+    Downloading,
+    PipResolve,
+}
 
-    for line in &lines {
+impl ProgressKind {
+    fn summary(self, n: usize) -> String {
+        match self {
+            Self::Compiling => format!("Compiled {n} packages"),
+            Self::Downloading => format!("Downloaded {n} packages"),
+            Self::PipResolve => format!("Resolved {n} pip requirement lines"),
+        }
+    }
+}
+
+fn starts_word_then_arg(lower: &str, prefix: &str) -> bool {
+    lower
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && !rest.trim_start().is_empty())
+}
+
+fn progress_kind(trimmed: &str) -> Option<ProgressKind> {
+    let lower = trimmed.to_ascii_lowercase();
+    if starts_word_then_arg(&lower, "compiling") {
+        Some(ProgressKind::Compiling)
+    } else if starts_word_then_arg(&lower, "downloading")
+        || starts_word_then_arg(&lower, "downloaded")
+        || lower
+            .strip_prefix("fetching")
+            .is_some_and(|r| r.starts_with(char::is_whitespace))
+    {
+        Some(ProgressKind::Downloading)
+    } else if starts_word_then_arg(&lower, "collecting")
+        || starts_word_then_arg(&lower, "using cached")
+        || lower.starts_with("requirement already satisfied:")
+    {
+        Some(ProgressKind::PipResolve)
+    } else {
+        None
+    }
+}
+
+pub fn build_output(input: &str) -> String {
+    const DEPRECATION_KEEP: usize = 3;
+    const NPM_WARN_KEEP: usize = 5;
+
+    let mut out: Vec<String> = Vec::new();
+    let mut run_kind: Option<ProgressKind> = None;
+    let mut run_lines: Vec<&str> = Vec::new();
+    let mut deprecations = 0usize;
+    let mut deprecation_slot: Option<usize> = None;
+    let mut npm_warnings = 0usize;
+    let mut npm_warn_slot: Option<usize> = None;
+    let mut prev_blank = false;
+
+    let flush_run = |out: &mut Vec<String>, run_kind: &mut Option<ProgressKind>, run_lines: &mut Vec<&str>| {
+        let Some(k) = run_kind.take() else {
+            return;
+        };
+        if run_lines.len() > 1 {
+            out.push(k.summary(run_lines.len()));
+        } else {
+            out.extend(run_lines.iter().map(|s| (*s).to_owned()));
+        }
+        run_lines.clear();
+    };
+
+    for line in input.split('\n') {
         let trimmed = line.trim();
-        if in_cargo_error {
-            if trimmed.is_empty() {
-                in_cargo_error = false;
-                continue;
+        let kind = if trimmed.is_empty() {
+            None
+        } else {
+            progress_kind(trimmed)
+        };
+        if let Some(k) = kind {
+            if run_kind != Some(k) {
+                flush_run(&mut out, &mut run_kind, &mut run_lines);
             }
-            let ts = line.trim_start();
-            if ts.starts_with("-->")
-                || ts.starts_with('|')
-                || ts.starts_with('=')
-                || ts
-                    .split_once('|')
-                    .is_some_and(|(num, _)| !num.is_empty() && num.trim().chars().all(|c| c.is_ascii_digit()))
-            {
-                errors.push(line);
-                continue;
-            }
-            in_cargo_error = false;
+            run_kind = Some(k);
+            run_lines.push(line);
+            prev_blank = false;
+            continue;
         }
+        flush_run(&mut out, &mut run_kind, &mut run_lines);
+
         if trimmed.is_empty() {
+            if !prev_blank {
+                out.push(line.to_owned());
+            }
+            prev_blank = true;
             continue;
         }
+        prev_blank = false;
+
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("npm err!") || lower.starts_with("npm error") || lower.starts_with("yarn error") {
-            errors.push(line);
-            continue;
-        }
         if lower.starts_with("npm warn deprecated") {
-            deprecations.push(line);
+            deprecations += 1;
+            if deprecations <= DEPRECATION_KEEP {
+                out.push(line.to_owned());
+            } else if deprecation_slot.is_none() {
+                deprecation_slot = Some(out.len());
+                out.push(String::new());
+            }
             continue;
         }
         if lower.starts_with("npm warn") || lower.starts_with("yarn warn") {
-            warnings.push(line);
-            continue;
-        }
-        if lower.starts_with("error[") || lower.starts_with("error:") || trimmed.starts_with("error -->") {
-            if lower.starts_with("error:") && !lower.starts_with("error[") {
-                errors.push(line);
-                in_cargo_error = true;
-            } else {
-                errors.push(line);
-                in_cargo_error = true;
+            npm_warnings += 1;
+            if npm_warnings <= NPM_WARN_KEEP {
+                out.push(line.to_owned());
+            } else if npm_warn_slot.is_none() {
+                npm_warn_slot = Some(out.len());
+                out.push(String::new());
             }
             continue;
         }
-        if lower.starts_with("warning[") || lower.starts_with("warning:") || trimmed.starts_with("warning -->") {
-            warnings.push(line);
-            in_cargo_error = true;
-            continue;
-        }
-        if lower.starts_with("[error]") || lower.starts_with("build failed") {
-            errors.push(line);
-            continue;
-        }
-        if lower.starts_with("[warning]") {
-            warnings.push(line);
-            continue;
-        }
-        if lower.starts_with("compiling ") {
-            compiling_count += 1;
-            continue;
-        }
-        if lower.starts_with("downloading ") || lower.starts_with("fetching ") {
-            downloading_count += 1;
-            continue;
-        }
-        if ["added ", "removed ", "changed ", "audited ", "installed "]
-            .iter()
-            .any(|p| lower.starts_with(p))
-            && lower.contains("package")
-            || lower.starts_with("finished ")
-            || lower.starts_with("build success")
-            || lower.starts_with("successfully installed")
-            || lower.starts_with("successfully built")
-            || lower.starts_with("to address ")
-            || lower.starts_with("run `npm audit")
-            || lower.starts_with("run `npm fund")
-            || lower.contains("packages are looking for funding")
-            || lower
-                .split_whitespace()
-                .next()
-                .is_some_and(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()))
-                && ["vulnerabilities", "package", "warning", "error"]
-                    .iter()
-                    .any(|kw| lower.contains(kw))
-        {
-            summary.push(line);
-        }
+
+        out.push(line.to_owned());
+    }
+    flush_run(&mut out, &mut run_kind, &mut run_lines);
+
+    if let Some(slot) = deprecation_slot {
+        out[slot] = format!("... +{} more deprecated packages", deprecations - DEPRECATION_KEEP);
+    }
+    if let Some(slot) = npm_warn_slot {
+        out[slot] = format!("... +{} more warnings", npm_warnings - NPM_WARN_KEEP);
     }
 
-    let mut out = String::new();
-    for d in deprecations.iter().take(3) {
-        out.push_str(d);
-        out.push('\n');
-    }
-    if deprecations.len() > 3 {
-        out.push_str(&format!("... +{} more deprecated packages\n", deprecations.len() - 3));
-    }
-    if compiling_count > 0 {
-        out.push_str(&format!("Compiled {compiling_count} packages\n"));
-    }
-    if downloading_count > 0 {
-        out.push_str(&format!("Downloaded {downloading_count} packages\n"));
-    }
-    for e in errors {
-        out.push_str(e);
-        out.push('\n');
-    }
-    for w in warnings.iter().take(5) {
-        out.push_str(w);
-        out.push('\n');
-    }
-    if warnings.len() > 5 {
-        out.push_str(&format!("... +{} more warnings\n", warnings.len() - 5));
-    }
-    if !summary.is_empty() {
-        out.push_str(&summary.join("\n"));
-        out.push('\n');
-    }
-    let trimmed_out = out.trim_end_matches('\n');
-    if trimmed_out.is_empty() {
+    let joined = out.join("\n");
+    let trimmed = joined.trim_end_matches('\n');
+    if trimmed.is_empty() {
         input.to_owned()
     } else {
-        trimmed_out.to_owned()
+        trimmed.to_owned()
     }
 }
 
@@ -629,7 +649,11 @@ pub fn ls(input: &str) -> String {
         let Some((ftype, size, name)) = parse_ls_line(line) else {
             continue;
         };
-        if name == "." || name == ".." || caps::LS_NOISE_DIRS.contains(&name) {
+        if name == "." || name == ".." {
+            continue;
+        }
+        if caps::LS_NOISE_DIRS.contains(&name) {
+            dirs.push(name);
             continue;
         }
         if ftype == 'd' {
@@ -668,6 +692,286 @@ pub fn ls(input: &str) -> String {
         out.push(')');
     }
     out
+}
+
+fn is_pytest_section_banner(trimmed: &str) -> bool {
+    let rest = trimmed.trim_start_matches('=');
+    if rest.len() == trimmed.len() {
+        return false;
+    }
+    let after = rest
+        .strip_prefix(" FAILURES ")
+        .or_else(|| rest.strip_prefix(" ERRORS "));
+    let Some(tail) = after else {
+        return false;
+    };
+    !tail.is_empty() && tail.bytes().all(|b| b == b'=')
+}
+
+pub fn pytest(input: &str) -> String {
+    let clean = if input.contains('\x1b') {
+        std::borrow::Cow::Owned(crate::services::rtk_index::strip_ansi_csi(input))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let lines: Vec<&str> = clean.split('\n').collect();
+    let Some(start) = lines.iter().position(|l| is_pytest_section_banner(l.trim())) else {
+        return clean.into_owned();
+    };
+    lines[start..].join("\n").trim_end_matches('\n').to_owned()
+}
+
+const GO_TEST_ACTIONS: &[&str] = &[
+    "run",
+    "pause",
+    "cont",
+    "pass",
+    "bench",
+    "fail",
+    "output",
+    "skip",
+    "start",
+    "build-output",
+    "build-fail",
+];
+
+fn parse_go_event(line: &str) -> Option<serde_json::Map<String, Value>> {
+    // test2json may prefix the first record with a UTF-8 BOM.
+    let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    map.get("Action").and_then(Value::as_str)?;
+    Some(map)
+}
+
+pub fn is_go_test_json(text: &str) -> bool {
+    for raw in text.split('\n') {
+        let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || trimmed.starts_with("go: downloading ") {
+            continue;
+        }
+        let Some(ev) = parse_go_event(trimmed) else {
+            return false;
+        };
+        let action = ev.get("Action").and_then(Value::as_str).unwrap_or("");
+        if !GO_TEST_ACTIONS.contains(&action) {
+            return false;
+        }
+        let has_pkg = ev.get("Package").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        let has_test = ev.get("Test").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        if has_pkg || has_test || ev.contains_key("Output") || ev.contains_key("Elapsed") {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct GoPkgState {
+    pass: usize,
+    fail: usize,
+    skip: usize,
+    failed_tests: Vec<String>,
+    package_output: Vec<String>,
+    build_errors: Vec<String>,
+    build_failed: bool,
+    build_import: Option<String>,
+    package_failed: bool,
+}
+
+fn compact_go_package(name: &str) -> &str {
+    if name.is_empty() {
+        return "unknown";
+    }
+    name.rsplit_once('/').map_or(name, |(_, tail)| tail)
+}
+
+pub fn go_test(input: &str) -> String {
+    if !is_go_test_json(input) {
+        return input.to_owned();
+    }
+
+    let mut packages: Vec<(String, GoPkgState)> = Vec::new();
+    let mut pkg_index: HashMap<String, usize> = HashMap::new();
+    let mut build_by_import: HashMap<String, Vec<String>> = HashMap::new();
+    let mut outputs_by_test: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut residual: Vec<&str> = Vec::new();
+
+    for raw in input.split('\n') {
+        let Some(ev) = parse_go_event(raw) else {
+            if !raw.trim().is_empty() {
+                residual.push(raw);
+            }
+            continue;
+        };
+        let action = ev.get("Action").and_then(Value::as_str).unwrap_or("");
+        if !GO_TEST_ACTIONS.contains(&action) {
+            if !raw.trim().is_empty() {
+                residual.push(raw);
+            }
+            continue;
+        }
+        if action == "build-output" {
+            if let (Some(imp), Some(output)) = (
+                ev.get("ImportPath").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                ev.get("Output").and_then(Value::as_str),
+            ) {
+                build_by_import
+                    .entry(imp.to_owned())
+                    .or_default()
+                    .push(output.trim_end().to_owned());
+            }
+            continue;
+        }
+        if action == "build-fail" {
+            continue;
+        }
+
+        let pkg_name = ev
+            .get("Package")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let idx = if let Some(&i) = pkg_index.get(pkg_name) {
+            i
+        } else {
+            let i = packages.len();
+            pkg_index.insert(pkg_name.to_owned(), i);
+            packages.push((pkg_name.to_owned(), GoPkgState::default()));
+            i
+        };
+
+        let test_name = ev
+            .get("Test")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        match action {
+            "output" => {
+                let Some(output) = ev.get("Output").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(test) = test_name {
+                    outputs_by_test
+                        .entry((pkg_name.to_owned(), test))
+                        .or_default()
+                        .push(output.trim_end().to_owned());
+                } else if !output.trim().is_empty() {
+                    packages[idx].1.package_output.push(output.trim_end().to_owned());
+                }
+            }
+            "pass" if test_name.is_some() => packages[idx].1.pass += 1,
+            "skip" if test_name.is_some() => packages[idx].1.skip += 1,
+            "fail" => {
+                if let Some(test) = test_name {
+                    packages[idx].1.fail += 1;
+                    packages[idx].1.failed_tests.push(test);
+                } else if let Some(failed_build) = ev
+                    .get("FailedBuild")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    packages[idx].1.build_failed = true;
+                    packages[idx].1.build_import = Some(failed_build.to_owned());
+                } else {
+                    packages[idx].1.package_failed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut total_pass = 0usize;
+    let mut total_fail = 0usize;
+    let mut total_skip = 0usize;
+    let mut total_build_fail = 0usize;
+    let mut total_pkg_fail = 0usize;
+    for (_, pkg) in &mut packages {
+        total_pass += pkg.pass;
+        total_fail += pkg.fail;
+        total_skip += pkg.skip;
+        if pkg.build_failed {
+            if let Some(imp) = pkg.build_import.as_deref()
+                && let Some(errs) = build_by_import.get(imp)
+            {
+                pkg.build_errors = errs.clone();
+            }
+            total_build_fail += 1;
+        }
+        if pkg.package_failed && pkg.fail == 0 && !pkg.build_failed {
+            total_pkg_fail += 1;
+        }
+    }
+
+    if total_pass == 0 && total_fail == 0 && total_build_fail == 0 && total_pkg_fail == 0 {
+        return input.to_owned();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut header = format!(
+        "Go test: {total_pass} passed, {} failed",
+        total_fail + total_build_fail + total_pkg_fail
+    );
+    if total_skip > 0 {
+        header.push_str(&format!(", {total_skip} skipped"));
+    }
+    out.push(format!("{header} in {} packages", packages.len()));
+
+    for (name, pkg) in &packages {
+        if !pkg.package_failed || pkg.fail > 0 || pkg.build_failed {
+            continue;
+        }
+        out.push(format!("\n{} [FAIL]", compact_go_package(name)));
+        for line in &pkg.package_output {
+            out.push(format!("  {}", line.trim()));
+        }
+    }
+
+    for (name, pkg) in &packages {
+        if !pkg.build_failed {
+            continue;
+        }
+        out.push(format!("\n{} [build failed]", compact_go_package(name)));
+        for line in &pkg.build_errors {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                out.push(format!("  {trimmed}"));
+            }
+        }
+    }
+
+    for (name, pkg) in &packages {
+        if pkg.fail == 0 {
+            continue;
+        }
+        out.push(format!(
+            "\n{} ({} passed, {} failed)",
+            compact_go_package(name),
+            pkg.pass,
+            pkg.fail
+        ));
+        for test in &pkg.failed_tests {
+            out.push(format!("  [FAIL] {test}"));
+            if let Some(lines) = outputs_by_test.get(&(name.clone(), test.clone())) {
+                for line in lines {
+                    out.push(format!("     {}", line.trim()));
+                }
+            }
+        }
+    }
+
+    let residual_joined = residual.join("\n");
+    let residual_text = residual_joined.trim_end_matches('\n');
+    if !residual_text.trim().is_empty() {
+        out.push(format!("\n{residual_text}"));
+    }
+
+    out.join("\n").trim_end_matches('\n').to_owned()
 }
 
 #[cfg(test)]
@@ -731,5 +1035,151 @@ mod tests {
             dedup_log("a\na\na\n\n\nb\nb"),
             "a\n\n  ... (2 duplicate lines)\nb\n  ... (1 duplicate lines)"
         );
+        let many: String = (0..2500).map(|i| format!("log line {i}")).collect::<Vec<_>>().join("\n");
+        let deduped = dedup_log(&many);
+        assert!(deduped.contains("log line 2499"));
+        assert!(!deduped.contains("truncated at"));
+    }
+
+    #[test]
+    fn build_output_is_order_preserving_and_caps_warnings_only() {
+        let jest = "\
+npm warn deprecated inflight@1.0.6: This module is not supported
+FAIL src/auth.test.js
+  ● validates token
+    Expected: 200
+    Received: 401
+Tests:       1 failed, 1 total";
+        assert_eq!(build_output(jest), jest);
+
+        let mut cargo_lines: Vec<String> = (0..20).map(|i| format!("   Compiling dep{i} v0.1.0")).collect();
+        cargo_lines.push("warning: unused variable `x`".into());
+        cargo_lines.push("   Compiling app v0.1.0".into());
+        cargo_lines.push("    Finished `dev` profile".into());
+        let cargo_out = build_output(&cargo_lines.join("\n"));
+        assert!(cargo_out.contains("Compiled 20 packages"));
+        assert!(cargo_out.contains("warning: unused variable `x`"));
+        assert!(cargo_out.contains("   Compiling app v0.1.0"));
+        assert!(cargo_out.contains("    Finished `dev` profile"));
+
+        let npm_warns = [
+            "npm warn deprecated a@1: x",
+            "npm warn deprecated b@1: x",
+            "npm warn deprecated c@1: x",
+            "npm warn deprecated d@1: x",
+            "npm warn one",
+            "npm warn two",
+            "yarn warn three",
+            "npm warn four",
+            "npm warn five",
+            "npm warn six",
+        ].join("\n");
+        let warn_out = build_output(&npm_warns);
+        assert!(warn_out.contains("... +1 more deprecated packages"));
+        assert!(warn_out.contains("... +1 more warnings"));
+    }
+
+    #[test]
+    fn git_status_uncapped_long_untracked_and_padded_numbered_guard() {
+        let many_mod: String = std::iter::once("## main".to_owned())
+            .chain((0..30).map(|i| format!(" M src/f{i}.rs")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let gs = git_status(&many_mod);
+        assert!(gs.contains("src/f29.rs"));
+        assert!(!gs.contains("more"));
+
+        let long_status = "\
+On branch main
+Unmerged paths:
+\tboth modified:   conflict.txt
+Untracked files:
+  (use \"git add <file>...\" to include in what will be committed)
+\tnew_a.txt
+\tnew_b.txt
+
+no changes added to commit (use \"git add\")";
+        let ls_out = git_status(long_status);
+        assert!(ls_out.contains("conflicts: 1 files\n   conflict.txt"));
+        assert!(ls_out.contains("? Untracked: 2 files\n   new_a.txt\n   new_b.txt"));
+
+        let padded: String = (200..210)
+            .map(|i| format!("{i:>6}|func foo() error {{ return nil }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(git_status(&padded), padded);
+        assert!(git_status("On branch main\nnothing to commit, working tree clean\n").contains("clean — nothing to commit"));
+    }
+
+    #[test]
+    fn tree_and_ls_keep_all_entries_and_noise_dirs() {
+        let big_tree: String = (0..300).map(|i| format!("├── file{i}.js")).collect::<Vec<_>>().join("\n");
+        let tout = tree(&big_tree);
+        assert!(tout.contains("file299.js"));
+        assert!(!tout.contains("more lines"));
+
+        let ls_in = "total 16\ndrwxr-xr-x 2 u g 4096 Jan  1 12:00 node_modules\ndrwxr-xr-x 2 u g 4096 Jan  1 12:00 .git\ndrwxr-xr-x 2 u g 4096 Jan  1 12:00 src\n-rw-r--r-- 1 u g  100 Jan  1 12:00 main.js\n";
+        let ls_out = ls(ls_in);
+        assert!(ls_out.contains("node_modules/"));
+        assert!(ls_out.contains(".git/"));
+        assert!(ls_out.contains("src/"));
+        assert!(ls_out.contains("main.js"));
+    }
+
+    #[test]
+    fn pytest_keeps_failures_and_errors_verbatim() {
+        let input = "\
+============================= test session starts ==============================
+collected 2 items
+tests/test_a.py .F
+=================================== FAILURES ===================================
+_________________________________ test_fail ____________________________________
+\x1b[31mE   assert 1 == 2\x1b[0m
+=========================== short test summary info ============================";
+        let out = pytest(input);
+        assert!(!out.contains("test session starts"));
+        assert!(out.starts_with("=================================== FAILURES"));
+        assert!(out.contains("E   assert 1 == 2"));
+        assert!(!out.contains('\x1b'));
+
+        let pass_only = "============================= test session starts ==============================\n2 passed in 0.12s";
+        assert_eq!(pytest(pass_only), pass_only);
+    }
+
+    #[test]
+    fn go_test_json_handles_failures_builds_skips_and_bom() {
+        let bom_stream = "\u{feff}{\"Action\":\"start\",\"Package\":\"example.com/app/pkg\"}\n\
+{\"Action\":\"run\",\"Package\":\"example.com/app/pkg\",\"Test\":\"TestOk\"}\n\
+{\"Action\":\"output\",\"Package\":\"example.com/app/pkg\",\"Test\":\"TestOk\",\"Output\":\"ok noise\\n\"}\n\
+{\"Action\":\"pass\",\"Package\":\"example.com/app/pkg\",\"Test\":\"TestOk\"}\n\
+{\"Action\":\"run\",\"Package\":\"example.com/app/pkg\",\"Test\":\"TestFail\"}\n\
+{\"Action\":\"output\",\"Package\":\"example.com/app/pkg\",\"Test\":\"TestFail\",\"Output\":\"boom detail line\\n\"}\n\
+{\"Action\":\"fail\",\"Package\":\"example.com/app/pkg\",\"Test\":\"TestFail\"}\n\
+{\"Action\":\"fail\",\"Package\":\"example.com/app/pkg\"}\n\
+{\"Action\":\"run\",\"Package\":\"example.com/app/other\",\"Test\":\"TestSkip\"}\n\
+{\"Action\":\"skip\",\"Package\":\"example.com/app/other\",\"Test\":\"TestSkip\"}\n";
+        assert!(is_go_test_json(bom_stream));
+        let out = go_test(bom_stream);
+        assert!(out.contains("Go test: 1 passed, 1 failed, 1 skipped in 2 packages"));
+        assert!(out.contains("pkg (1 passed, 1 failed)"));
+        assert!(out.contains("  [FAIL] TestFail"));
+        assert!(out.contains("     boom detail line"));
+        assert!(!out.contains("ok noise"));
+
+        assert!(!is_go_test_json("not a go test stream\n{\"Action\":\"pass\",\"Package\":\"x\"}"));
+
+        let build_err = "\
+{\"Action\":\"build-output\",\"ImportPath\":\"example.com/p\",\"Output\":\"# example.com/p\\n\"}\n\
+{\"Action\":\"build-output\",\"ImportPath\":\"example.com/p\",\"Output\":\"./a.go:10: undefined: foo\\n\"}\n\
+{\"Action\":\"build-fail\",\"ImportPath\":\"example.com/p\"}\n\
+{\"Action\":\"fail\",\"Package\":\"example.com/p\",\"FailedBuild\":\"example.com/p\"}\n";
+        let bout = go_test(build_err);
+        assert!(bout.contains("p [build failed]"));
+        assert!(bout.contains("  ./a.go:10: undefined: foo"));
+        assert!(!bout.contains("# example.com/p"));
+
+        let start_only = "{\"Action\":\"start\",\"Package\":\"example.com/p\"}\n";
+        assert!(is_go_test_json(start_only));
+        assert_eq!(go_test(start_only), start_only);
     }
 }

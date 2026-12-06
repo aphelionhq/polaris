@@ -51,3 +51,7 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #47 | `PLS-043/fix-claude5-effort` | fix: map reasoning effort to adaptive thinking for Claude 5.x | 2026-11-27 |
 | #48 | `PLS-048/docs-ui-demo` | docs: add dashboard walkthrough | 2026-11-27 |
 | #49 | `PLS-049/chore-rename-polaris` | chore: rename 9router to polaris and migrate branch prefix to PLS | 2026-11-27 |
+| #50 | `PLS-050/fix-v1-body-limit` | fix(server): raise v1 request body limit to 64 MiB | 2026-11-30 |
+| #51 | `PLS-051/perf-reduce-memory-footprint` | perf(runtime): use mimalloc and bound workers and sqlite cache | 2026-12-04 |
+| #52 | `PLS-052/chore-docker-orc-log-limits` | chore(docker): add compose, healthcheck, log limits, and orc | 2026-12-05 |
+| #53 | `PLS-053/feat-rtk-upstream-v0-5-128` | feat(rtk): add pytest/go-test filters, normalization, and read exemption | 2026-12-06 |
