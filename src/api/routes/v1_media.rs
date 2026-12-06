@@ -50,6 +50,12 @@ fn provider_base_url(provider: &str, override_url: Option<String>) -> String {
     if let Some(u) = override_url.filter(|s| !s.is_empty()) {
         return u.trim_end_matches('/').to_string();
     }
+    if provider == "searxng"
+        && let Ok(env_url) = std::env::var("SEARXNG_URL")
+        && !env_url.trim().is_empty()
+    {
+        return env_url.trim().trim_end_matches('/').to_string();
+    }
     providers::lookup(provider)
         .and_then(|p| p.base_url.as_deref())
         .unwrap_or("https://api.openai.com/v1")
@@ -68,17 +74,15 @@ async fn forward_json_attempt(
     url: &str,
     token: &str,
     body: Option<&Value>,
+    trusted_origins: &[String],
 ) -> AttemptOutcome {
-    let mut req = state
-        .executor
-        .0
-        .request(method, url)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(b) = body {
-        req = req.body(b.to_string());
+    let mut req_headers = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {token}")) {
+        req_headers.insert(header::AUTHORIZATION, hv);
     }
-    match req.send().await {
+    req_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let req_body = body.map(|b| b.to_string().into_bytes());
+    match crate::ssrf::send_public(&state.executor.0, method, url, req_headers, req_body, trusted_origins, 5).await {
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
@@ -214,14 +218,25 @@ async fn web_search(State(s): State<AppState>, headers: HeaderMap, Json(body): J
                     .get("baseUrl")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let url = match provider.as_str() {
-                    "tavily" => "https://api.tavily.com/search".to_string(),
-                    "exa" => "https://api.exa.ai/search".to_string(),
-                    "serper" => "https://google.serper.dev/search".to_string(),
-                    "firecrawl" => firecrawl_url(base_override, "search"),
-                    _ => format!("{}/search", provider_base_url(provider, base_override)),
+                let (url, trusted_origins) = match provider.as_str() {
+                    "tavily" => ("https://api.tavily.com/search".to_string(), Vec::new()),
+                    "exa" => ("https://api.exa.ai/search".to_string(), Vec::new()),
+                    "serper" => ("https://google.serper.dev/search".to_string(), Vec::new()),
+                    "firecrawl" => {
+                        let trusted = base_override
+                            .as_deref()
+                            .and_then(crate::ssrf::url_origin)
+                            .into_iter()
+                            .collect();
+                        (firecrawl_url(base_override, "search"), trusted)
+                    }
+                    _ => {
+                        let resolved = provider_base_url(provider, base_override);
+                        let trusted = crate::ssrf::url_origin(&resolved).into_iter().collect();
+                        (format!("{resolved}/search"), trusted)
+                    }
                 };
-                let outcome = forward_json_attempt(s, reqwest::Method::POST, &url, token, Some(body)).await;
+                let outcome = forward_json_attempt(s, reqwest::Method::POST, &url, token, Some(body), &trusted_origins).await;
                 if matches!(outcome, AttemptOutcome::Success(_)) {
                     let cost = match provider.as_str() {
                         "exa" => Some(0.007),
@@ -316,16 +331,21 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
                                 .get("baseUrl")
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
+                            let trusted: Vec<String> = base_override
+                                .as_deref()
+                                .and_then(crate::ssrf::url_origin)
+                                .into_iter()
+                                .collect();
                             let url = if provider == "firecrawl" {
                                 firecrawl_url(base_override, "scrape")
                             } else {
                                 format!("{}/extract", provider_base_url(provider, base_override))
                             };
-                            return forward_json_attempt(s, reqwest::Method::POST, &url, token, Some(body))
+                            return forward_json_attempt(s, reqwest::Method::POST, &url, token, Some(body), &trusted)
                                 .await;
                         }
                     }
-                    match s.executor.0.get(target).send().await {
+                    match crate::ssrf::send_public(&s.executor.0, reqwest::Method::GET, target, HeaderMap::new(), None, &[], 5).await {
                         Ok(resp) => {
                             let status = resp.status().as_u16();
                             let ct = resp
@@ -359,7 +379,7 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         )
         .await;
     }
-    match s.executor.0.get(target).send().await {
+    match crate::ssrf::send_public(&s.executor.0, reqwest::Method::GET, target, HeaderMap::new(), None, &[], 5).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ct = resp
@@ -858,5 +878,54 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 10. SearXNG loopback deployment endpoint succeeds, while redirect to another internal host is blocked
+        let blocked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_addr = blocked_listener.local_addr().unwrap();
+        let blocked_srv = tokio::spawn(async move {
+            axum::serve(blocked_listener, axum::Router::new().fallback(axum::routing::any(|| async { "secret" })))
+                .await
+                .unwrap();
+        });
+        let search_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let search_addr = search_listener.local_addr().unwrap();
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let app_mock = axum::Router::new()
+            .route("/search", axum::routing::post(|| async { axum::Json(json!({"results":[{"title":"searx-ok"}]})) }));
+        let app_redir = axum::Router::new()
+            .route("/search", axum::routing::post(move || async move {
+                (StatusCode::FOUND, [(axum::http::header::LOCATION, format!("http://{blocked_addr}/"))])
+            }));
+        let mock_task = tokio::spawn(async move { axum::serve(search_listener, app_mock).await.unwrap() });
+        let redir_task = tokio::spawn(async move { axum::serve(redir_listener, app_redir).await.unwrap() });
+        let (app_sx, db_sx) = app();
+        insert_conn(&db_sx, "sx-1", "searxng", 1, "sx-key", &format!("http://{search_addr}"));
+        let (st, body) = call(
+            app_sx,
+            Request::post("/v1/search")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"provider":"searxng","query":"rust"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["results"][0]["title"], "searx-ok");
+
+        let (app_rx, db_rx) = app();
+        insert_conn(&db_rx, "sx-2", "searxng", 1, "sx-key", &format!("http://{redir_addr}"));
+        let (st_redir, redir_body) = call(
+            app_rx,
+            Request::post("/v1/search")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"provider":"searxng","query":"rust"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_redir, StatusCode::BAD_GATEWAY);
+        assert!(redir_body["error"]["message"].as_str().unwrap_or("").contains("Blocked URL"), "{redir_body}");
+        mock_task.abort();
+        redir_task.abort();
+        blocked_srv.abort();
     }
 }

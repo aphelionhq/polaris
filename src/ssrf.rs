@@ -85,6 +85,97 @@ pub async fn url_is_public(raw: &str) -> bool {
     }
 }
 
+/// Origin (`scheme://host[:port]`) for HTTP/HTTPS URLs; `None` for invalid or opaque URLs.
+pub fn url_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+/// True when `raw`'s origin matches one of `trusted_origins` (e.g. a deployment-configured SearXNG URL).
+pub fn is_trusted_origin(raw: &str, trusted_origins: &[String]) -> bool {
+    !trusted_origins.is_empty()
+        && url_origin(raw).is_some_and(|origin| trusted_origins.iter().any(|t| t == &origin))
+}
+
+/// SSRF validation allowing explicit `trusted_origins` and requiring public-only resolution otherwise.
+pub async fn assert_allowed_url(raw: &str, trusted_origins: &[String]) -> Result<(), String> {
+    if is_trusted_origin(raw, trusted_origins) || url_is_public(raw).await {
+        Ok(())
+    } else {
+        Err("Blocked URL: private or internal network address is not allowed".to_string())
+    }
+}
+
+/// Perform an HTTP request with SSRF checks on the initial URL and every redirect hop.
+/// Redirects out of a trusted origin are still checked against `assert_allowed_url`.
+pub async fn send_public(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    raw_url: &str,
+    headers: axum::http::HeaderMap,
+    body: Option<Vec<u8>>,
+    trusted_origins: &[String],
+    max_redirects: usize,
+) -> Result<reqwest::Response, String> {
+    static NO_REDIRECT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let _ = client;
+    let no_redirect = NO_REDIRECT_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+
+    let mut current = reqwest::Url::parse(raw_url).map_err(|e| format!("Blocked URL: {e}"))?;
+    assert_allowed_url(current.as_str(), trusted_origins).await?;
+    let mut current_method = method;
+    let mut current_body = body;
+
+    for hop in 0..=max_redirects {
+        let mut req = no_redirect.request(current_method.clone(), current.clone());
+        for (name, val) in &headers {
+            if name != reqwest::header::HOST && name != reqwest::header::CONTENT_LENGTH {
+                req = req.header(name, val);
+            }
+        }
+        if let Some(b) = &current_body {
+            req = req.body(b.clone());
+        }
+        let resp = no_redirect
+            .execute(req.build().map_err(|e| e.to_string())?)
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if !resp.status().is_redirection() {
+            return Ok(resp);
+        }
+        let Some(location) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(resp);
+        };
+        if hop >= max_redirects {
+            return Err("Blocked URL: too many redirects".to_string());
+        }
+        let next = current
+            .join(location)
+            .map_err(|_| "Blocked URL: invalid redirect".to_string())?;
+        assert_allowed_url(next.as_str(), trusted_origins).await?;
+        if matches!(resp.status().as_u16(), 301..=303) && current_method != reqwest::Method::HEAD {
+            current_method = reqwest::Method::GET;
+            current_body = None;
+        }
+        current = next;
+    }
+    Err("Blocked URL: too many redirects".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +206,73 @@ mod tests {
         }
         assert!(url_is_public("https://1.1.1.1/").await);
         assert!(url_is_public("http://[2606:4700::1111]/").await);
+    }
+
+    #[tokio::test]
+    async fn trusted_origins_allow_configured_internal_host_but_block_cross_origin_redirects() {
+        let secret_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_addr = secret_listener.local_addr().unwrap();
+        let trusted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trusted_addr = trusted_listener.local_addr().unwrap();
+
+        let app = axum::Router::new()
+            .route("/ok", axum::routing::get(|| async { "trusted-ok" }))
+            .route("/escape", axum::routing::get(move || async move {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, format!("http://{secret_addr}/steal"))],
+                )
+            }))
+            .route("/loop", axum::routing::get(|| async {
+                (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, "/loop")])
+            }));
+        let srv = tokio::spawn(async move { axum::serve(trusted_listener, app).await.unwrap() });
+        let trusted_url = format!("http://{trusted_addr}/ok");
+        let trusted = vec![url_origin(&trusted_url).unwrap()];
+
+        assert!(is_trusted_origin(&trusted_url, &trusted));
+        assert!(assert_allowed_url(&trusted_url, &trusted).await.is_ok());
+        assert!(assert_allowed_url(&format!("http://{secret_addr}/"), &trusted).await.is_err());
+
+        let client = reqwest::Client::new();
+        let ok_res = send_public(
+            &client,
+            reqwest::Method::GET,
+            &trusted_url,
+            Default::default(),
+            None,
+            &trusted,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_res.text().await.unwrap(), "trusted-ok");
+
+        let esc_err = send_public(
+            &client,
+            reqwest::Method::GET,
+            &format!("http://{trusted_addr}/escape"),
+            Default::default(),
+            None,
+            &trusted,
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(esc_err.contains("Blocked URL"), "{esc_err}");
+
+        let loop_err = send_public(
+            &client,
+            reqwest::Method::GET,
+            &format!("http://{trusted_addr}/loop"),
+            Default::default(),
+            None,
+            &trusted,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(loop_err.contains("too many redirects"), "{loop_err}");
+        srv.abort();
     }
 }
