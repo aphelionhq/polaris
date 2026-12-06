@@ -228,7 +228,7 @@ mod tests {
             let mut b = [0; 2048];
             let n = s.read(&mut b).await.unwrap();
             let request = String::from_utf8_lossy(&b[..n]);
-            for expected in ["cedar_ember=1", "anthropic-beta: oauth-2025-04-20", "anthropic-version: 2023-06-01", "user-agent: claude-cli/2.1.322 (external, cli)"] {
+            for expected in ["cedar_ember=1", "anthropic-beta: oauth-2025-04-20", "anthropic-version: 2023-06-01", "user-agent: claude-cli/2.1.337 (external, cli)"] {
                 assert!(request.contains(expected), "missing {expected}");
             }
             let body = r#"{"five_hour":{"utilization":60},"cedar_ember":{"eligible":true,"grants":[{"id":"g1","resets_left":2}]}}"#;

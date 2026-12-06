@@ -254,7 +254,7 @@ pub fn capture_thinking(body: &Value) -> Option<ThinkingConfig> {
 /// Apply captured thinking intent onto an already-translated body for `target_format`.
 pub fn apply_thinking(
     target_format: &str,
-    _model: &str,
+    model: &str,
     body: &mut Value,
     intent: Option<&ThinkingConfig>,
 ) {
@@ -264,12 +264,36 @@ pub fn apply_thinking(
     let Some(obj) = body.as_object_mut() else {
         return;
     };
+    let caps = crate::services::capabilities::get_static_capabilities_for_model(None, model);
 
     match target_format {
+        "zai" => match cfg.mode.as_str() {
+            "none" => {
+                if caps.thinking_can_disable {
+                    obj.insert("thinking".to_string(), json!({ "type": "disabled" }));
+                } else {
+                    obj.insert("thinking".to_string(), json!({ "type": "enabled" }));
+                }
+            }
+            "level" => {
+                obj.insert("thinking".to_string(), json!({ "type": "enabled" }));
+                if caps.thinking_effort_supported
+                    && let Some(lvl) = &cfg.level
+                {
+                    obj.insert("reasoning_effort".to_string(), Value::String(lvl.clone()));
+                }
+            }
+            "budget" | "auto" => {
+                obj.insert("thinking".to_string(), json!({ "type": "enabled" }));
+            }
+            _ => {}
+        },
         "claude" => match cfg.mode.as_str() {
             "none" => {
-                obj.remove("thinking");
-                obj.remove("output_config");
+                if caps.thinking_can_disable {
+                    obj.remove("thinking");
+                    obj.remove("output_config");
+                }
             }
             "budget" => {
                 if let Some(b) = cfg.budget {

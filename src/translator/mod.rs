@@ -10,6 +10,7 @@ pub mod kiro;
 pub mod modality;
 pub mod ollama;
 pub mod openai_responses;
+pub mod param_support;
 pub mod schema;
 pub mod thinking;
 pub mod vertex;
@@ -53,6 +54,8 @@ pub type ResponseFn = fn(Option<&Value>, &mut TranslateState) -> Vec<Value>;
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeBlockState {
     pub tool_call_index: Option<usize>,
+    pub tool_call_id: Option<String>,
+    pub arguments_seen: bool,
 }
 
 #[derive(Debug, Clone, Default)]

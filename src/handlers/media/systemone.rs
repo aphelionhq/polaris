@@ -43,6 +43,10 @@ fn default_systemone_cfg(provider: &str) -> Option<(&'static str, &'static str)>
         "openrouter" => Some(("https://openrouter.ai/api/v1/systemone", "/v1/systemone")),
         "openai" => Some(("https://api.openai.com/v1/systemone", "/v1/systemone")),
         "opencode" | "opencode-zen" => Some(("https://opencode.ai/zen/v1/systemone", "/v1/systemone")),
+        "opencode-go" => Some((
+            "https://opencode.ai/inference/go/systemone/v1/systemone",
+            "/v1/systemone",
+        )),
         _ => None,
     }
 }

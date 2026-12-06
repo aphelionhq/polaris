@@ -1006,6 +1006,7 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
         access_token,
         base_url,
         provider_specific_data: Some(psd),
+        ..Default::default()
     };
     match crate::executors::execute(&client, req).await {
         Ok(resp) if resp.status().is_success() => (true, None, "ok"),
@@ -1706,6 +1707,7 @@ async fn validate_provider(State(s): State<AppState>, Json(body): Json<Value>) -
         access_token: None,
         base_url,
         provider_specific_data: Some(psd.clone()),
+        ..Default::default()
     };
     match crate::executors::execute(&client, req).await {
         Ok(resp) => {

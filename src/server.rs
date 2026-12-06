@@ -567,7 +567,16 @@ pub(crate) async fn models_preflight() -> impl IntoResponse {
     ]
 }
 
-async fn models(State(state): State<AppState>, access: Option<axum::extract::Extension<crate::services::key_access::KeyAccess>>, key_id: Option<axum::extract::Extension<ApiKeyId>>) -> Json<Value> {
+async fn models(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    access: Option<axum::extract::Extension<crate::services::key_access::KeyAccess>>,
+    key_id: Option<axum::extract::Extension<ApiKeyId>>,
+) -> Json<Value> {
+    let kind_filter = q.get("type").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if kind_filter.is_some() {
+        return Json(build_models_list_filtered(&state, access.map(|a| a.0), kind_filter).await);
+    }
     let cache_key = crate::services::models_list_cache::cache_key(key_id.as_ref().map(|k| k.0.0.as_str()));
     if let Some(cached) = crate::services::models_list_cache::get(&cache_key) {
         return Json(cached);
@@ -582,6 +591,14 @@ async fn models(State(state): State<AppState>, access: Option<axum::extract::Ext
 pub(crate) struct ApiKeyId(pub String);
 
 pub(crate) async fn build_models_list(state: &AppState, access: Option<crate::services::key_access::KeyAccess>) -> Value {
+    build_models_list_filtered(state, access, None).await
+}
+
+pub(crate) async fn build_models_list_filtered(
+    state: &AppState,
+    access: Option<crate::services::key_access::KeyAccess>,
+    kind_filter: Option<&str>,
+) -> Value {
     let connections: Vec<(String, Value)> = state.db.lock().ok().and_then(|db| {
         let mut stmt = db.prepare("SELECT id,provider,data FROM providerConnections WHERE isActive IS NULL OR isActive<>0 ORDER BY CASE WHEN priority IS NULL OR priority=0 THEN 999 ELSE priority END ASC").ok()?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).ok()?;
@@ -611,25 +628,33 @@ pub(crate) async fn build_models_list(state: &AppState, access: Option<crate::se
     let no_auth_seat = |seat: &str| seat.split_once('/').is_some_and(|(alias, _)| crate::providers::all().iter().any(|p| p.no_auth_free && (p.id == alias || p.alias == alias || p.ui_alias == alias)));
     let has_connections = !connections.is_empty();
     let mut combo_names = HashSet::new();
+    let include_non_provider = kind_filter.is_none_or(|k| k == "llm");
     for (name, kind, seats) in combos {
         combo_names.insert(name.clone());
-        if kind.as_deref().is_some_and(|k| k != "llm" && !k.is_empty()) { continue; }
+        let combo_kind = kind.as_deref().filter(|k| !k.is_empty()).unwrap_or("llm");
+        if let Some(target) = kind_filter {
+            if combo_kind != target { continue; }
+        } else if combo_kind != "llm" {
+            continue;
+        }
         let seats: Vec<String> = serde_json::from_str(&seats).unwrap_or_default();
         if has_connections || (!seats.is_empty() && seats.iter().all(|s| no_auth_seat(s))) {
             data.push(json!({"id":name,"object":"model","owned_by":"combo"}));
         }
     }
-    if let Some(variants) = variants.as_object() {
-        for (name, entry) in variants {
-            let Some(model) = entry["model"].as_str().filter(|s| s.contains('/')) else { continue };
-            if !combo_names.contains(name) && (has_connections || no_auth_seat(model)) {
-                data.push(json!({"id":name,"object":"model","owned_by":"variant"}));
+    if include_non_provider {
+        if let Some(variants) = variants.as_object() {
+            for (name, entry) in variants {
+                let Some(model) = entry["model"].as_str().filter(|s| s.contains('/')) else { continue };
+                if !combo_names.contains(name) && (has_connections || no_auth_seat(model)) {
+                    data.push(json!({"id":name,"object":"model","owned_by":"variant"}));
+                }
             }
         }
-    }
-    if has_connections {
-        for intent in crate::services::auto_routing::AUTO_INTENTS {
-            data.push(json!({"id":format!("auto:{intent}"),"object":"model","owned_by":"auto"}));
+        if has_connections {
+            for intent in crate::services::auto_routing::AUTO_INTENTS {
+                data.push(json!({"id":format!("auto:{intent}"),"object":"model","owned_by":"auto"}));
+            }
         }
     }
     let mut active = Vec::new();
@@ -644,35 +669,76 @@ pub(crate) async fn build_models_list(state: &AppState, access: Option<crate::se
         let p = crate::providers::all().iter().find(|p| p.id == provider);
         let static_alias = p.map(|p| p.alias.as_str()).unwrap_or(&provider);
         let output_alias = conn["providerSpecificData"]["prefix"].as_str().filter(|s| !s.is_empty()).unwrap_or_else(|| p.map(|p| p.ui_alias.as_str()).filter(|s| !s.is_empty()).unwrap_or(static_alias)).trim();
+        let catalog_provider = if provider.starts_with("openai-compatible-") || provider.starts_with("anthropic-compatible-") { output_alias } else { provider.as_str() };
+        let static_kind_by_id: HashMap<&str, &str> = p.map(|p| {
+            p.models.iter().map(|m| {
+                let kind = m.metadata.get("kind").or_else(|| m.metadata.get("type")).and_then(Value::as_str).unwrap_or("llm");
+                (m.id.as_str(), kind)
+            }).collect()
+        }).unwrap_or_default();
         let enabled = conn["providerSpecificData"]["enabledModels"].as_array().filter(|a| !a.is_empty());
         let mut ids: Vec<String> = if let Some(enabled) = enabled {
             enabled.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned).collect()
         } else if let Some(live) = crate::api::routes::mgmt_providers::live_models(&provider, &conn, false).await.filter(|m| !m.is_empty()) {
             live.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect()
         } else {
-            p.map(|p| p.models.iter().filter(|m| !matches!(m.metadata.get("kind").or_else(|| m.metadata.get("type")).and_then(Value::as_str), Some("image" | "tts" | "embedding" | "stt" | "video" | "imageToText"))).map(|m| m.id.clone()).collect()).unwrap_or_default()
+            p.map(|p| p.models.iter().filter(|m| {
+                let k = m.metadata.get("kind").or_else(|| m.metadata.get("type")).and_then(Value::as_str).unwrap_or("llm");
+                match kind_filter {
+                    Some(target) => k == target,
+                    None => !matches!(k, "image" | "tts" | "embedding" | "stt" | "video" | "imageToText" | "systemone"),
+                }
+            }).map(|m| m.id.clone()).collect()).unwrap_or_default()
         };
         for id in &mut ids {
             for prefix in [output_alias, static_alias, provider.as_str()] {
                 if let Some(rest) = id.strip_prefix(&format!("{prefix}/")) { *id = rest.to_owned(); break; }
             }
         }
+        let mut custom_kinds: HashMap<String, String> = HashMap::new();
         for m in &custom {
-            if [output_alias, static_alias, provider.as_str()].contains(&m["providerAlias"].as_str().unwrap_or("")) && matches!(m["kind"].as_str().or_else(|| m["type"].as_str()).unwrap_or("llm"), "llm" | "imageToText") {
-                if let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) { ids.push(id.to_owned()); }
+            let ck = m["kind"].as_str().or_else(|| m["type"].as_str()).unwrap_or("llm");
+            let matches_kind = match kind_filter {
+                Some(target) => ck == target,
+                None => matches!(ck, "llm" | "imageToText"),
+            };
+            if [output_alias, static_alias, provider.as_str()].contains(&m["providerAlias"].as_str().unwrap_or("")) && matches_kind {
+                if let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    custom_kinds.insert(id.to_owned(), ck.to_owned());
+                    ids.push(id.to_owned());
+                }
             }
         }
-        for alias in &aliases {
-            if let Some(full) = alias.as_str() {
-                for prefix in [output_alias, static_alias, provider.as_str()] {
-                    if let Some(id) = full.strip_prefix(&format!("{prefix}/")) { ids.push(id.to_owned()); break; }
+        if include_non_provider {
+            for alias in &aliases {
+                if let Some(full) = alias.as_str() {
+                    for prefix in [output_alias, static_alias, provider.as_str()] {
+                        if let Some(id) = full.strip_prefix(&format!("{prefix}/")) { ids.push(id.to_owned()); break; }
+                    }
                 }
             }
         }
         let mut seen = HashSet::new();
         for id in ids {
             if id.trim().is_empty() || !seen.insert(id.clone()) || [output_alias, static_alias, provider.as_str()].iter().any(|a| disabled.get(*a).is_some_and(|list| list.contains(&id))) { continue; }
-            data.push(json!({"id":format!("{output_alias}/{id}"),"object":"model","owned_by":output_alias}));
+            let kind = custom_kinds.get(&id).map(String::as_str).or_else(|| static_kind_by_id.get(id.as_str()).copied()).unwrap_or("llm");
+            if let Some(target) = kind_filter {
+                if kind != target { continue; }
+            } else if !matches!(kind, "llm" | "imageToText") {
+                continue;
+            }
+            let mut entry = json!({"id":format!("{output_alias}/{id}"),"object":"model","owned_by":output_alias});
+            if kind == "llm" {
+                let caps = crate::services::capabilities::get_capabilities_for_model(Some(&provider), &id, Some(catalog_provider));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("context_length".into(), json!(caps.context_window));
+                    obj.insert("max_completion_tokens".into(), json!(caps.max_output));
+                    obj.insert("capabilities".into(), caps.to_v1_json());
+                }
+            } else if let Some(obj) = entry.as_object_mut() {
+                obj.insert("kind".into(), json!(kind));
+            }
+            data.push(entry);
         }
     }
     let mut seen = HashSet::new();
@@ -860,7 +926,7 @@ impl ChatHooks for Hooks {
                 request_id: uuid_like(),
                 meta: Value::Null,
             };
-            let tokens = crate::services::pricing::TokenCounts { prompt_tokens: row.prompt_tokens, completion_tokens: row.completion_tokens, cached_tokens: r.cached_tokens as i64, cache_creation_tokens: r.cache_creation_tokens as i64, reasoning_tokens: r.reasoning_tokens as i64, reasoning_included_in_output: r.reasoning_included_in_output };
+            let tokens = crate::services::pricing::TokenCounts { prompt_tokens: row.prompt_tokens, completion_tokens: row.completion_tokens, cached_tokens: r.cached_tokens as i64, cache_creation_tokens: r.cache_creation_tokens as i64, cache_creation_1h_tokens: r.cache_creation_1h_tokens as i64, reasoning_tokens: r.reasoning_tokens as i64, reasoning_included_in_output: r.reasoning_included_in_output };
             match crate::db::usage_record(&db, &row, &tokens, None) {
                 Err(err) => tracing::warn!("usage insert failed: {err}"),
                 Ok(false) => {}
@@ -1084,6 +1150,9 @@ impl ChatHooks for Hooks {
         })
     }
     fn on_account_error<'a>(&'a self, connection_id: &'a str, model: &'a str, status: u16, message: &'a str) -> BoxFuture<'a, bool> {
+        self.on_account_error_with_reset(connection_id, model, status, message, None)
+    }
+    fn on_account_error_with_reset<'a>(&'a self, connection_id: &'a str, model: &'a str, status: u16, message: &'a str, reset_ms_override: Option<u64>) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let antigravity_token = self.state.db.lock().ok().and_then(|db| db.query_row("SELECT provider,data FROM providerConnections WHERE id=?1", [connection_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()).and_then(|(p, raw)| (p == "antigravity" && matches!(status, 409 | 429)).then(|| crate::crypto::parse_data(&raw)?.get("accessToken")?.as_str().map(str::to_owned)).flatten());
             if let Some(token) = antigravity_token { crate::services::antigravity_quota::on_error(connection_id, model, &token).await; }
@@ -1095,7 +1164,11 @@ impl ChatHooks for Hooks {
                     sticky_forget(&provider, model, connection_id);
                     let mut data: Value = serde_json::from_str(&raw).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
                     let level = data["backoffLevel"].as_u64().unwrap_or(0).min(15);
-                    let verdict = crate::routing::classify::classify(&provider, status, message, crate::routing::classify::now_ms());
+                    let mut verdict = crate::routing::classify::classify(&provider, status, message, crate::routing::classify::now_ms());
+                    if let Some(reset_ms) = reset_ms_override {
+                        verdict = crate::routing::classify::Verdict::Quota { reset_ms };
+                    }
+                    let uncapped_quota = reset_ms_override.is_some() || provider == "claude" || provider == "antigravity";
                     let seconds = if provider == "antigravity" && let Some(reset) = crate::services::antigravity_quota::reset_seconds(connection_id, model) { reset.max(2_u64.saturating_mul(1_u64 << level.min(14)).min(300)) } else if provider == "codex" && crate::routing::classify::is_codex_unsupported_model(message) { 1800 } else if message.to_ascii_lowercase().contains("request not allowed") { 5 } else { match verdict {
                         crate::routing::classify::Verdict::Backoff => {
                             let next = (level + 1).min(15);
@@ -1103,7 +1176,10 @@ impl ChatHooks for Hooks {
                             (2_u64.saturating_mul(1_u64 << (next - 1))).min(300)
                         }
                         crate::routing::classify::Verdict::Fixed(d) => d.as_secs(),
-                        crate::routing::classify::Verdict::Quota { reset_ms } => reset_ms.saturating_sub(crate::routing::classify::now_ms()).div_ceil(1000).min(1800),
+                        crate::routing::classify::Verdict::Quota { reset_ms } => {
+                            let s = reset_ms.saturating_sub(crate::routing::classify::now_ms()).div_ceil(1000).max(1);
+                            if uncapped_quota { s } else { s.min(1800) }
+                        }
                         _ => 30,
                     }};
                     let until: String = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('+%d seconds',?1))", [seconds as i64], |r| r.get(0))?;
@@ -2579,5 +2655,27 @@ mod tests {
         sorted.sort();
         assert_eq!(sorted, ranked);
         assert_eq!(apply_exploration(ranked.clone(), 0.0, "x"), ranked);
+    }
+
+    #[tokio::test]
+    async fn v1_models_systemone_filter_and_capabilities() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&db).unwrap();
+        db.execute(
+            "INSERT INTO providerConnections(id,provider,authType,priority,isActive,data,createdAt,updatedAt) VALUES('ocg','opencode-go','apikey',1,1,'{}','now','now')",
+            [],
+        )
+        .unwrap();
+        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let default_list = build_models_list(&state, None).await;
+        let default_items = default_list["data"].as_array().unwrap();
+        assert!(!default_items.iter().any(|m| m["id"] == "ocg/jev-1.14"));
+        let glm = default_items.iter().find(|m| m["id"] == "ocg/glm-5.3").unwrap();
+        assert_eq!(glm["context_length"], 1_000_000);
+        assert_eq!(glm["capabilities"]["thinkingFormat"], "zai");
+
+        let sys_list = build_models_list_filtered(&state, None, Some("systemone")).await;
+        let sys_items = sys_list["data"].as_array().unwrap();
+        assert!(sys_items.iter().any(|m| m["id"] == "ocg/jev-1.14" && m["kind"] == "systemone"));
     }
 }

@@ -37,6 +37,7 @@ pub struct ChatCoreHooks {
 /// Canonical token counts (cache and reasoning kept) from a raw upstream body. `None` when absent.
 pub fn usage_counts_from_body(body: &Value) -> Option<crate::services::pricing::TokenCounts> {
     let u = body.get("usage").filter(|v| v.is_object())
+        .or_else(|| body.pointer("/message/usage").filter(|v| v.is_object()))
         .or_else(|| body.pointer("/response/usage").filter(|v| v.is_object()))
         .or_else(|| body.get("usageMetadata"))?;
     let c = crate::services::pricing::canonicalize_usage(u);
@@ -709,6 +710,22 @@ async fn read_body_bytes(body: ExecutorBody) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Merge usage snapshots across SSE events (`message_start` input/cache + `message_delta` output).
+fn merge_token_counts(
+    prev: crate::services::pricing::TokenCounts,
+    next: crate::services::pricing::TokenCounts,
+) -> crate::services::pricing::TokenCounts {
+    crate::services::pricing::TokenCounts {
+        prompt_tokens: if next.prompt_tokens > 0 { next.prompt_tokens } else { prev.prompt_tokens },
+        completion_tokens: if next.completion_tokens > 0 { next.completion_tokens } else { prev.completion_tokens },
+        cached_tokens: if next.cached_tokens > 0 { next.cached_tokens } else { prev.cached_tokens },
+        cache_creation_tokens: if next.cache_creation_tokens > 0 { next.cache_creation_tokens } else { prev.cache_creation_tokens },
+        cache_creation_1h_tokens: if next.cache_creation_1h_tokens > 0 { next.cache_creation_1h_tokens } else { prev.cache_creation_1h_tokens },
+        reasoning_tokens: if next.reasoning_tokens > 0 { next.reasoning_tokens } else { prev.reasoning_tokens },
+        reasoning_included_in_output: next.reasoning_included_in_output || prev.reasoning_included_in_output,
+    }
+}
+
 /// Forwards upstream chunks unchanged and reports the last usage found in the SSE JSON lines
 /// once the stream ends. Lines are reassembled across chunk boundaries.
 fn tap_usage(
@@ -723,7 +740,10 @@ fn tap_usage(
             if let Some(SseLine::Json(v)) = parse_sse_line(&String::from_utf8_lossy(line))
                 && let Some(found) = usage_counts_from_body(&v)
             {
-                *usage = Some(found);
+                *usage = Some(match usage.take() {
+                    Some(prev) => merge_token_counts(prev, found),
+                    None => found,
+                });
             }
         };
         while let Some(chunk) = upstream.recv().await {
@@ -1076,7 +1096,15 @@ pub async fn handle_chat_core(
         crate::services::client_detector::is_native_passthrough(client, &options.provider)
     });
     let mut translated_body = if passthrough {
-        options.body.clone()
+        let mut body = options.body.clone();
+        if target_format == FORMAT_CLAUDE {
+            crate::translator::claude::normalize_claude_passthrough(
+                &mut body,
+                &upstream_model,
+                &options.provider,
+            );
+        }
+        body
     } else { translate_request(
         &source_format,
         &target_format,
@@ -1105,15 +1133,6 @@ pub async fn handle_chat_core(
         &options.provider,
         options.credentials.access_token.as_deref().filter(|s| !s.is_empty()).or(options.credentials.api_key.as_deref()),
     );
-    if options.provider == "claude"
-        && !passthrough
-        && let Some(token) = options.credentials.access_token.as_deref()
-        && crate::services::claude_cloak::is_oauth_token(token)
-    {
-        let seed = translated_body["messages"].as_array().and_then(|m| m.first()).map(Value::to_string).unwrap_or_default();
-        let session = crate::services::claude_cloak::session_seed(&seed);
-        crate::services::claude_cloak::apply_cloaking(&mut translated_body, token, &session);
-    }
     strip_continuity_fields(&mut translated_body);
     if let Some(tools) = translated_body.get_mut("tools").and_then(Value::as_array_mut) {
         let (deduped, _) = crate::services::tool_deduper::dedupe_tools(
@@ -1519,8 +1538,18 @@ mod header_tests {
                 prompt_injections: vec![json!({"mode":"chat","turns":[{"role":"user","content":"example question"},{"role":"assistant","content":"example answer"}]})],
             };
             let _ = handle_chat_core(options, &capture, &ChatCoreHooks::default()).await;
-            let body = capture.0.lock().unwrap().clone().unwrap();
+            let mut body = capture.0.lock().unwrap().clone().unwrap();
             if provider == "claude" {
+                crate::services::claude_cloak::finalize_claude_request(
+                    &mut body,
+                    "claude",
+                    "claude",
+                    Some("sk-ant-oat-synthetic"),
+                    None,
+                    None,
+                    &Default::default(),
+                    None,
+                );
                 let system = body["system"].as_array().unwrap();
                 assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
                 assert_eq!(system[1]["text"], caveman);
@@ -1562,6 +1591,31 @@ mod header_tests {
         assert!(res.headers().get("transfer-encoding").is_none());
         assert!(res.headers().get("connection").is_none());
         assert_eq!(res.headers().get("x-request-id").unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn tap_usage_merges_message_start_and_message_delta() {
+        let (tx, rx) = mpsc::channel(8);
+        let seen = Arc::new(tokio::sync::Mutex::new(None));
+        let seen_hook = Arc::clone(&seen);
+        let hook: UsageHook = Arc::new(move |counts| {
+            let s = Arc::clone(&seen_hook);
+            Box::pin(async move {
+                *s.lock().await = Some(counts);
+            })
+        });
+        let mut out = tap_usage(rx, hook);
+        tx.send(Ok(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":20,\"cache_creation\":{\"ephemeral_1h_input_tokens\":5},\"output_tokens\":0}}}\n\n".to_vec())).await.unwrap();
+        tx.send(Ok(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":35}}\n\n".to_vec())).await.unwrap();
+        drop(tx);
+        while out.recv().await.is_some() {}
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let counts = seen.lock().await.unwrap();
+        assert_eq!(counts.prompt_tokens, 160);
+        assert_eq!(counts.cached_tokens, 40);
+        assert_eq!(counts.cache_creation_tokens, 20);
+        assert_eq!(counts.cache_creation_1h_tokens, 5);
+        assert_eq!(counts.completion_tokens, 35);
     }
 
     // Synthetic Responses SSE shaped like a forced-stream codex upstream. No real ids or tokens.

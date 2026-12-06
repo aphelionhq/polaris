@@ -690,6 +690,84 @@ fn caches_tools_and_history_like_upstream() {
     assert!(markers <= 4, "{markers}");
 }
 
+pub fn should_use_mid_conversation_system(body: &Value, model: &str) -> bool {
+    let has_system = match body.get("system") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        _ => false,
+    };
+    let has_tools = body.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(first_system) = messages.iter().position(|m| m["role"].as_str() == Some("system")) else {
+        return false;
+    };
+    let has_user_before = first_system > 0
+        && messages[..first_system]
+            .iter()
+            .any(|m| m["role"].as_str() == Some("user"));
+    let lower = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let supports_mid = lower.starts_with("claude-opus")
+        || lower.starts_with("claude-fable")
+        || lower.starts_with("claude-sonnet-5-5")
+        || lower.starts_with("claude-haiku-5-5");
+    has_system && has_tools && has_user_before && supports_mid
+}
+
+/// Normalize passthrough Claude request bodies: fold mid-conversation `role: "system"` turns into
+/// neighbouring user turns unless `provider == "claude"` and the model supports mid-conversation system.
+pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &str) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let keep_system_role = provider == "claude" && should_use_mid_conversation_system(&Value::Object(obj.clone()), model);
+    if keep_system_role {
+        return;
+    }
+    let Some(raw_msgs) = obj.get("messages").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    if !raw_msgs.iter().any(|m| m["role"].as_str() == Some("system")) {
+        return;
+    }
+    let mut folded: Vec<Value> = Vec::with_capacity(raw_msgs.len());
+    for msg in raw_msgs {
+        if msg["role"].as_str() != Some("system") {
+            folded.push(msg);
+            continue;
+        }
+        let text = match msg.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.as_str().or_else(|| p["text"].as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let block = json!({ "type": "text", "text": text });
+        if let Some(prev) = folded.last_mut()
+            && prev["role"].as_str() == Some("user")
+            && let Some(prev_obj) = prev.as_object_mut()
+        {
+            let mut next_content = match prev_obj.get("content") {
+                Some(Value::String(s)) => vec![json!({ "type": "text", "text": s })],
+                Some(Value::Array(a)) => a.clone(),
+                _ => Vec::new(),
+            };
+            next_content.push(block);
+            prev_obj.insert("content".into(), Value::Array(next_content));
+        } else {
+            folded.push(json!({ "role": "user", "content": [block] }));
+        }
+    }
+    obj.insert("messages".into(), Value::Array(folded));
+}
+
 pub fn openai_to_claude_request(
     model: &str,
     body: &Value,
@@ -838,6 +916,7 @@ pub fn claude_to_openai_response(chunk: Option<&Value>, state: &mut TranslateSta
                         index,
                         ClaudeBlockState {
                             tool_call_index: None,
+                            ..Default::default()
                         },
                     );
                     let initial = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
@@ -860,6 +939,7 @@ pub fn claude_to_openai_response(chunk: Option<&Value>, state: &mut TranslateSta
                         index,
                         ClaudeBlockState {
                             tool_call_index: None,
+                            ..Default::default()
                         },
                     );
                     let initial = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -878,13 +958,15 @@ pub fn claude_to_openai_response(chunk: Option<&Value>, state: &mut TranslateSta
                     let tc_idx = state.tool_call_index;
                     state.tool_call_index += 1;
                     state.has_tool_calls = true;
+                    let tc_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     state.claude_blocks.insert(
                         index,
                         ClaudeBlockState {
                             tool_call_index: Some(tc_idx),
+                            tool_call_id: Some(tc_id.to_string()),
+                            arguments_seen: false,
                         },
                     );
-                    let tc_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let tc_name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let with_role = if !state.started {
                         state.started = true;
@@ -963,11 +1045,14 @@ pub fn claude_to_openai_response(chunk: Option<&Value>, state: &mut TranslateSta
                         .get("partial_json")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let tc_idx = state
-                        .claude_blocks
-                        .get(&index)
-                        .and_then(|b| b.tool_call_index)
-                        .unwrap_or(0);
+                    let tc_idx = if let Some(b) = state.claude_blocks.get_mut(&index) {
+                        if !partial.is_empty() {
+                            b.arguments_seen = true;
+                        }
+                        b.tool_call_index.unwrap_or(0)
+                    } else {
+                        0
+                    };
                     vec![build_chunk(
                         &id,
                         &model,
@@ -984,6 +1069,40 @@ pub fn claude_to_openai_response(chunk: Option<&Value>, state: &mut TranslateSta
                 }
                 _ => vec![],
             }
+        }
+
+        claude_event::CONTENT_BLOCK_STOP => {
+            let index = chunk.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let created = state.created.unwrap_or(0);
+            let id = state
+                .message_id
+                .clone()
+                .unwrap_or_else(|| format!("chatcmpl-{created}"));
+            let model = state
+                .model
+                .clone()
+                .unwrap_or_else(|| defaults::MODEL_FALLBACK.to_string());
+            if let Some(blk) = state.claude_blocks.get_mut(&index)
+                && let Some(tc_idx) = blk.tool_call_index
+                && !blk.arguments_seen
+            {
+                blk.arguments_seen = true;
+                return vec![build_chunk(
+                    &id,
+                    &model,
+                    created,
+                    json!({
+                        "tool_calls": [{
+                            "index": tc_idx,
+                            "id": blk.tool_call_id.clone().unwrap_or_default(),
+                            "function": { "arguments": "{}" }
+                        }]
+                    }),
+                    None,
+                    None,
+                )];
+            }
+            vec![]
         }
 
         claude_event::MESSAGE_DELTA => {
@@ -1369,5 +1488,45 @@ mod delayed_usage_tests {
         assert_eq!(tail[0]["usage"]["input_tokens"], 20);
         assert_eq!(tail[0]["usage"]["cache_read_input_tokens"], 80);
         assert_eq!(tail[1]["type"], "message_stop");
+    }
+
+    #[test]
+    fn empty_input_claude_tool_call_closes_with_empty_json_object() {
+        let mut state = TranslateState::default();
+        let _ = claude_to_openai_response(
+            Some(&json!({"type":"message_start","message":{"id":"m1","model":"claude-sonnet-5"}})),
+            &mut state,
+        );
+        let start = claude_to_openai_response(
+            Some(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"get_status","input":{}}})),
+            &mut state,
+        );
+        assert_eq!(start[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "get_status");
+        let stop = claude_to_openai_response(
+            Some(&json!({"type":"content_block_stop","index":0})),
+            &mut state,
+        );
+        assert_eq!(stop[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn mid_conversation_system_kept_only_for_eligible_claude_models() {
+        let base = json!({
+            "system": "top",
+            "tools": [{"name": "Read"}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "remember"}
+            ]
+        });
+        let mut kept = base.clone();
+        normalize_claude_passthrough(&mut kept, "claude-opus-5-5", "claude");
+        assert_eq!(kept["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(kept["messages"][1]["role"], "system");
+
+        let mut folded_prov = base.clone();
+        normalize_claude_passthrough(&mut folded_prov, "claude-opus-5-5", "bedrock");
+        assert_eq!(folded_prov["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(folded_prov["messages"][0]["role"], "user");
     }
 }

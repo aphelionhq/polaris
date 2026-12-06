@@ -208,7 +208,7 @@ pub fn usage_record(conn: &Connection, r: &UsageRow, tokens: &crate::services::p
     let mut meta_obj = if r.meta.is_object() { r.meta.clone() } else { serde_json::json!({}) };
     meta_obj["latencyMs"] = serde_json::json!(r.latency_ms);
     let meta = meta_obj.to_string();
-    let tokens_json = serde_json::json!({ "prompt_tokens": tokens.prompt_tokens, "completion_tokens": tokens.completion_tokens, "cached_tokens": tokens.cached_tokens, "cache_creation_input_tokens": tokens.cache_creation_tokens, "reasoning_tokens": tokens.reasoning_tokens, "reasoning_included_in_output": tokens.reasoning_included_in_output }).to_string();
+    let tokens_json = serde_json::json!({ "prompt_tokens": tokens.prompt_tokens, "completion_tokens": tokens.completion_tokens, "cached_tokens": tokens.cached_tokens, "cache_creation_input_tokens": tokens.cache_creation_tokens, "cache_creation_1h_input_tokens": tokens.cache_creation_1h_tokens, "reasoning_tokens": tokens.reasoning_tokens, "reasoning_included_in_output": tokens.reasoning_included_in_output }).to_string();
     tx.execute(
         "INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, requestId)
          VALUES(COALESCE(?1, strftime('%Y-%m-%dT%H:%M:%fZ','now')), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",

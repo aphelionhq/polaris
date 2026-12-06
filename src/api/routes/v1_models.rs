@@ -21,6 +21,7 @@ fn kinds_for_slug(slug: &str) -> Option<&'static [&'static str]> {
         "embedding" => &["embedding"],
         "image-to-text" => &["imageToText"],
         "web" => &["webSearch", "webFetch"],
+        "systemone" => &["systemone"],
         _ => return None,
     })
 }

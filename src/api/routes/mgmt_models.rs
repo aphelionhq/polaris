@@ -534,29 +534,34 @@ fn read_kv_map(db: &rusqlite::Connection, scope: &str) -> rusqlite::Result<Map<S
     Ok(map)
 }
 
-fn model_caps(m: &crate::providers::Model) -> Value {
+fn model_caps(provider: &str, m: &crate::providers::Model) -> Value {
+    let resolved = crate::services::capabilities::get_capabilities_for_model(
+        Some(provider),
+        &m.id,
+        Some(provider),
+    );
     let meta = &m.metadata;
     let caps = meta.get("capabilities").and_then(Value::as_object);
-    let bool_cap = |k: &str| -> bool {
+    let bool_cap = |k: &str, default: bool| -> bool {
         meta.get(k)
             .and_then(Value::as_bool)
             .or_else(|| caps.and_then(|c| c.get(k)).and_then(Value::as_bool))
-            .unwrap_or(false)
+            .unwrap_or(default)
     };
-    let num_cap = |k1: &str, k2: &str| -> Value {
+    let num_cap = |k1: &str, k2: &str, default: u64| -> Value {
         meta.get(k1)
             .or_else(|| meta.get(k2))
             .or_else(|| caps.and_then(|c| c.get(k1).or_else(|| c.get(k2))))
             .and_then(Value::as_u64)
             .map(|n| json!(n))
-            .unwrap_or(Value::Null)
+            .unwrap_or_else(|| json!(default))
     };
     json!({
-        "vision": bool_cap("vision"),
-        "search": bool_cap("search"),
-        "reasoning": bool_cap("reasoning"),
-        "contextWindow": num_cap("contextWindow", "contextLength"),
-        "maxOutput": num_cap("maxOutput", "maxTokens"),
+        "vision": bool_cap("vision", resolved.vision),
+        "search": bool_cap("search", resolved.search),
+        "reasoning": bool_cap("reasoning", resolved.reasoning),
+        "contextWindow": num_cap("contextWindow", "contextLength", resolved.context_window),
+        "maxOutput": num_cap("maxOutput", "maxTokens", resolved.max_output),
     })
 }
 
@@ -604,7 +609,7 @@ async fn models_list(State(s): State<AppState>) -> Response {
                 "fullModel": full_model,
                 "routedModel": routed_model,
                 "alias": alias,
-                "caps": model_caps(m),
+                "caps": model_caps(&p.id, m),
             }));
         }
     }
@@ -1013,6 +1018,8 @@ struct CatalogSyncState {
     last_error: Option<String>,
     models: usize,
     providers: usize,
+    etag: Option<String>,
+    file_version: Option<u64>,
 }
 
 fn catalog_sync_state() -> &'static Mutex<CatalogSyncState> {
@@ -1066,42 +1073,105 @@ pub(crate) fn start_catalog_sync() {
 async fn sync_catalog() -> Result<Value, String> {
     let url = std::env::var("CATALOG_SYNC_URL")
         .unwrap_or_else(|_| "https://models.dev/api.json".to_string());
-    fetch_catalog(&url).await
+    let path = crate::services::catalog_override::catalog_file();
+    fetch_catalog_to(&url, &path).await
 }
 
-async fn fetch_catalog(url: &str) -> Result<Value, String> {
-    // ponytail: only sync status; persist capability overrides before using this data for routing.
-    {
+fn collect_static_catalog_entries() -> Vec<crate::services::catalog_override::StaticCatalogEntry> {
+    let mut entries = Vec::new();
+    for p in crate::providers::all() {
+        for m in &p.models {
+            let caps = crate::services::capabilities::get_static_capabilities_for_model(Some(&p.id), &m.id);
+            entries.push(crate::services::catalog_override::StaticCatalogEntry {
+                provider: p.id.clone(),
+                model: m.id.clone(),
+                has_context_length: m.metadata.contains_key("contextLength"),
+                context_window: caps.context_window,
+                max_output: caps.max_output,
+            });
+        }
+    }
+    entries
+}
+
+enum CatalogFetchOutcome {
+    NotModified,
+    Updated { bytes: Vec<u8>, etag: Option<String> },
+}
+
+async fn fetch_catalog_to(url: &str, catalog_path: &std::path::Path) -> Result<Value, String> {
+    use crate::services::catalog_override::{
+        CATALOG_VERSION, build_catalog_v3, invalidate_catalog, read_etag_and_version, write_atomic,
+    };
+
+    let (prev_etag, prev_version) = {
         let mut st = catalog_sync_state().lock().unwrap();
         if st.syncing {
             return Err("sync in progress".into());
         }
         st.syncing = true;
-    }
+        if st.etag.is_none() || st.file_version.is_none() {
+            let (disk_etag, disk_ver) = read_etag_and_version(catalog_path);
+            if st.etag.is_none() {
+                st.etag = disk_etag;
+            }
+            if st.file_version.is_none() {
+                st.file_version = disk_ver;
+            }
+        }
+        (st.etag.clone(), st.file_version)
+    };
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) { catalog_sync_state().lock().unwrap().syncing = false; }
     }
     let _reset = Reset;
     let client = reqwest::Client::builder()
-    .timeout(std::time::Duration::from_secs(60))
-    .build().map_err(|_| "Catalog HTTP client initialization failed")?;
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|_| "Catalog HTTP client initialization failed")?;
     let payload = async {
         const MAX_BYTES: usize = 16 * 1024 * 1024;
-        let mut response = client.get(url).send().await.map_err(|_| "Catalog fetch failed".to_string())?;
+        let mut req = client.get(url).header("accept", "application/json");
+        if prev_version == Some(CATALOG_VERSION)
+            && let Some(etag) = prev_etag.as_deref()
+        {
+            req = req.header("if-none-match", etag);
+        }
+        let mut response = req.send().await.map_err(|_| "Catalog fetch failed".to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(CatalogFetchOutcome::NotModified);
+        }
         if !response.status().is_success() {
             return Err(format!("Catalog fetch failed ({})", response.status().as_u16()));
         }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| "Catalog read failed".to_string())? {
             if chunk.len() > MAX_BYTES - bytes.len() { return Err("Catalog exceeds size limit".into()); }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(CatalogFetchOutcome::Updated { bytes, etag })
     }.await;
-    let mut st = catalog_sync_state().lock().unwrap();
     match payload {
-        Ok(bytes) => {
+        Ok(CatalogFetchOutcome::NotModified) => {
+            let mut st = catalog_sync_state().lock().unwrap();
+            let now = format!(
+                "{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            st.last_synced_at = Some(now.clone());
+            st.last_error = None;
+            Ok(json!({ "status": "unchanged", "syncedAt": now, "models": st.models, "providers": st.providers }))
+        }
+        Ok(CatalogFetchOutcome::Updated { bytes, etag }) => {
             if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(obj) = parsed.as_object()
             {
@@ -1111,23 +1181,38 @@ async fn fetch_catalog(url: &str) -> Result<Value, String> {
                     .filter_map(|p| p.get("models").and_then(Value::as_object))
                     .map(Map::len)
                     .sum();
-                let now = format!(
-                    "{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                );
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let now = (now_ms / 1000).to_string();
+                let built = build_catalog_v3(&parsed, &collect_static_catalog_entries());
+                let serialized = json!({
+                    "v": CATALOG_VERSION,
+                    "etag": etag,
+                    "syncedAt": now_ms,
+                    "models": built["models"],
+                    "providers": built["providers"],
+                    "prices": built["prices"],
+                })
+                .to_string();
+                write_atomic(catalog_path, &serialized)?;
+                invalidate_catalog();
+                let mut st = catalog_sync_state().lock().unwrap();
                 st.last_synced_at = Some(now.clone());
                 st.last_error = None;
                 st.models = models;
                 st.providers = providers;
+                st.etag = etag;
+                st.file_version = Some(CATALOG_VERSION);
                 return Ok(json!({ "syncedAt": now, "models": models, "providers": providers }));
             }
+            let mut st = catalog_sync_state().lock().unwrap();
             st.last_error = Some("Invalid catalog payload".to_string());
             Err("Invalid catalog payload".into())
         }
         Err(msg) => {
+            let mut st = catalog_sync_state().lock().unwrap();
             st.last_error = Some(msg.clone());
             Err(msg)
         }
@@ -1137,20 +1222,23 @@ async fn fetch_catalog(url: &str) -> Result<Value, String> {
 #[cfg(test)]
 #[tokio::test]
 async fn catalog_refresh_preserves_last_success_on_error() {
+    let dir = std::env::temp_dir().join(format!("polaris_mgmt_cat_test_{}", std::process::id()));
+    let path = dir.join("model-catalog.json");
     let app = Router::new()
         .route("/ok", get(|| async { Json(json!({"demo":{"models":{"one":{},"two":{}}}})) }))
         .route("/bad", get(|| async { "not JSON" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let result = fetch_catalog(&format!("{origin}/ok")).await.unwrap();
+    let result = fetch_catalog_to(&format!("{origin}/ok"), &path).await.unwrap();
     assert_eq!(result["models"], 2);
     assert_eq!(result["providers"], 1);
-    assert!(fetch_catalog(&format!("{origin}/bad")).await.is_err());
+    assert!(fetch_catalog_to(&format!("{origin}/bad"), &path).await.is_err());
     let state = catalog_sync_state().lock().unwrap();
     assert!(!state.syncing);
     assert_eq!(state.last_error.as_deref(), Some("Invalid catalog payload"));
     assert_eq!(state.models, 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn classify_test_stage(status: Option<u16>, error: Option<&str>) -> &'static str {
