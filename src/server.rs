@@ -2272,6 +2272,8 @@ mod tests {
         let address = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let (app, db) = e2e_router(&address).await;
+        // Isolate from other e2e tests that share 'c1' in the global cooldown table.
+        sqlx::query("UPDATE providerConnections SET id = 'c1-error-webhook' WHERE id = 'c1'").execute(&db).await.unwrap();
         crate::db::kv_set(&db, "notify", "config", &json!({"webhook":{"enabled":true,"url":url},"webhookEvents":{"error":true}}).to_string()).await.unwrap();
         let response = app.oneshot(Request::post("/v1/chat/completions").header("authorization", "Bearer sk-test-key").header("content-type", "application/json").body(Body::from(json!({"model":"openai/gpt-test","messages":[{"role":"user","content":"hi"}]}).to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(), 502);
