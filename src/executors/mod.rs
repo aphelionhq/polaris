@@ -51,13 +51,17 @@ pub struct ExecutorRequest {
     /// Overrides the registry endpoint. For Gemini this is the models endpoint.
     pub base_url: Option<String>,
     pub provider_specific_data: Option<Value>,
+    pub connection_id: Option<String>,
+    pub refresh_token: Option<String>,
+    pub raw_headers: std::collections::HashMap<String, String>,
 }
 
-fn retry_policy(status: u16) -> (usize, std::time::Duration) {
-    match status {
-        502 => (3, std::time::Duration::from_secs(3)),
-        503 => (3, std::time::Duration::from_secs(2)),
-        504 => (2, std::time::Duration::from_secs(3)),
+fn retry_policy(provider: &str, status: u16) -> (usize, std::time::Duration) {
+    match (provider, status) {
+        ("claude", 502) => (1, std::time::Duration::ZERO),
+        (_, 502) => (3, std::time::Duration::from_secs(3)),
+        (_, 503) => (3, std::time::Duration::from_secs(2)),
+        (_, 504) => (2, std::time::Duration::from_secs(3)),
         _ => (0, std::time::Duration::ZERO),
     }
 }
@@ -93,21 +97,64 @@ async fn compat_node(client: &reqwest::Client, request: &ExecutorRequest) -> any
     if !matches!(url.scheme(), "http" | "https") {
         bail!("upstream URL must use HTTP or HTTPS");
     }
+    let mut body = request.body.clone();
+    crate::translator::param_support::strip_unsupported_params(&request.provider, &request.model, &mut body);
+    let token = request
+        .access_token
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(request.api_key.as_deref());
+    let base_url = request
+        .base_url
+        .as_deref()
+        .or_else(|| request.provider_specific_data.as_ref().and_then(|v| v.get("baseUrl")).and_then(Value::as_str));
+    if request.provider.starts_with("anthropic-compatible-") {
+        if crate::services::claude_cloak::needs_claude_identity(&request.provider, "claude", token, base_url)
+            && base_url.is_none_or(crate::services::claude_cloak::is_official_anthropic_base)
+            && let Some(cid) = request.connection_id.as_deref()
+        {
+            crate::services::claude_cloak::ensure_claude_account_identity(client, cid, token).await;
+        }
+        crate::services::claude_cloak::finalize_claude_request(
+            &mut body,
+            &request.provider,
+            "claude",
+            token,
+            request.connection_id.as_deref(),
+            request.refresh_token.as_deref(),
+            &request.raw_headers,
+            base_url,
+        );
+    }
     let mut builder = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&request.body)?);
+        .body(serde_json::to_vec(&body)?);
+    let mut has_accept = false;
     if request.provider.starts_with("anthropic-compatible-") {
         builder = builder.header("anthropic-version", "2023-06-01");
         if let Some(key) = request.api_key.as_deref() {
             builder = builder.header("x-api-key", key);
-        } else if let Some(token) = request.access_token.as_deref() {
-            builder = builder.bearer_auth(token);
+        } else if let Some(tok) = request.access_token.as_deref() {
+            builder = builder.bearer_auth(tok);
         }
-    } else if let Some(token) = request.api_key.as_deref().or(request.access_token.as_deref()) {
-        builder = builder.bearer_auth(token);
+        for (name, value) in crate::services::claude_cloak::claude_request_headers(
+            &request.provider,
+            &request.model,
+            &body,
+            token.is_some_and(crate::services::claude_cloak::is_oauth_token),
+            &request.raw_headers,
+            base_url,
+        ) {
+            if name == "accept" {
+                has_accept = true;
+            }
+            builder = builder.header(&name, value);
+        }
+    } else if let Some(tok) = request.api_key.as_deref().or(request.access_token.as_deref()) {
+        builder = builder.bearer_auth(tok);
     }
-    if request.stream {
+    if request.stream && !has_accept {
         builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
     }
     send_request(client, builder.build()?, request.provider_specific_data.as_ref()).await
@@ -479,8 +526,59 @@ pub async fn execute(
             builder = builder.header(name, value);
         }
     }
+    crate::translator::param_support::strip_unsupported_params(&provider.id, &request.model, &mut request.body);
+    let claude_token = request
+        .access_token
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(request.api_key.as_deref());
+    if format == "claude"
+        && crate::services::claude_cloak::needs_claude_identity(
+            &provider.id,
+            format,
+            claude_token,
+            request.base_url.as_deref(),
+        )
+        && request
+            .base_url
+            .as_deref()
+            .is_none_or(crate::services::claude_cloak::is_official_anthropic_base)
+        && let Some(cid) = request.connection_id.as_deref()
+    {
+        crate::services::claude_cloak::ensure_claude_account_identity(client, cid, claude_token).await;
+    }
+    crate::services::claude_cloak::finalize_claude_request(
+        &mut request.body,
+        &provider.id,
+        format,
+        claude_token,
+        request.connection_id.as_deref(),
+        request.refresh_token.as_deref(),
+        &request.raw_headers,
+        request.base_url.as_deref(),
+    );
+    let mut claude_has_accept = false;
+    if provider.id == "claude"
+        || (provider.id.starts_with("anthropic-compatible-") && request.model.starts_with("claude-"))
+    {
+        for (name, value) in crate::services::claude_cloak::claude_request_headers(
+            &provider.id,
+            &request.model,
+            &request.body,
+            claude_token.is_some_and(crate::services::claude_cloak::is_oauth_token),
+            &request.raw_headers,
+            request.base_url.as_deref(),
+        ) {
+            if name == "accept" {
+                claude_has_accept = true;
+            }
+            builder = builder.header(&name, value);
+        }
+    }
     // antigravity.js overrides buildHeaders without an Accept header (wire capture: */*).
-    if (request.stream && provider.id != "antigravity") || matches!(provider.id.as_str(), "codex" | "codebuddy-cn" | "codebuddy-intl") {
+    if (request.stream && provider.id != "antigravity" && !claude_has_accept)
+        || matches!(provider.id.as_str(), "codex" | "codebuddy-cn" | "codebuddy-intl")
+    {
         builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
     }
     if provider.id == "azure" {
@@ -512,17 +610,13 @@ pub async fn execute(
         // Upstream claude registry: OAuth tokens ride the Claude CLI fingerprint.
         if provider.id == "claude" && request.access_token.as_deref().is_some_and(crate::services::claude_cloak::is_oauth_token) {
             builder = builder
-                .header("anthropic-beta", crate::services::claude_cloak::selected_beta(&request.model, &request.body))
                 .header("user-agent", crate::services::claude_cloak::cli_user_agent())
                 .header("x-app", "cli")
-                .header("x-stainless-helper-method", "stream")
                 .header("x-stainless-retry-count", "0")
-                .header("x-stainless-runtime-version", "v24.14.0")
-                .header("x-stainless-package-version", "0.80.0")
+                .header("x-stainless-runtime-version", crate::services::claude_cloak::CLAUDE_STAINLESS_RUNTIME_VERSION)
+                .header("x-stainless-package-version", crate::services::claude_cloak::CLAUDE_STAINLESS_PACKAGE_VERSION)
                 .header("x-stainless-runtime", "node")
                 .header("x-stainless-lang", "js")
-                .header("x-stainless-arch", "arm64")
-                .header("x-stainless-os", "MacOS")
                 .header("x-stainless-timeout", "600")
                 .header("accept-language", "*")
                 .header("sec-fetch-mode", "cors")
@@ -547,16 +641,6 @@ pub async fn execute(
     {
         builder = builder.bearer_auth(token);
     }
-    if provider.id == "claude"
-        && let Some(token) = request.access_token.as_deref()
-        && crate::services::claude_cloak::is_oauth_token(token)
-        && !request.body["system"].as_array().and_then(|s| s.first()).and_then(|s| s["text"].as_str()).is_some_and(|s| s.starts_with("x-anthropic-billing-header:"))
-    {
-        // Session id: stable per conversation (first message hash), like upstream resolveSessionId.
-        let seed = request.body["messages"].as_array().and_then(|m| m.first()).map(Value::to_string).unwrap_or_default();
-        let session = crate::services::claude_cloak::session_seed(&seed);
-        crate::services::claude_cloak::apply_cloaking(&mut request.body, token, &session);
-    }
     if provider.id == "claude" && request.access_token.as_deref().is_some_and(crate::services::claude_cloak::is_oauth_token)
         && let Some(user_id) = request.body["metadata"]["user_id"].as_str()
         && let Ok(metadata) = serde_json::from_str::<Value>(user_id)
@@ -570,7 +654,7 @@ pub async fn execute(
         let cloned = outgoing.try_clone().context("upstream request cannot be retried")?;
         let result = send_request(client, cloned, request.provider_specific_data.as_ref()).await;
         let status = result.as_ref().map(|r| r.status().as_u16()).unwrap_or(502);
-        let (limit, delay) = retry_policy(status);
+        let (limit, delay) = retry_policy(&provider.id, status);
         if attempts >= limit || result.as_ref().is_err_and(|e| e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)) {
             break result?;
         }
@@ -933,8 +1017,24 @@ mod tests {
         let headers = &result["headers"];
         assert_eq!(headers["anthropic-version"], "2023-06-01");
         assert_eq!(headers["x-app"], "cli");
+        assert_eq!(headers["accept"], "application/json");
+        assert!(headers.get("x-stainless-helper-method").is_none());
         assert_eq!(headers["anthropic-dangerous-direct-browser-access"], "true");
-        for (key, value) in [("user-agent", "claude-cli/2.1.322 (external, sdk-cli)"), ("x-stainless-helper-method", "stream"), ("x-stainless-retry-count", "0"), ("x-stainless-runtime-version", "v24.14.0"), ("x-stainless-package-version", "0.80.0"), ("x-stainless-runtime", "node"), ("x-stainless-lang", "js"), ("x-stainless-arch", "arm64"), ("x-stainless-os", "MacOS"), ("x-stainless-timeout", "600"), ("accept-language", "*"), ("sec-fetch-mode", "cors")] { assert_eq!(headers[key], value, "{key}"); }
+        for (key, value) in [
+            ("user-agent", "claude-cli/2.1.337 (external, cli)"),
+            ("x-stainless-retry-count", "0"),
+            ("x-stainless-runtime-version", "v26.12.1"),
+            ("x-stainless-package-version", "0.128.0"),
+            ("x-stainless-runtime", "node"),
+            ("x-stainless-lang", "js"),
+            ("x-stainless-arch", crate::services::claude_cloak::stainless_arch()),
+            ("x-stainless-os", crate::services::claude_cloak::stainless_os()),
+            ("x-stainless-timeout", "600"),
+            ("accept-language", "*"),
+            ("sec-fetch-mode", "cors"),
+        ] {
+            assert_eq!(headers[key], value, "{key}");
+        }
         let metadata: Value = serde_json::from_str(result["body"]["metadata"]["user_id"].as_str().unwrap()).unwrap();
         assert_eq!(headers["x-claude-code-session-id"], metadata["session_id"]);
         assert_eq!(headers["anthropic-beta"], crate::services::claude_cloak::selected_beta("claude-haiku-5-5", &result["body"]));
@@ -1206,7 +1306,7 @@ mod tests {
         }).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        assert_eq!(retry_policy(429).0, 0);
+        assert_eq!(retry_policy("ollama-local", 429).0, 0);
         task.abort();
     }
 

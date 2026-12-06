@@ -50,17 +50,54 @@ pub fn reorder_by_capabilities(models: &mut [String], required: &[String], satis
     models.sort_by_key(|m| if satisfies(m, &all) { 0 } else if satisfies(m, &hard) { 1 } else { 2 });
 }
 
+fn canonical_provider(provider: &str) -> &str {
+    crate::providers::lookup(provider)
+        .map(|p| p.id.as_str())
+        .unwrap_or(provider)
+}
+
 fn model_metadata(provider: &str, model: &str) -> Option<&'static crate::providers::Model> {
     crate::providers::lookup(provider)?.models.iter().find(|m| m.id == model)
 }
+
 pub fn model_context_window(provider: &str, model: &str) -> Option<u64> {
-    model_metadata(provider, model)?.metadata.get("contextLength")?.as_u64()
+    if let Some(len) = model_metadata(provider, model)
+        .and_then(|m| m.metadata.get("contextLength"))
+        .and_then(Value::as_u64)
+    {
+        return Some(len);
+    }
+    let resolved = canonical_provider(provider);
+    Some(
+        crate::services::capabilities::get_capabilities_for_model(Some(resolved), model, Some(resolved))
+            .context_window,
+    )
 }
+
 pub fn model_satisfies(model: &str, required: &[&str]) -> bool {
-    let Some((provider, model)) = model.split_once('/') else { return false; };
-    let Some(model) = model_metadata(provider, model) else { return false; };
-    let caps = model.metadata.get("capabilities");
-    required.iter().all(|cap| caps.is_some_and(|c| c[*cap] == true || c.as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(cap)))))
+    let Some((provider, model_id)) = model.split_once('/') else {
+        return false;
+    };
+    let resolved = canonical_provider(provider);
+    if let Some(meta) = model_metadata(resolved, model_id)
+        && let Some(caps) = meta.metadata.get("capabilities")
+    {
+        let matched = required.iter().all(|cap| {
+            caps[*cap] == true
+                || caps
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(cap)))
+        });
+        if matched {
+            return true;
+        }
+    }
+    let caps = crate::services::capabilities::get_capabilities_for_model(
+        Some(resolved),
+        model_id,
+        Some(resolved),
+    );
+    required.iter().all(|cap| caps.has_capability(cap))
 }
 
 pub const DEFAULT_FALLBACK_MODEL: &str = "oc/mimo-v2.6-flash-free";

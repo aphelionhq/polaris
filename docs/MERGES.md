@@ -55,3 +55,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #51 | `PLS-051/perf-reduce-memory-footprint` | perf(runtime): use mimalloc and bound workers and sqlite cache | 2026-12-04 |
 | #52 | `PLS-052/chore-docker-orc-log-limits` | chore(docker): add compose, healthcheck, log limits, and orc | 2026-12-05 |
 | #53 | `PLS-053/feat-rtk-upstream-v0-5-128` | feat(rtk): add pytest/go-test filters, normalization, and read exemption | 2026-12-06 |
+| #54 | `PLS-054/feat-claude-pricing-capabilities-catalog` | feat(claude): port OAuth fingerprint, catalog v3, capabilities, and pricing updates | 2026-12-06 |

@@ -4,319 +4,343 @@
 // Tables are generated from the upstream module; regenerate, don't hand-edit.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongContextPrice {
+    pub threshold: i64,
+    pub input: f64,
+    pub output: f64,
+    pub cached: Option<f64>,
+    pub reasoning: Option<f64>,
+    pub cache_creation: Option<f64>,
+    pub cache_creation_1h: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Price {
     pub input: f64,
     pub output: f64,
     pub cached: Option<f64>,
     pub reasoning: Option<f64>,
     pub cache_creation: Option<f64>,
+    pub cache_creation_1h: Option<f64>,
+    pub long_context: Option<LongContextPrice>,
 }
 
 pub const FREE_MODEL_NAMESPACES: &[&str] = &["cline-free/"];
-pub const ZERO_PRICING: Price = Price { input: 0.0, output: 0.0, cached: Some(0.0), reasoning: Some(0.0), cache_creation: Some(0.0) };
+pub const ZERO_PRICING: Price = Price { input: 0.0, output: 0.0, cached: Some(0.0), reasoning: Some(0.0), cache_creation: Some(0.0), cache_creation_1h: None, long_context: None };
 
 pub static MODEL_PRICING: &[(&str, Price)] = &[
-    ("claude-opus-4-6", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-    ("claude-opus-4-5-20251101", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-    ("claude-sonnet-4-6", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-    ("claude-sonnet-4-5-20250929", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-    ("claude-haiku-4-5-20251001", Price { input: 1.0, output: 5.0, cached: Some(0.1), reasoning: Some(5.0), cache_creation: Some(1.25) }),
-    ("claude-sonnet-4-20250514", Price { input: 3.0, output: 15.0, cached: Some(1.5), reasoning: Some(15.0), cache_creation: Some(3.0) }),
-    ("claude-opus-4-20250514", Price { input: 15.0, output: 25.0, cached: Some(7.5), reasoning: Some(112.5), cache_creation: Some(15.0) }),
-    ("claude-3-5-sonnet-20241022", Price { input: 3.0, output: 15.0, cached: Some(1.5), reasoning: Some(15.0), cache_creation: Some(3.0) }),
-    ("claude-haiku-4.5", Price { input: 0.5, output: 2.5, cached: Some(0.05), reasoning: Some(3.75), cache_creation: Some(0.5) }),
-    ("claude-opus-4.1", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0) }),
-    ("claude-opus-4.5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0) }),
-    ("claude-opus-4.6", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0) }),
-    ("claude-sonnet-4", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(22.5), cache_creation: Some(3.0) }),
-    ("claude-sonnet-4.5", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(22.5), cache_creation: Some(3.0) }),
-    ("claude-sonnet-4.6", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(22.5), cache_creation: Some(3.0) }),
-    ("claude-opus-4-5-thinking", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0) }),
-    ("claude-opus-4-6-thinking", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0) }),
-    ("claude-opus-5-5-thinking", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0) }),
-    ("claude-opus-5-5", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0) }),
-    ("claude-opus-5-5-high", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0) }),
-    ("claude-opus-5-5-medium", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0) }),
-    ("claude-opus-5-5-low", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0) }),
-    ("claude-fable-5", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5) }),
-    ("claude-sonnet-5-5", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("claude-sonnet-5-5-thinking", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("claude-sonnet-5-5-high", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("claude-sonnet-5-5-medium", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("claude-sonnet-5-5-low", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("claude-sonnet-5", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("gpt-3.5-turbo", Price { input: 0.5, output: 1.5, cached: Some(0.25), reasoning: Some(2.25), cache_creation: Some(0.5) }),
-    ("gpt-4", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-4-turbo", Price { input: 10.0, output: 30.0, cached: Some(5.0), reasoning: Some(45.0), cache_creation: Some(10.0) }),
-    ("gpt-4o", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-4o-mini", Price { input: 0.15, output: 0.6, cached: Some(0.075), reasoning: Some(0.9), cache_creation: Some(0.15) }),
-    ("gpt-4.1", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-5", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-5-mini", Price { input: 0.25, output: 2.0, cached: Some(0.125), reasoning: Some(2.0), cache_creation: Some(0.25) }),
-    ("gpt-5-codex", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-5.1", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-5.1-codex", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-5.1-codex-mini", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5) }),
-    ("gpt-5.1-codex-mini-high", Price { input: 2.0, output: 8.0, cached: Some(1.0), reasoning: Some(12.0), cache_creation: Some(2.0) }),
-    ("gpt-5.1-codex-max", Price { input: 8.0, output: 32.0, cached: Some(4.0), reasoning: Some(48.0), cache_creation: Some(8.0) }),
-    ("gpt-5.2", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("gpt-5.2-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("gpt-5.3-codex-spark", Price { input: 3.0, output: 12.0, cached: Some(0.3), reasoning: Some(12.0), cache_creation: Some(3.0) }),
-    ("gpt-5.6", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-5.6-luna", Price { input: 1.0, output: 6.0, cached: Some(0.1), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("gpt-5.6-terra", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-5.6-sol", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: Some(5.0) }),
-    ("gpt-6-astra", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5) }),
-    ("gpt-6.1-sol", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("gpt-6.1-terra", Price { input: 1.0, output: 5.0, cached: Some(0.05), reasoning: Some(5.0), cache_creation: Some(1.25) }),
-    ("gpt-6-sol", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5) }),
-    ("gpt-6-luna", Price { input: 0.1, output: 0.5, cached: Some(0.01), reasoning: Some(0.5), cache_creation: Some(0.125) }),
-    ("o1", Price { input: 15.0, output: 60.0, cached: Some(7.5), reasoning: Some(90.0), cache_creation: Some(15.0) }),
-    ("o1-mini", Price { input: 3.0, output: 12.0, cached: Some(1.5), reasoning: Some(18.0), cache_creation: Some(3.0) }),
-    ("gemini-3.8-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.8-flash-high", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.8-flash-medium", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.8-flash-low", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.7-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.7-flash-high", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.7-flash-medium", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.7-flash-low", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.6-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.6-flash-high", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.6-flash-medium", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.6-flash-low", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875) }),
-    ("gemini-3.5-flash-lite", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.375) }),
-    ("gemini-3.5-flash-high", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-3-flash-preview", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-3-pro-preview", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0) }),
-    ("gemini-3.1-pro-low", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0) }),
-    ("gemini-3.1-pro-high", Price { input: 4.0, output: 18.0, cached: Some(0.5), reasoning: Some(27.0), cache_creation: Some(4.0) }),
-    ("gemini-pro-agent", Price { input: 4.0, output: 18.0, cached: Some(0.5), reasoning: Some(27.0), cache_creation: Some(4.0) }),
-    ("gemini-3-flash-agent", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-3.5-flash-low", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-3.5-flash-extra-low", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-3-flash", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-2.5-pro", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0) }),
-    ("gemini-2.5-flash", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.3) }),
-    ("gemini-2.5-flash-lite", Price { input: 0.15, output: 1.25, cached: Some(0.015), reasoning: Some(1.875), cache_creation: Some(0.15) }),
-    ("qwen3-coder-plus", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("qwen3-coder-flash", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("kimi-k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0) }),
-    ("kimi-k3.1-pro", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.0) }),
-    ("k3.1-pro", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.0) }),
-    ("k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0) }),
-    ("kimi-k2.7-code", Price { input: 0.95, output: 4.0, cached: Some(0.19), reasoning: Some(4.0), cache_creation: Some(0.95) }),
-    ("kimi-k2.7-code-highspeed", Price { input: 1.9, output: 8.0, cached: Some(0.38), reasoning: Some(8.0), cache_creation: Some(1.9) }),
-    ("kimi-for-coding", Price { input: 0.95, output: 4.0, cached: Some(0.19), reasoning: Some(4.0), cache_creation: Some(0.95) }),
-    ("kimi-for-coding-highspeed", Price { input: 1.9, output: 8.0, cached: Some(0.38), reasoning: Some(8.0), cache_creation: Some(1.9) }),
-    ("kimi-k2", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("kimi-k2-thinking", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5) }),
-    ("kimi-k2.5", Price { input: 1.2, output: 4.8, cached: Some(0.6), reasoning: Some(7.2), cache_creation: Some(1.2) }),
-    ("kimi-k2.5-thinking", Price { input: 1.8, output: 7.2, cached: Some(0.9), reasoning: Some(10.8), cache_creation: Some(1.8) }),
-    ("kimi-k2.6", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("kimi-latest", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("deepseek-chat", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-reasoner", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-r1", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-v3.2-chat", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-v3.2-reasoner", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-v4-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-v4.1-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-v4-pro", Price { input: 0.435, output: 0.87, cached: Some(0.003625), reasoning: Some(0.87), cache_creation: Some(0.435) }),
-    ("glm-4.6", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("glm-4.6v", Price { input: 0.75, output: 3.0, cached: Some(0.375), reasoning: Some(4.5), cache_creation: Some(0.75) }),
-    ("glm-4.7", Price { input: 0.75, output: 3.0, cached: Some(0.375), reasoning: Some(4.5), cache_creation: Some(0.75) }),
-    ("glm-5", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("MiniMax-M3", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.8), cache_creation: Some(0.3) }),
-    ("MiniMax-M2.1", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("MiniMax-M2.5", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("MiniMax-M2.7", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("minimax-m2.1", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("minimax-m2.5", Price { input: 0.6, output: 2.4, cached: Some(0.3), reasoning: Some(3.6), cache_creation: Some(0.6) }),
-    ("grok-code-fast-1", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("muse-spark-1.3", Price { input: 1.25, output: 4.25, cached: Some(0.15), reasoning: Some(4.25), cache_creation: Some(0.0) }),
-    ("muse-spark-1.2", Price { input: 1.25, output: 4.25, cached: Some(0.15), reasoning: Some(4.25), cache_creation: Some(0.0) }),
-    ("muse-spark-1.1", Price { input: 1.25, output: 4.25, cached: Some(0.15), reasoning: Some(4.25), cache_creation: Some(0.0) }),
-    ("muse-spark-1.3-contributor", Price { input: 0.1, output: 0.2, cached: Some(0.002), reasoning: Some(0.2), cache_creation: Some(0.0) }),
-    ("muse-spark-1.2-contributor", Price { input: 0.1, output: 0.2, cached: Some(0.002), reasoning: Some(0.2), cache_creation: Some(0.0) }),
-    ("auto", Price { input: 2.0, output: 8.0, cached: Some(1.0), reasoning: Some(12.0), cache_creation: Some(2.0) }),
-    ("oswe-vscode-prime", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("gpt-oss-120b-medium", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("vision-model", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5) }),
-    ("coder-model", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5) }),
+    ("claude-opus-4-6", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4-5-20251101", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-4-6", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-4-5-20250929", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+    ("claude-haiku-4-5-20251001", Price { input: 1.0, output: 5.0, cached: Some(0.1), reasoning: Some(5.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-4-20250514", Price { input: 3.0, output: 15.0, cached: Some(1.5), reasoning: Some(15.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4-20250514", Price { input: 15.0, output: 25.0, cached: Some(7.5), reasoning: Some(112.5), cache_creation: Some(15.0), cache_creation_1h: None, long_context: None }),
+    ("claude-3-5-sonnet-20241022", Price { input: 3.0, output: 15.0, cached: Some(1.5), reasoning: Some(15.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("claude-haiku-4.5", Price { input: 0.5, output: 2.5, cached: Some(0.05), reasoning: Some(3.75), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4.1", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4.5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4.6", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-4", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(22.5), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-4.5", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(22.5), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-4.6", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(22.5), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4-5-thinking", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4-6-thinking", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(37.5), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5-5-thinking", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5-5", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5-5-max", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5-5-high", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5-5-medium", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5-5-low", Price { input: 4.0, output: 20.0, cached: Some(0.2), reasoning: Some(20.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4-8", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-4-7", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+    ("claude-mythos-5-2", Price { input: 8.0, output: 40.0, cached: Some(0.2), reasoning: Some(40.0), cache_creation: Some(10.0), cache_creation_1h: None, long_context: None }),
+    ("claude-mythos-5-1", Price { input: 10.0, output: 50.0, cached: Some(0.25), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+    ("claude-mythos-5", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+    ("claude-fable-5-2", Price { input: 8.0, output: 40.0, cached: Some(0.2), reasoning: Some(40.0), cache_creation: Some(10.0), cache_creation_1h: None, long_context: None }),
+    ("claude-fable-5-1", Price { input: 10.0, output: 50.0, cached: Some(0.25), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+    ("claude-fable-5", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+    ("claude-haiku-5-5", Price { input: 0.10, output: 0.50, cached: Some(0.01), reasoning: Some(0.50), cache_creation: Some(0.125), cache_creation_1h: None, long_context: Some(LongContextPrice { threshold: 100_000, input: 0.50, output: 2.50, cached: Some(0.05), reasoning: Some(2.50), cache_creation: Some(0.625), cache_creation_1h: None }) }),
+    ("claude-sonnet-5-5", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-5-5-thinking", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-5-5-max", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-5-5-high", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-5-5-medium", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-5-5-low", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-5", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-3.5-turbo", Price { input: 0.5, output: 1.5, cached: Some(0.25), reasoning: Some(2.25), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-4", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-4-turbo", Price { input: 10.0, output: 30.0, cached: Some(5.0), reasoning: Some(45.0), cache_creation: Some(10.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-4o", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-4o-mini", Price { input: 0.15, output: 0.6, cached: Some(0.075), reasoning: Some(0.9), cache_creation: Some(0.15), cache_creation_1h: None, long_context: None }),
+    ("gpt-4.1", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-5", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5-mini", Price { input: 0.25, output: 2.0, cached: Some(0.125), reasoning: Some(2.0), cache_creation: Some(0.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5-codex", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.1", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.1-codex", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.1-codex-mini", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.1-codex-mini-high", Price { input: 2.0, output: 8.0, cached: Some(1.0), reasoning: Some(12.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.1-codex-max", Price { input: 8.0, output: 32.0, cached: Some(4.0), reasoning: Some(48.0), cache_creation: Some(8.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.2", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.2-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.3-codex-spark", Price { input: 3.0, output: 12.0, cached: Some(0.3), reasoning: Some(12.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.6", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.6-luna", Price { input: 1.0, output: 6.0, cached: Some(0.1), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.6-terra", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.6-sol", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: Some(5.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-6-astra", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-6.1-sol", Price { input: 2.0, output: 10.0, cached: Some(0.1), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-6.1-terra", Price { input: 1.0, output: 5.0, cached: Some(0.05), reasoning: Some(5.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-6-sol", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-6-luna", Price { input: 0.1, output: 0.5, cached: Some(0.01), reasoning: Some(0.5), cache_creation: Some(0.125), cache_creation_1h: None, long_context: None }),
+    ("o1", Price { input: 15.0, output: 60.0, cached: Some(7.5), reasoning: Some(90.0), cache_creation: Some(15.0), cache_creation_1h: None, long_context: None }),
+    ("o1-mini", Price { input: 3.0, output: 12.0, cached: Some(1.5), reasoning: Some(18.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.8-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.8-flash-high", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.8-flash-medium", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.8-flash-low", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.7-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.7-flash-high", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.7-flash-medium", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.7-flash-low", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.6-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.6-flash-high", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.6-flash-medium", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.6-flash-low", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(11.25), cache_creation: Some(1.875), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.5-flash-lite", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.375), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.5-flash-high", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-3-flash-preview", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-3-pro-preview", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.1-pro-low", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.1-pro-high", Price { input: 4.0, output: 18.0, cached: Some(0.5), reasoning: Some(27.0), cache_creation: Some(4.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-pro-agent", Price { input: 4.0, output: 18.0, cached: Some(0.5), reasoning: Some(27.0), cache_creation: Some(4.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-3-flash-agent", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.5-flash-low", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-3.5-flash-extra-low", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-3-flash", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-2.5-pro", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-2.5-flash", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.3), cache_creation_1h: None, long_context: None }),
+    ("gemini-2.5-flash-lite", Price { input: 0.15, output: 1.25, cached: Some(0.015), reasoning: Some(1.875), cache_creation: Some(0.15), cache_creation_1h: None, long_context: None }),
+    ("qwen3-coder-plus", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("qwen3-coder-flash", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("kimi-k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("kimi-k3.1-pro", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("k3.1-pro", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2.7-code", Price { input: 0.95, output: 4.0, cached: Some(0.19), reasoning: Some(4.0), cache_creation: Some(0.95), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2.7-code-highspeed", Price { input: 1.9, output: 8.0, cached: Some(0.38), reasoning: Some(8.0), cache_creation: Some(1.9), cache_creation_1h: None, long_context: None }),
+    ("kimi-for-coding", Price { input: 0.95, output: 4.0, cached: Some(0.19), reasoning: Some(4.0), cache_creation: Some(0.95), cache_creation_1h: None, long_context: None }),
+    ("kimi-for-coding-highspeed", Price { input: 1.9, output: 8.0, cached: Some(0.38), reasoning: Some(8.0), cache_creation: Some(1.9), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2-thinking", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2.5", Price { input: 1.2, output: 4.8, cached: Some(0.6), reasoning: Some(7.2), cache_creation: Some(1.2), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2.5-thinking", Price { input: 1.8, output: 7.2, cached: Some(0.9), reasoning: Some(10.8), cache_creation: Some(1.8), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2.6", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("kimi-latest", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("deepseek-chat", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-reasoner", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-r1", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-v3.2-chat", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-v3.2-reasoner", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-v4-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-v4.1-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-v4-pro", Price { input: 0.435, output: 0.87, cached: Some(0.003625), reasoning: Some(0.87), cache_creation: Some(0.435), cache_creation_1h: None, long_context: None }),
+    ("glm-4.6", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("glm-4.6v", Price { input: 0.75, output: 3.0, cached: Some(0.375), reasoning: Some(4.5), cache_creation: Some(0.75), cache_creation_1h: None, long_context: None }),
+    ("glm-4.7", Price { input: 0.75, output: 3.0, cached: Some(0.375), reasoning: Some(4.5), cache_creation: Some(0.75), cache_creation_1h: None, long_context: None }),
+    ("glm-5", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("MiniMax-M3", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.8), cache_creation: Some(0.3), cache_creation_1h: None, long_context: None }),
+    ("MiniMax-M2.1", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("MiniMax-M2.5", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("MiniMax-M2.7", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("minimax-m2.1", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("minimax-m2.5", Price { input: 0.6, output: 2.4, cached: Some(0.3), reasoning: Some(3.6), cache_creation: Some(0.6), cache_creation_1h: None, long_context: None }),
+    ("grok-code-fast-1", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("muse-spark-1.3", Price { input: 1.25, output: 4.25, cached: Some(0.15), reasoning: Some(4.25), cache_creation: Some(0.0), cache_creation_1h: None, long_context: None }),
+    ("muse-spark-1.2", Price { input: 1.25, output: 4.25, cached: Some(0.15), reasoning: Some(4.25), cache_creation: Some(0.0), cache_creation_1h: None, long_context: None }),
+    ("muse-spark-1.1", Price { input: 1.25, output: 4.25, cached: Some(0.15), reasoning: Some(4.25), cache_creation: Some(0.0), cache_creation_1h: None, long_context: None }),
+    ("muse-spark-1.3-contributor", Price { input: 0.1, output: 0.2, cached: Some(0.002), reasoning: Some(0.2), cache_creation: Some(0.0), cache_creation_1h: None, long_context: None }),
+    ("muse-spark-1.2-contributor", Price { input: 0.1, output: 0.2, cached: Some(0.002), reasoning: Some(0.2), cache_creation: Some(0.0), cache_creation_1h: None, long_context: None }),
+    ("auto", Price { input: 2.0, output: 8.0, cached: Some(1.0), reasoning: Some(12.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("oswe-vscode-prime", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("gpt-oss-120b-medium", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("vision-model", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5), cache_creation_1h: None, long_context: None }),
+    ("coder-model", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5), cache_creation_1h: None, long_context: None }),
 ];
 pub static PROVIDER_PRICING: &[(&str, &[(&str, Price)])] = &[
     ("gh", &[
-        ("gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
+        ("gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
     ]),
     ("tokenrouter", &[
-        ("MiniMax-M3", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.2), cache_creation: None }),
-        ("anthropic/claude-fable-5", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5) }),
-        ("anthropic/claude-haiku-4.5", Price { input: 1.0, output: 5.0, cached: Some(0.1), reasoning: Some(5.0), cache_creation: Some(1.25) }),
-        ("anthropic/claude-opus-4.5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-        ("anthropic/claude-opus-4.6", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-        ("anthropic/claude-opus-4.7", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-        ("anthropic/claude-opus-4.7-fast", Price { input: 30.0, output: 150.0, cached: Some(3.0), reasoning: Some(150.0), cache_creation: None }),
-        ("anthropic/claude-opus-4.8", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-        ("anthropic/claude-opus-4.8-fast", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5) }),
-        ("anthropic/claude-opus-5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-        ("anthropic/claude-opus-5-fast", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5) }),
-        ("anthropic/claude-sonnet-4", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-        ("anthropic/claude-sonnet-4.5", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-        ("anthropic/claude-sonnet-4.6", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-        ("anthropic/claude-sonnet-5", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: None }),
-        ("claude-opus-4-8-m-aws", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-        ("deepseek/deepseek-v3.2", Price { input: 0.26, output: 0.38, cached: Some(0.13), reasoning: Some(0.38), cache_creation: None }),
-        ("deepseek/deepseek-v4-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: None }),
-        ("deepseek/deepseek-v4-flash-0731", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: None }),
-        ("deepseek/deepseek-v4-pro", Price { input: 0.435, output: 0.87, cached: Some(0.003625), reasoning: Some(0.87), cache_creation: None }),
-        ("ex/gpt-5.4", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: None }),
-        ("google/gemini-2.5-flash-image", Price { input: 0.3, output: 2.5, cached: None, reasoning: Some(2.5), cache_creation: None }),
-        ("google/gemini-3-flash-preview", Price { input: 0.5, output: 3.0, cached: Some(0.05), reasoning: Some(3.0), cache_creation: Some(0.08333) }),
-        ("google/gemini-3-pro-image-preview", Price { input: 2.0, output: 12.0, cached: None, reasoning: Some(12.0), cache_creation: None }),
-        ("google/gemini-3.1-flash-image-preview", Price { input: 0.5, output: 3.0, cached: None, reasoning: Some(3.0), cache_creation: None }),
-        ("google/gemini-3.1-flash-lite-image", Price { input: 0.25, output: 1.5, cached: None, reasoning: Some(1.5), cache_creation: None }),
-        ("google/gemini-3.1-pro-preview", Price { input: 2.0, output: 12.0, cached: Some(0.2), reasoning: Some(12.0), cache_creation: Some(0.375) }),
-        ("google/gemini-3.5-flash", Price { input: 1.5, output: 9.0, cached: Some(0.15), reasoning: Some(9.0), cache_creation: Some(0.08333) }),
-        ("google/gemini-3.5-flash-lite", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(2.5), cache_creation: Some(0.08333) }),
-        ("google/gemini-3.6-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(7.5), cache_creation: Some(0.08333) }),
-        ("google/gemini-embedding-2", Price { input: 1.0, output: 6.0, cached: Some(0.1), reasoning: Some(6.0), cache_creation: None }),
-        ("google/gemma-4-26b-a4b-it", Price { input: 0.06, output: 0.33, cached: None, reasoning: Some(0.33), cache_creation: None }),
-        ("kling-3.0-turbo", Price { input: 2.1, output: 2.1, cached: None, reasoning: Some(2.1), cache_creation: None }),
-        ("microsoft/mai-image-2.5", Price { input: 5.0, output: 47.0, cached: None, reasoning: Some(47.0), cache_creation: None }),
-        ("minimax/minimax-m2-her", Price { input: 0.3, output: 1.2, cached: Some(0.03), reasoning: Some(1.2), cache_creation: None }),
-        ("minimax/minimax-m2.1", Price { input: 0.3, output: 1.2, cached: Some(0.03), reasoning: Some(1.2), cache_creation: None }),
-        ("minimax/minimax-m2.1-highspeed", Price { input: 0.6, output: 2.4, cached: Some(0.06), reasoning: Some(2.4), cache_creation: None }),
-        ("minimax/minimax-m2.5", Price { input: 0.3, output: 1.2, cached: Some(0.03), reasoning: Some(1.2), cache_creation: None }),
-        ("minimax/minimax-m2.7", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.2), cache_creation: None }),
-        ("minimax/minimax-m2.7-highspeed", Price { input: 0.6, output: 2.4, cached: Some(0.06), reasoning: Some(2.4), cache_creation: None }),
-        ("miromind/mirothinker-1-7-deepresearch", Price { input: 4.0, output: 25.0, cached: None, reasoning: Some(25.0), cache_creation: None }),
-        ("miromind/mirothinker-1-7-deepresearch-mini", Price { input: 1.25, output: 10.0, cached: None, reasoning: Some(10.0), cache_creation: None }),
-        ("mistralai/devstral-2512", Price { input: 0.4, output: 2.0, cached: Some(0.04), reasoning: Some(2.0), cache_creation: None }),
-        ("mistralai/mistral-medium-3-5", Price { input: 1.5, output: 7.5, cached: None, reasoning: Some(7.5), cache_creation: None }),
-        ("mistralai/mistral-small-2603", Price { input: 0.15, output: 0.6, cached: Some(0.015), reasoning: Some(0.6), cache_creation: None }),
-        ("mistralai/voxtral-small-24b-2507", Price { input: 0.1, output: 0.3, cached: Some(0.01), reasoning: Some(0.3), cache_creation: None }),
-        ("moonshotai/kimi-k2.5", Price { input: 0.6, output: 3.0, cached: Some(0.1), reasoning: Some(3.0), cache_creation: None }),
-        ("moonshotai/kimi-k2.6", Price { input: 0.95, output: 4.0, cached: Some(0.16), reasoning: Some(4.0), cache_creation: None }),
-        ("moonshotai/kimi-k2.7-code", Price { input: 0.9286, output: 3.8571, cached: Some(0.1857), reasoning: Some(3.8571), cache_creation: None }),
-        ("moonshotai/kimi-k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: None }),
-        ("nvidia/nemotron-3-super-120b-a12b", Price { input: 0.3, output: 0.9, cached: Some(0.1), reasoning: Some(0.9), cache_creation: None }),
-        ("openai/gpt-4o-mini", Price { input: 0.15, output: 0.6, cached: Some(0.075), reasoning: Some(0.6), cache_creation: None }),
-        ("openai/gpt-5", Price { input: 1.25, output: 10.0, cached: Some(0.125), reasoning: Some(10.0), cache_creation: None }),
-        ("openai/gpt-5-image", Price { input: 10.0, output: 40.0, cached: Some(2.5), reasoning: Some(40.0), cache_creation: None }),
-        ("openai/gpt-5-image-mini", Price { input: 2.5, output: 8.0, cached: Some(0.25), reasoning: Some(8.0), cache_creation: None }),
-        ("openai/gpt-5-mini", Price { input: 0.25, output: 2.0, cached: Some(0.025), reasoning: Some(2.0), cache_creation: None }),
-        ("openai/gpt-5.2", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: None }),
-        ("openai/gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: None }),
-        ("openai/gpt-5.4", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: None }),
-        ("openai/gpt-5.4-image-2", Price { input: 8.0, output: 30.0, cached: Some(2.0), reasoning: Some(30.0), cache_creation: None }),
-        ("openai/gpt-5.4-mini", Price { input: 0.75, output: 4.5, cached: Some(0.075), reasoning: Some(4.5), cache_creation: None }),
-        ("openai/gpt-5.4-nano", Price { input: 0.2, output: 1.25, cached: Some(0.02), reasoning: Some(1.25), cache_creation: None }),
-        ("openai/gpt-5.4-pro", Price { input: 30.0, output: 180.0, cached: None, reasoning: Some(180.0), cache_creation: None }),
-        ("openai/gpt-5.5", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: None }),
-        ("openai/gpt-5.5-pro", Price { input: 30.0, output: 180.0, cached: None, reasoning: Some(180.0), cache_creation: None }),
-        ("openai/gpt-5.6-luna", Price { input: 0.2, output: 1.2, cached: Some(0.02), reasoning: Some(1.2), cache_creation: Some(0.25) }),
-        ("openai/gpt-5.6-sol", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: Some(6.25) }),
-        ("openai/gpt-5.6-terra", Price { input: 2.0, output: 12.0, cached: Some(0.2), reasoning: Some(12.0), cache_creation: Some(2.5) }),
-        ("openai/gpt-audio", Price { input: 2.5, output: 10.0, cached: None, reasoning: Some(10.0), cache_creation: None }),
-        ("openai/gpt-audio-mini", Price { input: 0.6, output: 2.4, cached: None, reasoning: Some(2.4), cache_creation: None }),
-        ("openai/gpt-oss-120b", Price { input: 0.039, output: 0.18, cached: None, reasoning: Some(0.18), cache_creation: None }),
-        ("qwen/qwen3-coder-next", Price { input: 0.12, output: 0.75, cached: Some(0.06), reasoning: Some(0.75), cache_creation: None }),
-        ("qwen/qwen3.5-122b-a10b", Price { input: 0.26, output: 2.08, cached: None, reasoning: Some(2.08), cache_creation: None }),
-        ("qwen/qwen3.5-35b-a3b", Price { input: 0.1625, output: 1.3, cached: None, reasoning: Some(1.3), cache_creation: None }),
-        ("qwen/qwen3.5-397b-a17b", Price { input: 0.39, output: 2.34, cached: None, reasoning: Some(2.34), cache_creation: None }),
-        ("qwen/qwen3.5-9b", Price { input: 0.1, output: 0.15, cached: None, reasoning: Some(0.15), cache_creation: None }),
-        ("qwen/qwen3.5-flash", Price { input: 0.1048, output: 0.4194, cached: None, reasoning: Some(0.4194), cache_creation: None }),
-        ("qwen/qwen3.5-plus-02-15", Price { input: 0.26, output: 1.56, cached: None, reasoning: Some(1.56), cache_creation: None }),
-        ("qwen/qwen3.6-plus", Price { input: 0.54, output: 3.21, cached: None, reasoning: Some(3.21), cache_creation: None }),
-        ("qwen/qwen3.7-max", Price { input: 1.25, output: 3.75, cached: Some(0.25), reasoning: Some(3.75), cache_creation: None }),
-        ("qwen/qwen3.7-plus", Price { input: 0.4, output: 1.6, cached: Some(0.08), reasoning: Some(1.6), cache_creation: None }),
-        ("qwen/qwen3.8-max", Price { input: 2.0, output: 6.0, cached: Some(0.25), reasoning: Some(6.0), cache_creation: Some(2.5) }),
-        ("qwen3.5-omni-plus", Price { input: 1.0, output: 5.7143, cached: None, reasoning: Some(5.7143), cache_creation: None }),
-        ("qwen3.6-flash", Price { input: 0.171, output: 1.029, cached: Some(0.017), reasoning: Some(1.029), cache_creation: Some(0.214) }),
-        ("sakana/fugu-ultra", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: None }),
-        ("seed-2-0-code-preview-260328", Price { input: 1.0, output: 6.0, cached: Some(0.2), reasoning: Some(6.0), cache_creation: Some(0.008333) }),
-        ("seed-2-0-lite-260428", Price { input: 0.5, output: 4.0, cached: Some(0.1), reasoning: Some(4.0), cache_creation: Some(0.008333) }),
-        ("seed-2-0-mini-260428", Price { input: 0.2, output: 0.8, cached: Some(0.04), reasoning: Some(0.8), cache_creation: Some(0.00833) }),
-        ("seed-2-0-pro-260328", Price { input: 1.0, output: 6.0, cached: Some(0.2), reasoning: Some(6.0), cache_creation: Some(0.008333) }),
-        ("stepfun/step-3.5-flash", Price { input: 0.1, output: 0.3, cached: Some(0.02), reasoning: Some(0.3), cache_creation: None }),
-        ("stepfun/step-3.7-flash", Price { input: 0.2, output: 1.15, cached: Some(0.04), reasoning: Some(1.15), cache_creation: None }),
-        ("tencent/hy3-preview", Price { input: 0.066, output: 0.26, cached: Some(0.029), reasoning: Some(0.26), cache_creation: None }),
-        ("x-ai/grok-4.1-fast", Price { input: 0.2, output: 0.5, cached: Some(0.05), reasoning: Some(0.5), cache_creation: None }),
-        ("x-ai/grok-4.20-beta", Price { input: 2.0, output: 6.0, cached: Some(0.2), reasoning: Some(6.0), cache_creation: None }),
-        ("x-ai/grok-4.3", Price { input: 1.25, output: 2.5, cached: Some(0.2), reasoning: Some(2.5), cache_creation: None }),
-        ("x-ai/grok-4.5", Price { input: 2.0, output: 6.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: None }),
-        ("x-ai/grok-build-0.1", Price { input: 1.0, output: 2.0, cached: Some(0.2), reasoning: Some(2.0), cache_creation: None }),
-        ("xiaomi/mimo-v2-flash", Price { input: 0.1, output: 0.3, cached: Some(0.01), reasoning: Some(0.3), cache_creation: None }),
-        ("xiaomi/mimo-v2-omni", Price { input: 0.4, output: 2.0, cached: Some(0.08), reasoning: Some(2.0), cache_creation: None }),
-        ("xiaomi/mimo-v2-pro", Price { input: 1.0, output: 3.0, cached: Some(0.2), reasoning: Some(3.0), cache_creation: None }),
-        ("xiaomi/mimo-v2.5", Price { input: 0.4, output: 2.0, cached: Some(0.08), reasoning: Some(2.0), cache_creation: None }),
-        ("xiaomi/mimo-v2.5-pro", Price { input: 1.0, output: 3.0, cached: Some(0.2), reasoning: Some(3.0), cache_creation: None }),
-        ("z-ai/glm-4.5-air", Price { input: 0.13, output: 0.85, cached: Some(0.025), reasoning: Some(0.85), cache_creation: None }),
-        ("z-ai/glm-4.6", Price { input: 0.6, output: 2.2, cached: Some(0.11), reasoning: Some(2.2), cache_creation: None }),
-        ("z-ai/glm-4.6v", Price { input: 0.3, output: 0.9, cached: None, reasoning: Some(0.9), cache_creation: None }),
-        ("z-ai/glm-4.7", Price { input: 0.6, output: 2.2, cached: Some(0.11), reasoning: Some(2.2), cache_creation: None }),
-        ("z-ai/glm-5", Price { input: 1.0, output: 3.2, cached: Some(0.2), reasoning: Some(3.2), cache_creation: None }),
-        ("z-ai/glm-5-turbo", Price { input: 1.2, output: 4.0, cached: Some(0.24), reasoning: Some(4.0), cache_creation: None }),
-        ("z-ai/glm-5.1", Price { input: 1.05, output: 3.5, cached: Some(0.525), reasoning: Some(3.5), cache_creation: None }),
-        ("z-ai/glm-5.2", Price { input: 1.4, output: 4.4, cached: Some(0.26), reasoning: Some(4.4), cache_creation: None }),
-        ("z-ai/glm-5.3-free", Price { input: 0.0, output: 0.0, cached: Some(0.0), reasoning: Some(0.0), cache_creation: None }),
+        ("MiniMax-M3", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-fable-5", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-haiku-4.5", Price { input: 1.0, output: 5.0, cached: Some(0.1), reasoning: Some(5.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-4.5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-4.6", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-4.7", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-4.7-fast", Price { input: 30.0, output: 150.0, cached: Some(3.0), reasoning: Some(150.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-4.8", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-4.8-fast", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-5", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-opus-5-fast", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-sonnet-4", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-sonnet-4.5", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-sonnet-4.6", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+        ("anthropic/claude-sonnet-5", Price { input: 2.0, output: 10.0, cached: Some(0.2), reasoning: Some(10.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("claude-opus-4-8-m-aws", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("deepseek/deepseek-v3.2", Price { input: 0.26, output: 0.38, cached: Some(0.13), reasoning: Some(0.38), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("deepseek/deepseek-v4-flash", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("deepseek/deepseek-v4-flash-0731", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("deepseek/deepseek-v4-pro", Price { input: 0.435, output: 0.87, cached: Some(0.003625), reasoning: Some(0.87), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("ex/gpt-5.4", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("google/gemini-2.5-flash-image", Price { input: 0.3, output: 2.5, cached: None, reasoning: Some(2.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3-flash-preview", Price { input: 0.5, output: 3.0, cached: Some(0.05), reasoning: Some(3.0), cache_creation: Some(0.08333), cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3-pro-image-preview", Price { input: 2.0, output: 12.0, cached: None, reasoning: Some(12.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3.1-flash-image-preview", Price { input: 0.5, output: 3.0, cached: None, reasoning: Some(3.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3.1-flash-lite-image", Price { input: 0.25, output: 1.5, cached: None, reasoning: Some(1.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3.1-pro-preview", Price { input: 2.0, output: 12.0, cached: Some(0.2), reasoning: Some(12.0), cache_creation: Some(0.375), cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3.5-flash", Price { input: 1.5, output: 9.0, cached: Some(0.15), reasoning: Some(9.0), cache_creation: Some(0.08333), cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3.5-flash-lite", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(2.5), cache_creation: Some(0.08333), cache_creation_1h: None, long_context: None }),
+        ("google/gemini-3.6-flash", Price { input: 1.5, output: 7.5, cached: Some(0.15), reasoning: Some(7.5), cache_creation: Some(0.08333), cache_creation_1h: None, long_context: None }),
+        ("google/gemini-embedding-2", Price { input: 1.0, output: 6.0, cached: Some(0.1), reasoning: Some(6.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("google/gemma-4-26b-a4b-it", Price { input: 0.06, output: 0.33, cached: None, reasoning: Some(0.33), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("kling-3.0-turbo", Price { input: 2.1, output: 2.1, cached: None, reasoning: Some(2.1), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("microsoft/mai-image-2.5", Price { input: 5.0, output: 47.0, cached: None, reasoning: Some(47.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("minimax/minimax-m2-her", Price { input: 0.3, output: 1.2, cached: Some(0.03), reasoning: Some(1.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("minimax/minimax-m2.1", Price { input: 0.3, output: 1.2, cached: Some(0.03), reasoning: Some(1.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("minimax/minimax-m2.1-highspeed", Price { input: 0.6, output: 2.4, cached: Some(0.06), reasoning: Some(2.4), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("minimax/minimax-m2.5", Price { input: 0.3, output: 1.2, cached: Some(0.03), reasoning: Some(1.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("minimax/minimax-m2.7", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("minimax/minimax-m2.7-highspeed", Price { input: 0.6, output: 2.4, cached: Some(0.06), reasoning: Some(2.4), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("miromind/mirothinker-1-7-deepresearch", Price { input: 4.0, output: 25.0, cached: None, reasoning: Some(25.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("miromind/mirothinker-1-7-deepresearch-mini", Price { input: 1.25, output: 10.0, cached: None, reasoning: Some(10.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("mistralai/devstral-2512", Price { input: 0.4, output: 2.0, cached: Some(0.04), reasoning: Some(2.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("mistralai/mistral-medium-3-5", Price { input: 1.5, output: 7.5, cached: None, reasoning: Some(7.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("mistralai/mistral-small-2603", Price { input: 0.15, output: 0.6, cached: Some(0.015), reasoning: Some(0.6), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("mistralai/voxtral-small-24b-2507", Price { input: 0.1, output: 0.3, cached: Some(0.01), reasoning: Some(0.3), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("moonshotai/kimi-k2.5", Price { input: 0.6, output: 3.0, cached: Some(0.1), reasoning: Some(3.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("moonshotai/kimi-k2.6", Price { input: 0.95, output: 4.0, cached: Some(0.16), reasoning: Some(4.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("moonshotai/kimi-k2.7-code", Price { input: 0.9286, output: 3.8571, cached: Some(0.1857), reasoning: Some(3.8571), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("moonshotai/kimi-k3", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("nvidia/nemotron-3-super-120b-a12b", Price { input: 0.3, output: 0.9, cached: Some(0.1), reasoning: Some(0.9), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-4o-mini", Price { input: 0.15, output: 0.6, cached: Some(0.075), reasoning: Some(0.6), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5", Price { input: 1.25, output: 10.0, cached: Some(0.125), reasoning: Some(10.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5-image", Price { input: 10.0, output: 40.0, cached: Some(2.5), reasoning: Some(40.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5-image-mini", Price { input: 2.5, output: 8.0, cached: Some(0.25), reasoning: Some(8.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5-mini", Price { input: 0.25, output: 2.0, cached: Some(0.025), reasoning: Some(2.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.2", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.4", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.4-image-2", Price { input: 8.0, output: 30.0, cached: Some(2.0), reasoning: Some(30.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.4-mini", Price { input: 0.75, output: 4.5, cached: Some(0.075), reasoning: Some(4.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.4-nano", Price { input: 0.2, output: 1.25, cached: Some(0.02), reasoning: Some(1.25), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.4-pro", Price { input: 30.0, output: 180.0, cached: None, reasoning: Some(180.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.5", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.5-pro", Price { input: 30.0, output: 180.0, cached: None, reasoning: Some(180.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.6-luna", Price { input: 0.2, output: 1.2, cached: Some(0.02), reasoning: Some(1.2), cache_creation: Some(0.25), cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.6-sol", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-5.6-terra", Price { input: 2.0, output: 12.0, cached: Some(0.2), reasoning: Some(12.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-audio", Price { input: 2.5, output: 10.0, cached: None, reasoning: Some(10.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-audio-mini", Price { input: 0.6, output: 2.4, cached: None, reasoning: Some(2.4), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("openai/gpt-oss-120b", Price { input: 0.039, output: 0.18, cached: None, reasoning: Some(0.18), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3-coder-next", Price { input: 0.12, output: 0.75, cached: Some(0.06), reasoning: Some(0.75), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.5-122b-a10b", Price { input: 0.26, output: 2.08, cached: None, reasoning: Some(2.08), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.5-35b-a3b", Price { input: 0.1625, output: 1.3, cached: None, reasoning: Some(1.3), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.5-397b-a17b", Price { input: 0.39, output: 2.34, cached: None, reasoning: Some(2.34), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.5-9b", Price { input: 0.1, output: 0.15, cached: None, reasoning: Some(0.15), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.5-flash", Price { input: 0.1048, output: 0.4194, cached: None, reasoning: Some(0.4194), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.5-plus-02-15", Price { input: 0.26, output: 1.56, cached: None, reasoning: Some(1.56), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.6-plus", Price { input: 0.54, output: 3.21, cached: None, reasoning: Some(3.21), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.7-max", Price { input: 1.25, output: 3.75, cached: Some(0.25), reasoning: Some(3.75), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.7-plus", Price { input: 0.4, output: 1.6, cached: Some(0.08), reasoning: Some(1.6), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen/qwen3.8-max", Price { input: 2.0, output: 6.0, cached: Some(0.25), reasoning: Some(6.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+        ("qwen3.5-omni-plus", Price { input: 1.0, output: 5.7143, cached: None, reasoning: Some(5.7143), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("qwen3.6-flash", Price { input: 0.171, output: 1.029, cached: Some(0.017), reasoning: Some(1.029), cache_creation: Some(0.214), cache_creation_1h: None, long_context: None }),
+        ("sakana/fugu-ultra", Price { input: 5.0, output: 30.0, cached: Some(0.5), reasoning: Some(30.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("seed-2-0-code-preview-260328", Price { input: 1.0, output: 6.0, cached: Some(0.2), reasoning: Some(6.0), cache_creation: Some(0.008333), cache_creation_1h: None, long_context: None }),
+        ("seed-2-0-lite-260428", Price { input: 0.5, output: 4.0, cached: Some(0.1), reasoning: Some(4.0), cache_creation: Some(0.008333), cache_creation_1h: None, long_context: None }),
+        ("seed-2-0-mini-260428", Price { input: 0.2, output: 0.8, cached: Some(0.04), reasoning: Some(0.8), cache_creation: Some(0.00833), cache_creation_1h: None, long_context: None }),
+        ("seed-2-0-pro-260328", Price { input: 1.0, output: 6.0, cached: Some(0.2), reasoning: Some(6.0), cache_creation: Some(0.008333), cache_creation_1h: None, long_context: None }),
+        ("stepfun/step-3.5-flash", Price { input: 0.1, output: 0.3, cached: Some(0.02), reasoning: Some(0.3), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("stepfun/step-3.7-flash", Price { input: 0.2, output: 1.15, cached: Some(0.04), reasoning: Some(1.15), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("tencent/hy3-preview", Price { input: 0.066, output: 0.26, cached: Some(0.029), reasoning: Some(0.26), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("x-ai/grok-4.1-fast", Price { input: 0.2, output: 0.5, cached: Some(0.05), reasoning: Some(0.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("x-ai/grok-4.20-beta", Price { input: 2.0, output: 6.0, cached: Some(0.2), reasoning: Some(6.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("x-ai/grok-4.3", Price { input: 1.25, output: 2.5, cached: Some(0.2), reasoning: Some(2.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("x-ai/grok-4.5", Price { input: 2.0, output: 6.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("x-ai/grok-build-0.1", Price { input: 1.0, output: 2.0, cached: Some(0.2), reasoning: Some(2.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("xiaomi/mimo-v2-flash", Price { input: 0.1, output: 0.3, cached: Some(0.01), reasoning: Some(0.3), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("xiaomi/mimo-v2-omni", Price { input: 0.4, output: 2.0, cached: Some(0.08), reasoning: Some(2.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("xiaomi/mimo-v2-pro", Price { input: 1.0, output: 3.0, cached: Some(0.2), reasoning: Some(3.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("xiaomi/mimo-v2.5", Price { input: 0.4, output: 2.0, cached: Some(0.08), reasoning: Some(2.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("xiaomi/mimo-v2.5-pro", Price { input: 1.0, output: 3.0, cached: Some(0.2), reasoning: Some(3.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-4.5-air", Price { input: 0.13, output: 0.85, cached: Some(0.025), reasoning: Some(0.85), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-4.6", Price { input: 0.6, output: 2.2, cached: Some(0.11), reasoning: Some(2.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-4.6v", Price { input: 0.3, output: 0.9, cached: None, reasoning: Some(0.9), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-4.7", Price { input: 0.6, output: 2.2, cached: Some(0.11), reasoning: Some(2.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-5", Price { input: 1.0, output: 3.2, cached: Some(0.2), reasoning: Some(3.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-5-turbo", Price { input: 1.2, output: 4.0, cached: Some(0.24), reasoning: Some(4.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-5.1", Price { input: 1.05, output: 3.5, cached: Some(0.525), reasoning: Some(3.5), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-5.2", Price { input: 1.4, output: 4.4, cached: Some(0.26), reasoning: Some(4.4), cache_creation: None, cache_creation_1h: None, long_context: None }),
+        ("z-ai/glm-5.3-free", Price { input: 0.0, output: 0.0, cached: Some(0.0), reasoning: Some(0.0), cache_creation: None, cache_creation_1h: None, long_context: None }),
     ]),
 ];
 pub static PATTERN_PRICING: &[(&str, Price)] = &[
-    ("*-codex-xhigh", Price { input: 10.0, output: 40.0, cached: Some(5.0), reasoning: Some(60.0), cache_creation: Some(10.0) }),
-    ("*-codex-high", Price { input: 8.0, output: 32.0, cached: Some(4.0), reasoning: Some(48.0), cache_creation: Some(8.0) }),
-    ("*-codex-max", Price { input: 8.0, output: 32.0, cached: Some(4.0), reasoning: Some(48.0), cache_creation: Some(8.0) }),
-    ("*-codex-mini-*", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5) }),
-    ("*-codex-mini", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5) }),
-    ("*-codex-low", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("*-codex-none", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("*-codex-spark", Price { input: 3.0, output: 12.0, cached: Some(0.3), reasoning: Some(12.0), cache_creation: Some(3.0) }),
-    ("codex-*", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("*-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("claude-opus-*", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25) }),
-    ("claude-sonnet-*", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-    ("claude-haiku-*", Price { input: 1.0, output: 5.0, cached: Some(0.1), reasoning: Some(5.0), cache_creation: Some(1.25) }),
-    ("claude-*", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75) }),
-    ("gemini-*-flash-lite", Price { input: 0.15, output: 1.25, cached: Some(0.015), reasoning: Some(1.875), cache_creation: Some(0.15) }),
-    ("gemini-*-flash", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.3) }),
-    ("gemini-*-pro", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0) }),
-    ("gemini-3-*", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gemini-2.5-*", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.3) }),
-    ("gemini-*", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5) }),
-    ("gpt-5.6-*", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-5.3-*", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("gpt-5.2-*", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75) }),
-    ("gpt-5.1-*", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-5-*", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-5*", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25) }),
-    ("gpt-4o-*", Price { input: 0.15, output: 0.6, cached: Some(0.075), reasoning: Some(0.9), cache_creation: Some(0.15) }),
-    ("gpt-4o", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("gpt-4*", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5) }),
-    ("o1-*", Price { input: 3.0, output: 12.0, cached: Some(1.5), reasoning: Some(18.0), cache_creation: Some(3.0) }),
-    ("o1", Price { input: 15.0, output: 60.0, cached: Some(7.5), reasoning: Some(90.0), cache_creation: Some(15.0) }),
-    ("o3-*", Price { input: 10.0, output: 40.0, cached: Some(5.0), reasoning: Some(60.0), cache_creation: Some(10.0) }),
-    ("o4-*", Price { input: 2.0, output: 8.0, cached: Some(1.0), reasoning: Some(12.0), cache_creation: Some(2.0) }),
-    ("qwen3-coder-*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("qwen*-coder-*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("qwen*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("kimi-*-thinking", Price { input: 1.8, output: 7.2, cached: Some(0.9), reasoning: Some(10.8), cache_creation: Some(1.8) }),
-    ("kimi-k3*", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0) }),
-    ("kimi-k2*", Price { input: 1.2, output: 4.8, cached: Some(0.6), reasoning: Some(7.2), cache_creation: Some(1.2) }),
-    ("kimi-*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("deepseek-*reasoner*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-r*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-v*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("deepseek-*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14) }),
-    ("glm-5*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0) }),
-    ("glm-4*", Price { input: 0.75, output: 3.0, cached: Some(0.375), reasoning: Some(4.5), cache_creation: Some(0.75) }),
-    ("glm-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("MiniMax-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("minimax-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("grok-code-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
-    ("grok-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5) }),
+    ("*-codex-xhigh", Price { input: 10.0, output: 40.0, cached: Some(5.0), reasoning: Some(60.0), cache_creation: Some(10.0), cache_creation_1h: None, long_context: None }),
+    ("*-codex-high", Price { input: 8.0, output: 32.0, cached: Some(4.0), reasoning: Some(48.0), cache_creation: Some(8.0), cache_creation_1h: None, long_context: None }),
+    ("*-codex-max", Price { input: 8.0, output: 32.0, cached: Some(4.0), reasoning: Some(48.0), cache_creation: Some(8.0), cache_creation_1h: None, long_context: None }),
+    ("*-codex-mini-*", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5), cache_creation_1h: None, long_context: None }),
+    ("*-codex-mini", Price { input: 1.5, output: 6.0, cached: Some(0.75), reasoning: Some(9.0), cache_creation: Some(1.5), cache_creation_1h: None, long_context: None }),
+    ("*-codex-low", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("*-codex-none", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("*-codex-spark", Price { input: 3.0, output: 12.0, cached: Some(0.3), reasoning: Some(12.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("codex-*", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("*-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("claude-opus-*", Price { input: 5.0, output: 25.0, cached: Some(0.5), reasoning: Some(25.0), cache_creation: Some(6.25), cache_creation_1h: None, long_context: None }),
+    ("claude-sonnet-*", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+    ("claude-haiku-*", Price { input: 1.0, output: 5.0, cached: Some(0.1), reasoning: Some(5.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("claude-*", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.75), cache_creation_1h: None, long_context: None }),
+    ("gemini-*-flash-lite", Price { input: 0.15, output: 1.25, cached: Some(0.015), reasoning: Some(1.875), cache_creation: Some(0.15), cache_creation_1h: None, long_context: None }),
+    ("gemini-*-flash", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.3), cache_creation_1h: None, long_context: None }),
+    ("gemini-*-pro", Price { input: 2.0, output: 12.0, cached: Some(0.25), reasoning: Some(18.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("gemini-3-*", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gemini-2.5-*", Price { input: 0.3, output: 2.5, cached: Some(0.03), reasoning: Some(3.75), cache_creation: Some(0.3), cache_creation_1h: None, long_context: None }),
+    ("gemini-*", Price { input: 0.5, output: 3.0, cached: Some(0.03), reasoning: Some(4.5), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.6-*", Price { input: 2.5, output: 15.0, cached: Some(0.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.3-*", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.2-*", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
+    ("gpt-5.1-*", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5-*", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-5*", Price { input: 1.25, output: 10.0, cached: Some(0.625), reasoning: Some(10.0), cache_creation: Some(1.25), cache_creation_1h: None, long_context: None }),
+    ("gpt-4o-*", Price { input: 0.15, output: 0.6, cached: Some(0.075), reasoning: Some(0.9), cache_creation: Some(0.15), cache_creation_1h: None, long_context: None }),
+    ("gpt-4o", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("gpt-4*", Price { input: 2.5, output: 10.0, cached: Some(1.25), reasoning: Some(15.0), cache_creation: Some(2.5), cache_creation_1h: None, long_context: None }),
+    ("o1-*", Price { input: 3.0, output: 12.0, cached: Some(1.5), reasoning: Some(18.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("o1", Price { input: 15.0, output: 60.0, cached: Some(7.5), reasoning: Some(90.0), cache_creation: Some(15.0), cache_creation_1h: None, long_context: None }),
+    ("o3-*", Price { input: 10.0, output: 40.0, cached: Some(5.0), reasoning: Some(60.0), cache_creation: Some(10.0), cache_creation_1h: None, long_context: None }),
+    ("o4-*", Price { input: 2.0, output: 8.0, cached: Some(1.0), reasoning: Some(12.0), cache_creation: Some(2.0), cache_creation_1h: None, long_context: None }),
+    ("qwen3-coder-*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("qwen*-coder-*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("qwen*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("kimi-*-thinking", Price { input: 1.8, output: 7.2, cached: Some(0.9), reasoning: Some(10.8), cache_creation: Some(1.8), cache_creation_1h: None, long_context: None }),
+    ("kimi-k3*", Price { input: 3.0, output: 15.0, cached: Some(0.3), reasoning: Some(15.0), cache_creation: Some(3.0), cache_creation_1h: None, long_context: None }),
+    ("kimi-k2*", Price { input: 1.2, output: 4.8, cached: Some(0.6), reasoning: Some(7.2), cache_creation: Some(1.2), cache_creation_1h: None, long_context: None }),
+    ("kimi-*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("deepseek-*reasoner*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-r*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-v*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("deepseek-*", Price { input: 0.14, output: 0.28, cached: Some(0.0028), reasoning: Some(0.28), cache_creation: Some(0.14), cache_creation_1h: None, long_context: None }),
+    ("glm-5*", Price { input: 1.0, output: 4.0, cached: Some(0.5), reasoning: Some(6.0), cache_creation: Some(1.0), cache_creation_1h: None, long_context: None }),
+    ("glm-4*", Price { input: 0.75, output: 3.0, cached: Some(0.375), reasoning: Some(4.5), cache_creation: Some(0.75), cache_creation_1h: None, long_context: None }),
+    ("glm-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("MiniMax-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("minimax-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("grok-code-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
+    ("grok-*", Price { input: 0.5, output: 2.0, cached: Some(0.25), reasoning: Some(3.0), cache_creation: Some(0.5), cache_creation_1h: None, long_context: None }),
 ];
 
 pub fn is_free_model(model: &str) -> bool {
@@ -352,15 +376,19 @@ fn lookup_table<'a>(table: &'a [(&str, Price)], key: &str) -> Option<&'a Price> 
     table.iter().find(|(k, _)| *k == key).map(|(_, p)| p)
 }
 
-/// Upstream `getPricingForModel` (static tables only; user overrides merge in the caller).
-pub fn get_pricing_for_model(provider: &str, model: &str) -> Option<Price> {
+pub fn provider_pricing_only(provider: &str, model: &str) -> Option<Price> {
     if model.is_empty() {
         return None;
     }
-    if let Some((_, models)) = PROVIDER_PRICING.iter().find(|(p, _)| *p == provider) {
-        if let Some(p) = lookup_table(models, model) {
-            return Some(*p);
-        }
+    PROVIDER_PRICING
+        .iter()
+        .find(|(p, _)| *p == provider)
+        .and_then(|(_, models)| lookup_table(models, model).copied())
+}
+
+pub fn static_model_pricing(model: &str) -> Option<Price> {
+    if model.is_empty() {
+        return None;
     }
     if is_free_model(model) {
         return Some(ZERO_PRICING);
@@ -375,6 +403,14 @@ pub fn get_pricing_for_model(provider: &str, model: &str) -> Option<Price> {
         .map(|(_, p)| *p)
 }
 
+/// Upstream `getPricingForModel` (static tables only; user overrides merge in the caller).
+pub fn get_pricing_for_model(provider: &str, model: &str) -> Option<Price> {
+    if model.is_empty() {
+        return None;
+    }
+    provider_pricing_only(provider, model).or_else(|| static_model_pricing(model))
+}
+
 /// Upstream `calculateCostFromTokens`. `prompt_tokens` is cache-inclusive, so
 /// cached and cache-creation are subtracted from the full-rate input count.
 /// `cached`, `reasoning` and `cache_creation` fall back like JS `||`: a zero
@@ -385,9 +421,20 @@ pub fn calculate_cost_from_tokens(t: &crate::services::pricing::TokenCounts, p: 
     let cached = t.cached_tokens as f64;
     let cache_creation = t.cache_creation_tokens as f64;
     let non_cached = (t.prompt_tokens as f64 - cached - cache_creation).max(0.0);
-    let mut cost = non_cached * (p.input / m);
+
+    let active_tier = p
+        .long_context
+        .filter(|lc| t.prompt_tokens > lc.threshold);
+    let r_input = active_tier.map_or(p.input, |lc| lc.input);
+    let r_output = active_tier.map_or(p.output, |lc| lc.output);
+    let r_cached = active_tier.map_or(p.cached, |lc| lc.cached.or(p.cached));
+    let r_reasoning = active_tier.map_or(p.reasoning, |lc| lc.reasoning.or(p.reasoning));
+    let r_cache_creation = active_tier.map_or(p.cache_creation, |lc| lc.cache_creation.or(p.cache_creation));
+    let r_cache_creation_1h = active_tier.map_or(p.cache_creation_1h, |lc| lc.cache_creation_1h.or(p.cache_creation_1h));
+
+    let mut cost = non_cached * (r_input / m);
     if t.cached_tokens > 0 {
-        cost += cached * (or(p.cached, p.input) / m);
+        cost += cached * (or(r_cached, r_input) / m);
     }
     let output = t.completion_tokens.max(0);
     let mut reasoning = t.reasoning_tokens.max(0);
@@ -397,10 +444,13 @@ pub fn calculate_cost_from_tokens(t: &crate::services::pricing::TokenCounts, p: 
     } else {
         output
     };
-    cost += visible_output as f64 * (p.output / m);
-    cost += reasoning as f64 * (or(p.reasoning, p.output) / m);
+    cost += visible_output as f64 * (r_output / m);
+    cost += reasoning as f64 * (or(r_reasoning, r_output) / m);
     if t.cache_creation_tokens > 0 {
-        cost += cache_creation * (or(p.cache_creation, p.input) / m);
+        let one_hour = t.cache_creation_1h_tokens.max(0).min(t.cache_creation_tokens);
+        let five_minute = t.cache_creation_tokens - one_hour;
+        cost += (five_minute as f64) * (or(r_cache_creation, r_input) / m);
+        cost += (one_hour as f64) * (or(r_cache_creation_1h, r_input * 2.0) / m);
     }
     cost
 }
@@ -412,6 +462,7 @@ pub struct TokenCounts {
     pub completion_tokens: i64,
     pub cached_tokens: i64,
     pub cache_creation_tokens: i64,
+    pub cache_creation_1h_tokens: i64,
     pub reasoning_tokens: i64,
     pub reasoning_included_in_output: bool,
 }
@@ -433,6 +484,10 @@ pub fn canonicalize_usage(u: &serde_json::Value) -> TokenCounts {
         || num("reasoning_included_in_output") == Some(1)
     );
     let cache_creation = num("cache_creation_input_tokens").or(nested("prompt_tokens_details", "cache_creation_tokens")).unwrap_or(0);
+    let cache_creation_1h = nested("cache_creation", "ephemeral_1h_input_tokens")
+        .or_else(|| num("cache_creation_1h_input_tokens"))
+        .filter(|&n| n > 0)
+        .unwrap_or(0);
     let mut prompt = raw_prompt;
     let cached;
     if num("cached_tokens").is_none() && (num("cache_read_input_tokens").is_some() || num("cache_creation_input_tokens").is_some()) {
@@ -441,7 +496,7 @@ pub fn canonicalize_usage(u: &serde_json::Value) -> TokenCounts {
     } else {
         cached = num("cached_tokens").or(nested("prompt_tokens_details", "cached_tokens")).or(nested("input_tokens_details", "cached_tokens")).unwrap_or(0);
     }
-    TokenCounts { prompt_tokens: prompt, completion_tokens: completion, cached_tokens: cached, cache_creation_tokens: cache_creation, reasoning_tokens: reasoning, reasoning_included_in_output }
+    TokenCounts { prompt_tokens: prompt, completion_tokens: completion, cached_tokens: cached, cache_creation_tokens: cache_creation, cache_creation_1h_tokens: cache_creation_1h, reasoning_tokens: reasoning, reasoning_included_in_output }
 }
 
 #[cfg(test)]
@@ -461,8 +516,8 @@ fn reasoning_cost_respects_provider_output_accounting() {
     }
 }
 
-/// Upstream `getPricingForModel` with user overrides: a user entry for provider/model
-/// replaces the static price wholesale (`kv` scope `pricing`).
+/// Upstream `getPricingForModel` with user overrides & models.dev catalog fallback:
+/// user DB override -> PROVIDER_PRICING -> synced catalog pricing -> static MODEL_PRICING/PATTERN_PRICING.
 pub fn resolve_price(conn: &rusqlite::Connection, provider: &str, model: &str) -> Option<Price> {
     if let Ok(Some(raw)) = crate::db::kv_get(conn, "pricing", provider) {
         if let Ok(serde_json::Value::Object(models)) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -471,12 +526,44 @@ pub fn resolve_price(conn: &rusqlite::Connection, provider: &str, model: &str) -
             }
         }
     }
-    get_pricing_for_model(provider, model)
+    if let Some(p) = provider_pricing_only(provider, model) {
+        return Some(p);
+    }
+    if is_free_model(model) {
+        return Some(ZERO_PRICING);
+    }
+    if let Some(v) = crate::services::catalog_override::get_catalog_pricing(provider, model)
+        && let Some(p) = parse_user_price(&v)
+    {
+        return Some(p);
+    }
+    static_model_pricing(model)
 }
 
 fn parse_user_price(v: &serde_json::Value) -> Option<Price> {
     let f = |k: &str| v.get(k).and_then(serde_json::Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
-    Some(Price { input: f("input")?, output: f("output")?, cached: f("cached"), reasoning: f("reasoning"), cache_creation: f("cache_creation") })
+    let long_context = v.get("long_context").and_then(|lc| {
+        let threshold = lc.get("threshold").and_then(serde_json::Value::as_i64)?;
+        let lf = |k: &str| lc.get(k).and_then(serde_json::Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
+        Some(LongContextPrice {
+            threshold,
+            input: lf("input")?,
+            output: lf("output")?,
+            cached: lf("cached"),
+            reasoning: lf("reasoning"),
+            cache_creation: lf("cache_creation"),
+            cache_creation_1h: lf("cache_creation_1h"),
+        })
+    });
+    Some(Price {
+        input: f("input")?,
+        output: f("output")?,
+        cached: f("cached"),
+        reasoning: f("reasoning"),
+        cache_creation: f("cache_creation"),
+        cache_creation_1h: f("cache_creation_1h"),
+        long_context,
+    })
 }
 
 /// Cost in USD for one usage row. Unpriced models cost 0, as upstream does.
@@ -534,5 +621,32 @@ mod tests {
         let p = get_pricing_for_model("gh", "gpt-5.3-codex").unwrap();
         let t = TokenCounts { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, ..Default::default() };
         assert!((calculate_cost_from_tokens(&t, &p) - 15.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn claude_published_rates_1h_cache_and_long_context_tier() {
+        assert_eq!(get_pricing_for_model("claude", "claude-sonnet-5-5").unwrap().cached, Some(0.10));
+        assert_eq!(get_pricing_for_model("claude", "claude-fable-5-1").unwrap().cached, Some(0.25));
+
+        let haiku = get_pricing_for_model("claude", "claude-haiku-5-5").unwrap();
+        let under = canonicalize_usage(&serde_json::json!({
+            "input_tokens": 50_000,
+            "output_tokens": 1_000,
+            "cache_creation_input_tokens": 10_000,
+            "cache_creation": { "ephemeral_1h_input_tokens": 4_000 }
+        }));
+        assert_eq!(under.cache_creation_1h_tokens, 4_000);
+        let cost_under = calculate_cost_from_tokens(&under, &haiku);
+        // 50000*0.10 + 6000*0.125 + 4000*0.20 + 1000*0.50 = 0.00705
+        assert!((cost_under - 0.00705).abs() < 1e-9, "{cost_under}");
+
+        let over = TokenCounts {
+            prompt_tokens: 120_000,
+            completion_tokens: 1_000,
+            ..Default::default()
+        };
+        let cost_over = calculate_cost_from_tokens(&over, &haiku);
+        // 5x long_context tier: 120000*0.50 + 1000*2.50 = 0.0625
+        assert!((cost_over - 0.0625).abs() < 1e-9, "{cost_over}");
     }
 }

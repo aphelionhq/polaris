@@ -236,4 +236,19 @@ mod upstream_id_tests {
         assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash(high)", &b), "gemini-3.8-flash-high(high)");
         assert_eq!(upstream_model_id("antigravity", "unknown-x", &b), "unknown-x");
     }
+
+    #[test]
+    fn registry_seeds_include_upstream_5ae63d22_to_1f3117cd_models() {
+        let cmc = super::lookup("commandcode").unwrap();
+        assert!(cmc.models.iter().any(|m| m.id == "zai-org/GLM-5.4"));
+        for prov in ["glm-cn", "glm"] {
+            let p = super::lookup(prov).unwrap();
+            assert!(p.models.iter().any(|m| m.id == "glm-5.4"), "{prov}");
+        }
+        let nim = super::lookup("nvidia").unwrap();
+        assert!(nim.models.iter().any(|m| m.id == "minimaxai/minimax-m3.1-flash"));
+        let ocg = super::lookup("opencode-go").unwrap();
+        let jev = ocg.models.iter().find(|m| m.id == "jev-1.14").unwrap();
+        assert_eq!(jev.metadata.get("kind").and_then(|v| v.as_str()), Some("systemone"));
+    }
 }

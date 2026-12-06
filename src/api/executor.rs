@@ -59,6 +59,9 @@ impl Executor for HttpExecutor {
                     access_token: req.credentials.access_token,
                     base_url,
                     provider_specific_data: Some(req.credentials.provider_specific_data),
+                    connection_id: Some(req.credentials.connection_id).filter(|s| !s.is_empty()),
+                    refresh_token: req.credentials.refresh_token,
+                    raw_headers: req.credentials.raw_headers,
                 },
             )
             .await

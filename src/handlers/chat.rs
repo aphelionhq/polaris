@@ -30,6 +30,7 @@ pub struct UsageRecord {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub cache_creation_tokens: u64,
+    pub cache_creation_1h_tokens: u64,
     pub reasoning_tokens: u64,
     pub reasoning_included_in_output: bool,
     pub status: u16,
@@ -288,6 +289,17 @@ pub trait ChatHooks: Send + Sync {
         let should_fallback = matches!(status, 401 | 403 | 408 | 429 | 500..=599);
         Box::pin(async move { should_fallback })
     }
+
+    fn on_account_error_with_reset<'a>(
+        &'a self,
+        connection_id: &'a str,
+        model: &'a str,
+        status: u16,
+        message: &'a str,
+        _reset_ms_override: Option<u64>,
+    ) -> BoxFuture<'a, bool> {
+        self.on_account_error(connection_id, model, status, message)
+    }
 }
 
 pub struct SingleCredHooks {
@@ -506,7 +518,7 @@ async fn handle_chat_nested(
             if !crate::services::provider_breaker::global().lock().map(|mut b| b.gate(&target.provider, Some(&target.model), now_ms())).unwrap_or(true) { break; }
             let pin = &settings["comboMemberPins"][&model_str][&member];
             let pin = member_context.as_ref().and_then(|c| c.1.as_deref()).or_else(|| pin.as_str().or_else(|| pin["id"].as_str()));
-            let Some(creds) = hooks
+            let Some(mut creds) = hooks
                 .get_pinned_credentials(&target.provider, &target.model, &excluded, pin)
                 .await
             else {
@@ -530,6 +542,7 @@ async fn handle_chat_nested(
                 excluded.insert(creds.connection_id.clone());
                 continue;
             }
+            creds.raw_headers = client_headers.clone();
             let conn_id = creds.connection_id.clone();
             let hooks_for_refresh = Arc::clone(&hooks);
             let conn_id_refresh = conn_id.clone();
@@ -558,6 +571,7 @@ async fn handle_chat_nested(
                         completion_tokens: counts.completion_tokens.max(0) as u64,
                         cached_tokens: counts.cached_tokens.max(0) as u64,
                         cache_creation_tokens: counts.cache_creation_tokens.max(0) as u64,
+                        cache_creation_1h_tokens: counts.cache_creation_1h_tokens.max(0) as u64,
                         reasoning_tokens: counts.reasoning_tokens.max(0) as u64,
                         reasoning_included_in_output: counts.reasoning_included_in_output,
                         status: 200,
@@ -688,13 +702,25 @@ async fn handle_chat_nested(
                             ..Default::default()
                         })
                         .await;
-                    let verdict = classify_with_retry_after(
+                    let claude_error = if target.provider == "claude" {
+                        crate::services::claude_cloak::classify_claude_error(status, &message, &last_headers)
+                    } else {
+                        None
+                    };
+                    if claude_error.as_ref().is_some_and(|c| c.request_scoped) {
+                        return upstream_error_response(status, &message, &last_headers);
+                    }
+                    let claude_reset_ms = claude_error.as_ref().and_then(|c| c.resets_at_ms);
+                    let mut verdict = classify_with_retry_after(
                         &target.provider,
                         status,
                         &message,
                         retry_after.map(Duration::from_secs),
                         now_ms(),
                     );
+                    if let Some(reset_ms) = claude_reset_ms {
+                        verdict = Verdict::Quota { reset_ms };
+                    }
                     if verdict == Verdict::RequestScoped && !(target.provider == "antigravity" && status == 409) {
                         return upstream_error_response(status, &message, &last_headers);
                     }
@@ -705,17 +731,17 @@ async fn handle_chat_nested(
                     }
                     // Upstream auth.js markAccountUnavailable: noauth never falls back or cools down,
                     // otherwise one upstream blip locks every free-provider request.
-                    if conn_id == "noauth" || !hooks.on_account_error(&conn_id, &target.model, status, &message).await {
+                    if conn_id == "noauth" || !hooks.on_account_error_with_reset(&conn_id, &target.model, status, &message, claude_reset_ms).await {
                         return upstream_error_response(status, &message, &last_headers);
                     }
                     if (status == 429 || status >= 500) && let Ok(mut b) = crate::services::provider_breaker::global().lock() { b.failure(&target.provider, &conn_id, Some(&target.model), now_ms()); }
                     match verdict {
                         Verdict::Fixed(d) => cooldowns.set(&conn_id, d),
-                        Verdict::Quota { reset_ms } => cooldowns.set(
-                            &conn_id,
-                            Duration::from_millis(reset_ms.saturating_sub(now_ms()))
-                                .min(MAX_RATE_LIMIT_COOLDOWN),
-                        ),
+                        Verdict::Quota { reset_ms } => {
+                            let d = Duration::from_millis(reset_ms.saturating_sub(now_ms()));
+                            let uncapped = target.provider == "claude" || target.provider == "antigravity";
+                            cooldowns.set(&conn_id, if uncapped { d } else { d.min(MAX_RATE_LIMIT_COOLDOWN) });
+                        }
                         Verdict::Backoff => {
                             cooldowns.backoff(&conn_id);
                         }
