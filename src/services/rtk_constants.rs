@@ -2,17 +2,14 @@
 
 pub const RAW_CAP: usize = 10 * 1024 * 1024;
 pub const MIN_COMPRESS_SIZE: usize = 500;
+pub const NORMALIZE_MIN_CHARS: usize = 400;
 pub const DETECT_WINDOW: usize = 1024;
 pub const GIT_DIFF_HUNK_MAX_LINES: usize = 100;
 pub const GIT_LOG_MAX_LINES: usize = 200;
-pub const DEDUP_LINE_MAX: usize = 2000;
 
 pub const GREP_PER_FILE_MAX: usize = 10;
 pub const FIND_PER_DIR_MAX: usize = 10;
 pub const FIND_TOTAL_DIR_MAX: usize = 20;
-
-pub const STATUS_MAX_FILES: usize = 10;
-pub const STATUS_MAX_UNTRACKED: usize = 10;
 
 pub const LS_EXT_SUMMARY_TOP: usize = 5;
 pub const LS_NOISE_DIRS: &[&str] = &[
@@ -24,8 +21,6 @@ pub const LS_NOISE_DIRS: &[&str] = &[
     "coverage", ".nyc_output", ".DS_Store", "Thumbs.db",
     ".idea", ".vscode", ".vs", "*.egg-info", ".eggs",
 ];
-
-pub const TREE_MAX_LINES: usize = 200;
 
 pub const SEARCH_LIST_PER_DIR_MAX: usize = 10;
 pub const SEARCH_LIST_TOTAL_DIR_MAX: usize = 20;
@@ -48,6 +43,17 @@ pub const FILTER_SMART_TRUNCATE: &str = "smart-truncate";
 pub const FILTER_READ_NUMBERED: &str = "read-numbered";
 pub const FILTER_SEARCH_LIST: &str = "search-list";
 pub const FILTER_BUILD_OUTPUT: &str = "build-output";
+pub const FILTER_PYTEST: &str = "pytest";
+pub const FILTER_GO_TEST: &str = "go-test";
+
+/// Filters disabled from automatic compression because they discard content models need.
+pub const DISABLED_FILTERS: &[&str] = &[
+    FILTER_GIT_LOG,
+    FILTER_GIT_DIFF,
+    FILTER_GREP,
+    FILTER_READ_NUMBERED,
+    FILTER_SMART_TRUNCATE,
+];
 
 #[cfg(test)]
 mod tests {

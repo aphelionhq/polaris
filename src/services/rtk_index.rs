@@ -2,11 +2,182 @@
 // Applied in chatCore on the source-format body (cursor) or translated body (all others).
 
 use serde_json::Value;
+use std::collections::HashMap;
 
 use crate::services::rtk_apply_filter::safe_apply;
 use crate::services::rtk_autodetect::auto_detect_filter;
 
-use crate::services::rtk_constants::{RAW_CAP, MIN_COMPRESS_SIZE};
+use crate::services::rtk_constants::{MIN_COMPRESS_SIZE, NORMALIZE_MIN_CHARS, RAW_CAP};
+
+const READ_TOOL_NAMES: &[&str] = &[
+    "read",
+    "read_file",
+    "readfile",
+    "read_file_v2",
+    "view",
+    "view_file",
+];
+
+fn is_read_tool(name: Option<&str>) -> bool {
+    name.is_some_and(|n| READ_TOOL_NAMES.iter().any(|r| r.eq_ignore_ascii_case(n)))
+}
+
+fn strip_ansi_osc(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b']') {
+            let mut j = i + 2;
+            let mut end = None;
+            while j < bytes.len() {
+                if bytes[j] == 0x07 {
+                    end = Some(j + 1);
+                    break;
+                }
+                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                    end = Some(j + 2);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(after) = end {
+                i = after;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn strip_ansi_csi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_line(line: &str) -> &str {
+    let l = line.strip_suffix('\r').unwrap_or(line);
+    let l = match l.rfind('\r') {
+        Some(pos) => &l[pos + 1..],
+        None => l,
+    };
+    l.trim_end()
+}
+
+pub fn normalize_tool_result(text: &str) -> String {
+    if text.len() < NORMALIZE_MIN_CHARS {
+        return text.to_owned();
+    }
+    let cleaned = if text.contains('\x1b') {
+        let osc = strip_ansi_osc(text);
+        std::borrow::Cow::Owned(strip_ansi_csi(&osc))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let out: String = cleaned
+        .split('\n')
+        .map(normalize_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if out.len() < text.len() {
+        out
+    } else {
+        text.to_owned()
+    }
+}
+
+fn build_tool_name_map(items: &[Value]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(Value::Array(blocks)) = obj.get("content") {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let (Some(id), Some(name)) = (
+                        b.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                        b.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    )
+                {
+                    map.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+        if let Some(Value::Array(tcs)) = obj.get("tool_calls") {
+            for tc in tcs {
+                if let (Some(id), Some(name)) = (
+                    tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    tc.pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    map.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+        if obj.get("type").and_then(Value::as_str) == Some("function_call")
+            && let (Some(call_id), Some(name)) = (
+                obj.get("call_id").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            )
+        {
+            map.insert(call_id.to_owned(), name.to_owned());
+        }
+    }
+    map
+}
+
+fn build_kiro_tool_name_map(state: &serde_json::Map<String, Value>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let collect_msg = |msg: &Value, map: &mut HashMap<String, String>| {
+        if let Some(uses) = msg
+            .pointer("/assistantResponseMessage/toolUses")
+            .and_then(Value::as_array)
+        {
+            for u in uses {
+                if let (Some(id), Some(name)) = (
+                    u.get("toolUseId").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    u.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                ) {
+                    map.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+    };
+    if let Some(Value::Array(hist)) = state.get("history") {
+        for m in hist {
+            collect_msg(m, &mut map);
+        }
+    }
+    if let Some(curr) = state.get("currentMessage") {
+        collect_msg(curr, &mut map);
+    }
+    map
+}
 
 /// Mirrors `HEADROOM_TOOL_OUTPUT_MAX_DEPTH` in `open-sse/rtk/constants.js`.
 const TOOL_OUTPUT_MAX_DEPTH: usize = 8;
@@ -38,6 +209,12 @@ pub fn compress_messages(body: &mut Value, enabled: bool) -> Option<RtkStats> {
         return Some(compress_gemini_format(body));
     }
 
+    let items_ref = body
+        .get("messages")
+        .or_else(|| body.get("input"))
+        .and_then(Value::as_array)?;
+    let tool_names = build_tool_name_map(items_ref);
+
     let items = if body.get("messages").is_some_and(Value::is_array) {
         body.get_mut("messages").and_then(Value::as_array_mut)
     } else if body.get("input").is_some_and(Value::is_array) {
@@ -53,16 +230,21 @@ pub fn compress_messages(body: &mut Value, enabled: bool) -> Option<RtkStats> {
         };
 
         if obj.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            let tool_name = obj
+                .get("call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| tool_names.get(id))
+                .map(String::as_str);
             match obj.get_mut("output") {
                 Some(Value::String(s)) => {
-                    *s = compress_text(s, &mut stats, "openai-responses-string");
+                    *s = compress_text(s, &mut stats, "openai-responses-string", tool_name);
                 }
                 Some(Value::Array(parts)) => {
                     for part in parts.iter_mut() {
                         if part.get("type").and_then(Value::as_str) == Some("input_text")
                             && let Some(Value::String(s)) = part.get_mut("text")
                         {
-                            *s = compress_text(s, &mut stats, "openai-responses-array");
+                            *s = compress_text(s, &mut stats, "openai-responses-array", tool_name);
                         }
                     }
                 }
@@ -72,16 +254,21 @@ pub fn compress_messages(body: &mut Value, enabled: bool) -> Option<RtkStats> {
         }
 
         if obj.get("role").and_then(Value::as_str) == Some("tool") {
+            let tool_name = obj
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| tool_names.get(id))
+                .map(String::as_str);
             match obj.get_mut("content") {
                 Some(Value::String(s)) => {
-                    *s = compress_text(s, &mut stats, "openai-tool");
+                    *s = compress_text(s, &mut stats, "openai-tool", tool_name);
                 }
                 Some(Value::Array(parts)) => {
                     for part in parts.iter_mut() {
                         if part.get("type").and_then(Value::as_str) == Some("text")
                             && let Some(Value::String(s)) = part.get_mut("text")
                         {
-                            *s = compress_text(s, &mut stats, "openai-tool-array");
+                            *s = compress_text(s, &mut stats, "openai-tool-array", tool_name);
                         }
                     }
                 }
@@ -98,16 +285,21 @@ pub fn compress_messages(body: &mut Value, enabled: bool) -> Option<RtkStats> {
                 if block.get("is_error").and_then(Value::as_bool) == Some(true) {
                     continue;
                 }
+                let tool_name = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| tool_names.get(id))
+                    .map(String::as_str);
                 match block.get_mut("content") {
                     Some(Value::String(s)) => {
-                        *s = compress_text(s, &mut stats, "claude-string");
+                        *s = compress_text(s, &mut stats, "claude-string", tool_name);
                     }
                     Some(Value::Array(parts)) => {
                         for part in parts.iter_mut() {
                             if part.get("type").and_then(Value::as_str) == Some("text")
                                 && let Some(Value::String(s)) = part.get_mut("text")
                             {
-                                *s = compress_text(s, &mut stats, "claude-array");
+                                *s = compress_text(s, &mut stats, "claude-array", tool_name);
                             }
                         }
                     }
@@ -135,21 +327,25 @@ fn compress_gemini_format(body: &mut Value) -> RtkStats {
             continue;
         };
         for part in parts.iter_mut() {
+            let tool_name = part
+                .pointer("/functionResponse/name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Some(response) = part.pointer_mut("/functionResponse/response") {
-                compress_gemini_response(response, &mut stats, 0);
+                compress_gemini_response(response, &mut stats, 0, tool_name.as_deref());
             }
         }
     }
     stats
 }
 
-fn compress_gemini_response(value: &mut Value, stats: &mut RtkStats, depth: usize) {
+fn compress_gemini_response(value: &mut Value, stats: &mut RtkStats, depth: usize, tool_name: Option<&str>) {
     if depth > TOOL_OUTPUT_MAX_DEPTH { return; }
     match value {
         // Valid serialized JSON is a structured payload, not plain tool text: leave it intact.
         Value::String(s) => {
             if serde_json::from_str::<Value>(s).is_err() {
-                *s = compress_text(s, stats, "gemini-tool-result");
+                *s = compress_text(s, stats, "gemini-tool-result", tool_name);
             }
         }
         Value::Object(obj) => {
@@ -158,10 +354,10 @@ fn compress_gemini_response(value: &mut Value, stats: &mut RtkStats, depth: usiz
                 return;
             }
             for key in ["result", "output", "content", "text"] {
-                if let Some(child) = obj.get_mut(key) { compress_gemini_response(child, stats, depth + 1); }
+                if let Some(child) = obj.get_mut(key) { compress_gemini_response(child, stats, depth + 1, tool_name); }
             }
         }
-        Value::Array(items) => for item in items.iter_mut() { compress_gemini_response(item, stats, depth + 1); },
+        Value::Array(items) => for item in items.iter_mut() { compress_gemini_response(item, stats, depth + 1, tool_name); },
         _ => {}
     }
 }
@@ -171,19 +367,20 @@ fn compress_kiro_format(body: &mut Value) -> RtkStats {
     let Some(state) = body.get_mut("conversationState").and_then(Value::as_object_mut) else {
         return stats;
     };
+    let tool_names = build_kiro_tool_name_map(state);
 
     if let Some(Value::Array(hist)) = state.get_mut("history") {
         for msg in hist.iter_mut() {
-            compress_kiro_msg(msg, &mut stats);
+            compress_kiro_msg(msg, &mut stats, &tool_names);
         }
     }
     if let Some(curr) = state.get_mut("currentMessage") {
-        compress_kiro_msg(curr, &mut stats);
+        compress_kiro_msg(curr, &mut stats, &tool_names);
     }
     stats
 }
 
-fn compress_kiro_msg(msg: &mut Value, stats: &mut RtkStats) {
+fn compress_kiro_msg(msg: &mut Value, stats: &mut RtkStats, tool_names: &HashMap<String, String>) {
     let Some(tool_results) = msg
         .get_mut("userInputMessage")
         .and_then(|u| u.get_mut("userInputMessageContext"))
@@ -196,17 +393,22 @@ fn compress_kiro_msg(msg: &mut Value, stats: &mut RtkStats) {
         if tr.get("status").and_then(Value::as_str) == Some("error") {
             continue;
         }
+        let tool_name = tr
+            .get("toolUseId")
+            .and_then(Value::as_str)
+            .and_then(|id| tool_names.get(id))
+            .map(String::as_str);
         if let Some(Value::Array(content)) = tr.get_mut("content") {
             for part in content.iter_mut() {
                 if let Some(Value::String(s)) = part.get_mut("text") {
-                    *s = compress_text(s, stats, "kiro-tool-result");
+                    *s = compress_text(s, stats, "kiro-tool-result", tool_name);
                 }
             }
         }
     }
 }
 
-fn compress_text(text: &str, stats: &mut RtkStats, _shape: &'static str) -> String {
+fn compress_text(text: &str, stats: &mut RtkStats, _shape: &'static str, tool_name: Option<&str>) -> String {
     let bytes_in = text.len();
     stats.bytes_before += bytes_in;
 
@@ -215,21 +417,39 @@ fn compress_text(text: &str, stats: &mut RtkStats, _shape: &'static str) -> Stri
         return text.to_owned();
     }
 
-    let Some(kind) = auto_detect_filter(text) else {
+    if is_read_tool(tool_name) {
         stats.bytes_after += bytes_in;
         return text.to_owned();
+    }
+
+    let base = if tool_name.is_some_and(|n| !n.is_empty()) {
+        normalize_tool_result(text)
+    } else {
+        text.to_owned()
     };
 
-    let out = safe_apply(Some(kind.filter_fn()), kind.name(), text);
+    let kind = auto_detect_filter(&base);
+    let mut out = match kind {
+        Some(k) => safe_apply(Some(k.filter_fn()), k.name(), &base),
+        None => base.clone(),
+    };
+
+    // A filter that saves nothing must not discard the normalisation.
+    if out.is_empty() || out.len() >= bytes_in {
+        out = base.clone();
+    }
     if out.is_empty() || out.len() >= bytes_in {
         stats.bytes_after += bytes_in;
         return text.to_owned();
     }
 
+    let filter = match kind {
+        Some(k) if out != base => k.name(),
+        _ => "normalize",
+    };
+
     stats.bytes_after += out.len();
-    stats.hits.push(RtkHit {
-        filter: kind.name(),
-    });
+    stats.hits.push(RtkHit { filter });
     out
 }
 
@@ -280,12 +500,12 @@ mod tests {
         }
     }
 
-    fn git_diff_fixture() -> String {
-        let mut out = String::from("diff --git a/src/big.rs b/src/big.rs\nindex 1111111..2222222 100644\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1,600 +1,600 @@\n");
-        for i in 0..600 {
-            out.push_str(&format!("-old line {i} repeated content for compression parity\n"));
-            out.push_str(&format!("+new line {i} repeated content for compression parity\n"));
+    fn build_noise_fixture() -> String {
+        let mut out = String::new();
+        for i in 0..80 {
+            out.push_str(&format!("   Compiling crate_{i} v0.1.{i}\n"));
         }
+        out.push_str("    Finished `release` profile in 4.20s");
         out
     }
 
@@ -305,8 +525,8 @@ mod tests {
     }
 
     #[test]
-    fn compresses_native_and_enveloped_gemini_git_diff_tool_outputs() {
-        let diff = git_diff_fixture();
+    fn compresses_native_and_enveloped_gemini_build_tool_outputs() {
+        let diff = build_noise_fixture();
         for wrapped in [false, true] {
             let contents = gemini_contents(&diff);
             let mut body = if wrapped {
@@ -405,5 +625,120 @@ mod tests {
         assert_eq!(stats.hits.len(), 2);
         assert!(stats.bytes_after < stats.bytes_before);
         assert!(format_rtk_log(&stats).unwrap().contains("[RTK] saved"));
+    }
+
+    #[test]
+    fn lossy_filters_stay_disabled_in_compress_messages() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n@@ -1,5 +1,5 @@\n".to_owned() + &"-old line padding content\n+new line padding content\n".repeat(40);
+        let grep_out: String = (1..40).map(|i| format!("src/f.rs:{i}: let val_{i} = \"padding line for grep\";\n")).collect();
+        let stack = "TypeError: cannot read property 'id'\n".to_owned() + &"    at getUser (/app/src/user.js:42:17)\n".repeat(20);
+        let numbered: String = (1..=400).map(|i| format!("{i:>4}|fn line_{i}() {{ let value = {i}; }}")).collect::<Vec<_>>().join("\n");
+        let unique: String = (0..400).map(|i| format!("unique diagnostic entry #{i} value")).collect::<Vec<_>>().join("\n");
+        let log_with_err: String = (0..30)
+            .map(|i| format!("2026-01-01 12:00:{i:02} INFO boot step #{i} complete\n"))
+            .collect::<String>()
+            + "ERROR fatal exit";
+
+        let mut body = json!({
+            "messages": [
+                {"role": "tool", "content": diff.clone()},
+                {"role": "tool", "content": grep_out.clone()},
+                {"role": "tool", "content": stack.clone()},
+                {"role": "tool", "content": numbered.clone()},
+                {"role": "tool", "content": unique.clone()},
+                {"role": "tool", "content": log_with_err.clone()}
+            ]
+        });
+        let stats = compress_messages(&mut body, true).unwrap();
+        assert!(stats.hits.iter().all(|h| h.filter != "git-diff" && h.filter != "grep" && h.filter != "read-numbered" && h.filter != "smart-truncate"));
+        assert_eq!(body["messages"][0]["content"], diff);
+        assert_eq!(body["messages"][1]["content"], grep_out);
+        assert_eq!(body["messages"][2]["content"], stack);
+        assert_eq!(body["messages"][3]["content"], numbered);
+        assert_eq!(body["messages"][4]["content"], unique);
+        assert_eq!(body["messages"][5]["content"], log_with_err);
+    }
+
+    #[test]
+    fn normalize_tool_result_and_read_exemption_work_across_shapes() {
+        let raw = "\x1b]0;build\x07\x1b[32mprogress 10%\rprogress 50%\rprogress 100%\x1b[0m   \r\n".to_owned() + &"ok line   \r\n".repeat(30);
+        let norm = normalize_tool_result(&raw);
+        assert!(!norm.contains('\x1b'));
+        assert!(!norm.contains("progress 10%"));
+        assert!(norm.contains("progress 100%\nok line\n"));
+        assert_eq!(normalize_tool_result("\x1b[31mshort\x1b[0m   "), "\x1b[31mshort\x1b[0m   ");
+
+        let dirty_log: String = (0..25)
+            .map(|i| format!("\x1b[32munique log entry #{i} with trailing spaces    \r\n"))
+            .collect();
+        // OpenAI Read is exempt; Bash is normalized
+        let mut oai = json!({
+            "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c_read", "function": {"name": "Read"}},
+                    {"id": "c_bash", "function": {"name": "Bash"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c_read", "content": dirty_log.clone()},
+                {"role": "tool", "tool_call_id": "c_bash", "content": dirty_log.clone()},
+                {"role": "tool", "content": dirty_log.clone()}
+            ]
+        });
+        let stats = compress_messages(&mut oai, true).unwrap();
+        assert_eq!(oai["messages"][1]["content"], dirty_log);
+        assert_eq!(oai["messages"][2]["content"], normalize_tool_result(&dirty_log));
+        assert_eq!(oai["messages"][3]["content"], dirty_log);
+        assert!(stats.hits.iter().any(|h| h.filter == "normalize"));
+
+        // Claude read_file / view exempt
+        let mut claude = json!({
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "u1", "name": "read_file"},
+                    {"type": "tool_use", "id": "u2", "name": "Bash"}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "u1", "content": dirty_log.clone()},
+                    {"type": "tool_result", "tool_use_id": "u2", "content": dirty_log.clone()}
+                ]}
+            ]
+        });
+        let _ = compress_messages(&mut claude, true).unwrap();
+        assert_eq!(claude["messages"][1]["content"][0]["content"], dirty_log);
+        assert_ne!(claude["messages"][1]["content"][1]["content"], dirty_log);
+
+        // Gemini read exempt
+        let mut gemini = json!({
+            "contents": [{"parts": [
+                {"functionResponse": {"name": "view", "response": {"result": dirty_log.clone()}}},
+                {"functionResponse": {"name": "shell", "response": {"result": dirty_log.clone()}}}
+            ]}]
+        });
+        let _ = compress_messages(&mut gemini, true).unwrap();
+        assert_eq!(gemini["contents"][0]["parts"][0]["functionResponse"]["response"]["result"], dirty_log);
+        assert_ne!(gemini["contents"][0]["parts"][1]["functionResponse"]["response"]["result"], dirty_log);
+    }
+
+    #[test]
+    fn compress_messages_runs_pytest_and_go_test_end_to_end() {
+        let pytest_out = format!(
+            "============================= test session starts ==============================\n{}\n=================================== FAILURES ===================================\n_________________________________ test_x _______________________________________\nAssertionError: expected 1 got 2{}",
+            "tests/test_a.py .".repeat(30),
+            "\n    assert line".repeat(20)
+        );
+        let mut body = json!({"messages": [{"role": "tool", "content": pytest_out}]});
+        let stats = compress_messages(&mut body, true).unwrap();
+        assert_eq!(stats.hits.len(), 1);
+        assert_eq!(stats.hits[0].filter, "pytest");
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("AssertionError: expected 1 got 2"));
+
+        let go_stream: String = (0..15)
+            .map(|i| format!("{{\"Action\":\"pass\",\"Package\":\"example.com/p\",\"Test\":\"TestPass{i}\"}}\n"))
+            .collect::<String>()
+            + "{\"Action\":\"output\",\"Package\":\"example.com/p\",\"Test\":\"TestBroken\",\"Output\":\"expected true, got false\\n\"}\n{\"Action\":\"fail\",\"Package\":\"example.com/p\",\"Test\":\"TestBroken\"}\n";
+        let mut go_body = json!({"messages": [{"role": "tool", "content": go_stream}]});
+        let gstats = compress_messages(&mut go_body, true).unwrap();
+        assert_eq!(gstats.hits.len(), 1);
+        assert_eq!(gstats.hits[0].filter, "go-test");
+        assert!(go_body["messages"][0]["content"].as_str().unwrap().contains("expected true, got false"));
     }
 }

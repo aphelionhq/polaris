@@ -1,16 +1,20 @@
 // Port of autodetect.js (rtk/src/cmds/system/pipe_cmd.rs)
-// Detection order: git-log -> git-diff -> git-status -> build-output -> grep -> find -> tree -> ls
+// Detection order: git-log -> git-diff -> git-status -> pytest -> go-test -> build-output -> grep -> find -> tree -> ls
 //                  -> search-list -> read-numbered -> dedup-log -> smart-truncate -> None
 
 use crate::services::rtk_filters;
 
-use crate::services::rtk_constants::{DETECT_WINDOW, SMART_TRUNCATE_MIN_LINES, READ_NUMBERED_MIN_HIT_RATIO};
+use crate::services::rtk_constants::{
+    DETECT_WINDOW, DISABLED_FILTERS, READ_NUMBERED_MIN_HIT_RATIO, SMART_TRUNCATE_MIN_LINES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
     GitLog,
     GitDiff,
     GitStatus,
+    Pytest,
+    GoTest,
     BuildOutput,
     Grep,
     Find,
@@ -28,6 +32,8 @@ impl FilterKind {
             Self::GitLog => crate::services::rtk_constants::FILTER_GIT_LOG,
             Self::GitDiff => crate::services::rtk_constants::FILTER_GIT_DIFF,
             Self::GitStatus => crate::services::rtk_constants::FILTER_GIT_STATUS,
+            Self::Pytest => crate::services::rtk_constants::FILTER_PYTEST,
+            Self::GoTest => crate::services::rtk_constants::FILTER_GO_TEST,
             Self::BuildOutput => crate::services::rtk_constants::FILTER_BUILD_OUTPUT,
             Self::Grep => crate::services::rtk_constants::FILTER_GREP,
             Self::Find => crate::services::rtk_constants::FILTER_FIND,
@@ -45,6 +51,8 @@ impl FilterKind {
             Self::GitLog => |s| rtk_filters::git_log(s, crate::services::rtk_constants::GIT_LOG_MAX_LINES),
             Self::GitDiff => |s| rtk_filters::git_diff(s, 500),
             Self::GitStatus => rtk_filters::git_status,
+            Self::Pytest => rtk_filters::pytest,
+            Self::GoTest => rtk_filters::go_test,
             Self::BuildOutput => rtk_filters::build_output,
             Self::Grep => rtk_filters::grep,
             Self::Find => rtk_filters::find,
@@ -130,6 +138,11 @@ fn is_mostly_porcelain(head: &str) -> bool {
     if lines.len() < 3 {
         return false;
     }
+    // Padded numbered lines (`   200|...`) satisfy `^[ ][ ]<ws><non-ws>`; reject before porcelain.
+    let num_hits = lines.iter().filter(|l| is_read_numbered_line(l)).count();
+    if (num_hits as f64) / (lines.len() as f64) >= 0.6 {
+        return false;
+    }
     let hits = lines.iter().filter(|l| is_porcelain_line(l)).count();
     (hits as f64) / (lines.len() as f64) >= 0.6
 }
@@ -183,7 +196,7 @@ fn is_read_numbered_line(line: &str) -> bool {
     let Some((num, _)) = line.split_once('|') else {
         return false;
     };
-    let t = num.trim();
+    let t = num.trim_start();
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
 }
 
@@ -205,7 +218,17 @@ fn is_line_numbered(lines: &[&str]) -> bool {
     (hits as f64) / (non_empty as f64) >= READ_NUMBERED_MIN_HIT_RATIO
 }
 
+/// Detect shape and gate out disabled lossy filters without falling through.
 pub fn auto_detect_filter(text: &str) -> Option<FilterKind> {
+    let kind = detect_filter(text)?;
+    if DISABLED_FILTERS.contains(&kind.name()) {
+        return None;
+    }
+    Some(kind)
+}
+
+/// Raw shape detection ignoring `DISABLED_FILTERS`.
+pub fn detect_filter(text: &str) -> Option<FilterKind> {
     let head = floor_char_boundary(text, DETECT_WINDOW);
 
     if is_git_log(head) {
@@ -216,6 +239,12 @@ pub fn auto_detect_filter(text: &str) -> Option<FilterKind> {
     }
     if is_git_status_header(head) {
         return Some(FilterKind::GitStatus);
+    }
+    if head.contains("=== test session starts") {
+        return Some(FilterKind::Pytest);
+    }
+    if rtk_filters::is_go_test_json(head) {
+        return Some(FilterKind::GoTest);
     }
     if is_build_output(head) {
         return Some(FilterKind::BuildOutput);
@@ -269,24 +298,65 @@ mod tests {
     #[test]
     fn detects_common_tool_outputs() {
         assert_eq!(
-            auto_detect_filter("commit 1234567\nAuthor: a\nDate: b"),
+            detect_filter("commit 1234567\nAuthor: a\nDate: b"),
             Some(FilterKind::GitLog)
         );
         assert_eq!(
-            auto_detect_filter("diff --git a/x b/x\n@@ -1 +1 @@"),
+            auto_detect_filter("commit 1234567\nAuthor: a\nDate: b"),
+            None
+        );
+        assert_eq!(
+            detect_filter("diff --git a/x b/x\n@@ -1 +1 @@"),
             Some(FilterKind::GitDiff)
+        );
+        assert_eq!(
+            auto_detect_filter("diff --git a/x b/x\n@@ -1 +1 @@"),
+            None
         );
         assert_eq!(
             auto_detect_filter("   Compiling foo v0.1.0\n   Finished dev"),
             Some(FilterKind::BuildOutput)
         );
         assert_eq!(
-            auto_detect_filter("src/a.rs:10: fn main() {}"),
+            detect_filter("src/a.rs:10: fn main() {}"),
             Some(FilterKind::Grep)
+        );
+        assert_eq!(
+            auto_detect_filter("src/a.rs:10: fn main() {}"),
+            None
         );
         assert_eq!(
             auto_detect_filter("./a.rs\n./b.rs\n./c.rs"),
             Some(FilterKind::Find)
+        );
+        assert_eq!(
+            auto_detect_filter("============================= test session starts ==============================\ncollected 2 items"),
+            Some(FilterKind::Pytest)
+        );
+        assert_eq!(
+            auto_detect_filter("{\"Time\":\"2026-01-01T00:00:00Z\",\"Action\":\"run\",\"Package\":\"example.com/p\",\"Test\":\"TestA\"}\n"),
+            Some(FilterKind::GoTest)
+        );
+    }
+
+    #[test]
+    fn disabled_filters_do_not_fall_through_and_padded_numbered_not_porcelain() {
+        let diff_with_compiling = "diff --git a/src/a.rs b/src/a.rs\nindex 111..222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n+   Compiling app v0.1.0\n";
+        assert_eq!(detect_filter(diff_with_compiling), Some(FilterKind::GitDiff));
+        assert_eq!(auto_detect_filter(diff_with_compiling), None);
+
+        let log_with_diff = "commit abcdef1234567\nAuthor: dev\nDate: Mon\n\ndiff --git a/a b/a\n";
+        assert_eq!(detect_filter(log_with_diff), Some(FilterKind::GitLog));
+        assert_eq!(auto_detect_filter(log_with_diff), None);
+
+        let padded_numbered: String = (200..240)
+            .map(|n| format!("{n:>6}|func foo() error {{ return nil }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(auto_detect_filter(&padded_numbered), Some(FilterKind::GitStatus));
+        assert_eq!(
+            auto_detect_filter("## main\n M src/a.js\n?? new.txt\nA  src/b.js"),
+            Some(FilterKind::GitStatus)
         );
     }
 }
