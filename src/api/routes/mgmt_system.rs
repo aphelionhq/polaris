@@ -91,19 +91,21 @@ mod tests {
     use crate::api::routes::test_support::call;
     use axum::body::Body;
     use axum::http::{Method, Request};
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use sqlx::PgPool;
+    use std::sync::Arc;
     use tower::ServiceExt;
-    fn sys_app() -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let db = Arc::new(Mutex::new(db));
-        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
-        (routes().with_state(state), db)
+    async fn sys_app() -> (Router, PgPool) {
+        let pool = crate::db::test_pool().await;
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
+        (routes().with_state(state), pool)
     }
     #[tokio::test]
     async fn init_locale_and_shutdown_work() {
-        let (app, _) = sys_app();
+        let (app, _) = sys_app().await;
         let res = app
             .clone()
             .oneshot(Request::get("/api/init").body(Body::empty()).unwrap())

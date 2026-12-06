@@ -1,7 +1,7 @@
 use super::{empty_stats, names};
 use crate::db::{api_key_bucket, mask_key};
-use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value, json};
+use sqlx::{PgPool, QueryBuilder};
 use std::collections::HashMap;
 
 fn text<'a>(value: &'a Value, field: &str) -> &'a str {
@@ -43,21 +43,23 @@ fn bucket_parts(segment: &str) -> Option<(&str, &str)> {
         .then_some((mask, hash))
 }
 
-pub(super) fn aggregate_daily(
-    db: &Connection,
+pub(super) async fn aggregate_daily(
+    db: &PgPool,
     start: Option<&str>,
     end: Option<&str>,
     connections: &HashMap<String, String>,
-) -> rusqlite::Result<Value> {
-    let transaction = db.unchecked_transaction()?;
+) -> sqlx::Result<Value> {
+    let mut tx = db.begin().await?;
     let nodes = names(
         db,
-        "SELECT id,name FROM providerNodes WHERE name IS NOT NULL AND name != ''",
-    );
+        "SELECT id, name FROM providerNodes WHERE name IS NOT NULL AND name <> ''",
+    )
+    .await;
     let keys = names(
         db,
-        "SELECT trim(key),name FROM apiKeys WHERE name IS NOT NULL AND name != ''",
-    );
+        "SELECT btrim(key), name FROM apiKeys WHERE name IS NOT NULL AND name <> ''",
+    )
+    .await;
     let hashes: HashMap<String, String> = keys
         .iter()
         .map(|(key, name)| {
@@ -72,29 +74,20 @@ pub(super) fn aggregate_daily(
             (hash.to_owned(), name.clone())
         })
         .collect();
-    let mut conditions = Vec::new();
-    let mut params = Vec::new();
-    if let Some(start) = start {
-        conditions.push("dateKey >= ?");
-        params.push(start);
+    let mut qb: QueryBuilder<'_, sqlx::Postgres> =
+        QueryBuilder::new("SELECT dateKey, data FROM usageDaily");
+    let mut sep = " WHERE ";
+    if let Some(s) = start {
+        qb.push(sep).push("dateKey >= ").push_bind(s);
+        sep = " AND ";
     }
-    if let Some(end) = end {
-        conditions.push("dateKey <= ?");
-        params.push(end);
+    if let Some(e) = end {
+        qb.push(sep).push("dateKey <= ").push_bind(e);
     }
-    let filter = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
+    qb.push(" ORDER BY dateKey ASC");
+    let rows: Vec<(String, String)> = qb.build_query_as().fetch_all(&mut *tx).await?;
     let mut out = empty_stats();
-    let mut stmt = db.prepare(&format!(
-        "SELECT dateKey,data FROM usageDaily {filter} ORDER BY dateKey ASC"
-    ))?;
-    let mut rows = stmt.query(params_from_iter(params))?;
-    while let Some(row) = rows.next()? {
-        let date: String = row.get(0)?;
-        let data: String = row.get(1)?;
+    for (date, data) in rows {
         let day: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
         for (total, field) in [
             ("totalRequests", "requests"),
@@ -235,20 +228,26 @@ pub(super) fn aggregate_daily(
             }
         }
     }
-    drop(rows);
-    drop(stmt);
     // ponytail: only recent history supplies exact timestamps, older entries retain dateKey.
     // Node deliberately does not constrain this overlay to a custom range.
-    let mut stmt = db.prepare("SELECT MAX(timestamp),provider,model,connectionId,apiKey,endpoint FROM usageHistory WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 days') GROUP BY provider,model,connectionId,apiKey,endpoint")?;
-    let mut compare = db.prepare("SELECT julianday(?1) > julianday(?2)")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let ts: String = row.get(0)?;
-        let provider: Option<String> = row.get(1)?;
-        let model: Option<String> = row.get(2)?;
-        let connection: Option<String> = row.get(3)?;
-        let api_key: Option<String> = row.get(4)?;
-        let endpoint: Option<String> = row.get(5)?;
+    let cutoff = crate::db::iso_offset_days(-2);
+    let recent_rows: Vec<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT MAX(timestamp), provider, model, connectionId, apiKey, endpoint
+         FROM usageHistory WHERE timestamp >= $1
+         GROUP BY provider, model, connectionId, apiKey, endpoint",
+    )
+    .bind(&cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (ts_opt, provider, model, connection, api_key, endpoint) in recent_rows {
+        let Some(ts) = ts_opt else { continue };
         let provider = provider.as_deref().unwrap_or("");
         let model = model.as_deref().unwrap_or("null");
         let fallback = if provider.is_empty() {
@@ -292,20 +291,13 @@ pub(super) fn aggregate_daily(
         }
         for (section, key) in targets {
             if let Some(target) = out[section].get_mut(&key) {
-                let newer: bool = compare
-                    .query_row([&ts, target["lastUsed"].as_str().unwrap_or("")], |r| {
-                        r.get::<_, Option<bool>>(0)
-                    })
-                    .map(|v| v.unwrap_or(false))?;
+                let newer = crate::db::is_after(&ts, target["lastUsed"].as_str().unwrap_or(""));
                 if newer {
                     target["lastUsed"] = json!(ts);
                 }
             }
         }
     }
-    drop(rows);
-    drop(stmt);
-    drop(compare);
-    transaction.commit()?;
+    tx.commit().await?;
     Ok(out)
 }

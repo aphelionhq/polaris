@@ -244,17 +244,18 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                             .to_owned();
                         if ct.starts_with("image/") {
                             let bytes = res.bytes().await.unwrap_or_default();
+                            let key_id = crate::server::api_key_id(state, headers).await;
                             crate::services::modality_usage::record_modality_usage(
                                 state,
                                 provider,
                                 model,
                                 creds.as_ref().map(|c| c.connection_id.as_str()),
-                                crate::server::api_key_id(state, headers).as_deref(),
+                                key_id.as_deref(),
                                 "/v1/images/generations",
                                 0,
                                 0,
                                 "request-only",
-                            );
+                            ).await;
                             if binary { return AttemptOutcome::Success(binary_image(bytes.to_vec())); }
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                             let created = std::time::SystemTime::now()
@@ -274,12 +275,13 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                             Ok(data) => {
                                 let (prompt_tokens, completion_tokens) =
                                     crate::services::modality_usage::reported_tokens(&data["usage"]);
+                                let key_id = crate::server::api_key_id(state, headers).await;
                                 crate::services::modality_usage::record_modality_usage(
                                     state,
                                     provider,
                                     model,
                                     creds.as_ref().map(|c| c.connection_id.as_str()),
-                                    crate::server::api_key_id(state, headers).as_deref(),
+                                    key_id.as_deref(),
                                     "/v1/images/generations",
                                     prompt_tokens,
                                     completion_tokens,
@@ -288,7 +290,7 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                                     } else {
                                         "request-only"
                                     },
-                                );
+                                ).await;
                                 let normalized = normalize_openai_shape(data, prompt);
                                 if binary {
                                     if let Some(bytes) = normalized["data"][0]["b64_json"].as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {

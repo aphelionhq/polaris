@@ -97,24 +97,27 @@ pub(crate) mod test_support {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
-    use rusqlite::Connection;
     use serde_json::Value;
-    use std::sync::{Arc, Mutex};
+    use sqlx::PgPool;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    /// v1 router over an in-memory DB with one active key `sk-test` ("Test key", id `k1`).
-    pub fn app() -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute(
+    /// v1 router over an isolated PG test schema with one active key `sk-test` ("Test key", id `k1`).
+    pub async fn app() -> (Router, PgPool) {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
             "INSERT INTO apiKeys(id,key,name,createdAt,isActive,accessRestricted,accessAllow) \
              VALUES('k1','sk-test','Test key','2026-01-01T00:00:00.000Z',1,0,'[]')",
-            [],
         )
+        .execute(&pool)
+        .await
         .unwrap();
-        let db = Arc::new(Mutex::new(db));
-        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
-        (super::v1().with_state(state), db)
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
+        (super::v1().with_state(state), pool)
     }
 
     pub async fn call(app: Router, req: Request<Body>) -> (StatusCode, Value) {

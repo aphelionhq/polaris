@@ -15,11 +15,11 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, LockResult, TryLockError, atomic::{AtomicUsize, Ordering}},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -30,52 +30,18 @@ pub(crate) fn shutdown_notify() -> &'static tokio::sync::Notify {
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) db: Arc<Mutex<Connection>>,
-    pub(crate) read: Arc<ReadPool>,
+    pub(crate) db: PgPool,
     pub(crate) executor: Arc<HttpExecutor>,
     pub(crate) jwt_secret: Option<Vec<u8>>,
 }
 
-pub(crate) enum ReadPool {
-    Shared(Arc<Mutex<Connection>>),
-    Pool { connections: Vec<Mutex<Connection>>, next: AtomicUsize },
-}
-
-impl ReadPool {
-    fn new(db: Arc<Mutex<Connection>>) -> anyhow::Result<Self> {
-        let path = db.lock().unwrap_or_else(|e| e.into_inner())
-            .path().filter(|path| !path.is_empty()).map(std::path::PathBuf::from);
-        let Some(path) = path else { return Ok(Self::Shared(db)); };
-        let connections = (0..2).map(|_| crate::db::open_readonly(&path).map(Mutex::new))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Self::Pool { connections, next: AtomicUsize::new(0) })
-    }
-
-    pub(crate) fn get(&self) -> LockResult<MutexGuard<'_, Connection>> {
-        match self {
-            Self::Shared(db) => db.lock(),
-            Self::Pool { connections, next } => {
-                for connection in connections {
-                    match connection.try_lock() {
-                        Ok(guard) => return Ok(guard),
-                        Err(TryLockError::Poisoned(error)) => return Err(error),
-                        Err(TryLockError::WouldBlock) => {}
-                    }
-                }
-                connections[next.fetch_add(1, Ordering::Relaxed) % connections.len()].lock()
-            }
-        }
-    }
-}
-
 impl AppState {
-    pub(crate) fn new(db: Arc<Mutex<Connection>>, executor: Arc<HttpExecutor>, jwt_secret: Option<Vec<u8>>) -> Self {
-        let read = Arc::new(ReadPool::new(Arc::clone(&db)).expect("read-only database pool"));
-        Self { db, read, executor, jwt_secret }
+    pub(crate) fn new(db: PgPool, executor: Arc<HttpExecutor>, jwt_secret: Option<Vec<u8>>) -> Self {
+        Self { db, executor, jwt_secret }
     }
 }
 
-pub fn router(db: Connection) -> Router {
+pub fn router(db: PgPool) -> Router {
     let secret = std::env::var("JWT_SECRET")
         .ok()
         .or_else(|| {
@@ -85,7 +51,7 @@ pub fn router(db: Connection) -> Router {
                 .and_then(|d| std::fs::read_to_string(format!("{d}/jwt-secret")).ok())
         })
         .map(|s| s.trim().as_bytes().to_vec());
-    let (router, db) = make_router_with_db(Arc::new(Mutex::new(db)), secret);
+    let (router, db) = make_router_with_db(db, secret);
     crate::api::routes::mgmt_settings::start_auto_backup(db.clone());
     crate::api::routes::mgmt_settings::start_maintenance(db);
     crate::api::routes::mgmt_models::start_catalog_sync();
@@ -93,8 +59,8 @@ pub fn router(db: Connection) -> Router {
 }
 
 #[cfg(test)]
-fn make_router(db: Connection, jwt_secret: Option<Vec<u8>>) -> Router {
-    make_router_with_db(Arc::new(Mutex::new(db)), jwt_secret).0
+fn make_router(db: PgPool, jwt_secret: Option<Vec<u8>>) -> Router {
+    make_router_with_db(db, jwt_secret).0
 }
 
 /// Any management write can change the `/v1/models` set (connections, combos, aliases, keys,
@@ -108,14 +74,18 @@ async fn invalidate_models_cache_on_write(request: axum::extract::Request, next:
     response
 }
 
-/// Builds the router around a shared DB handle. The handle lets tests inspect rows.
+/// Builds the router around a shared DB pool. The pool lets tests inspect rows.
 fn make_router_with_db(
-    db: Arc<Mutex<Connection>>,
+    db: PgPool,
     jwt_secret: Option<Vec<u8>>,
-) -> (Router, Arc<Mutex<Connection>>) {
+) -> (Router, PgPool) {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS))
+        .build()
+        .expect("valid HTTP client");
     let state = AppState::new(
-        Arc::clone(&db),
-        Arc::new(HttpExecutor(reqwest::Client::builder().connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS)).build().expect("valid HTTP client"))),
+        db.clone(),
+        Arc::new(HttpExecutor::new(client, db.clone())),
         jwt_secret,
     );
     let management = Router::new()
@@ -203,8 +173,8 @@ fn make_router_with_db(
     (router, db)
 }
 
-fn dashboard_tunnel_blocked(s: &AppState, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
-    let Ok(settings) = s.db.lock().map_err(|_| ()).and_then(|db| crate::db::settings_get(&db).map_err(|_| ())) else {
+async fn dashboard_tunnel_blocked(s: &AppState, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    let Ok(settings) = crate::db::settings_get(&s.db).await else {
         return true;
     };
     if settings["tunnelDashboardAccess"] == true {
@@ -230,7 +200,7 @@ async fn upstream_ui(root: &std::path::Path, s: &AppState, req: axum::extract::R
         return (StatusCode::NOT_FOUND, Json(json!({"error":"Not found"}))).into_response();
     }
     let gated = path == "/dashboard" || path.starts_with("/dashboard/");
-    if gated && (dashboard_tunnel_blocked(s, req.headers(), req.uri())
+    if gated && (dashboard_tunnel_blocked(s, req.headers(), req.uri()).await
         || !has_valid_auth_cookie(req.headers(), s.jwt_secret.as_deref())) {
         return Redirect::to("/login").into_response();
     }
@@ -377,25 +347,38 @@ async fn dashboard_page_auth(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if dashboard_tunnel_blocked(&s, request.headers(), request.uri())
+    if dashboard_tunnel_blocked(&s, request.headers(), request.uri()).await
         || !has_valid_auth_cookie(request.headers(), s.jwt_secret.as_deref()) {
         return Redirect::to("/login").into_response();
     }
     next.run(request).await
 }
 
-fn quota_verdict(db: &Connection, key_id: &str, key: &str) -> Option<Value> {
-    let raw = crate::db::kv_get(db, "keyQuotas", key_id).ok()??;
+async fn quota_verdict(pool: &PgPool, key_id: &str, key: &str) -> Option<Value> {
+    let raw = crate::db::kv_get(pool, "keyQuotas", key_id).await.ok()??;
     let q: Value = serde_json::from_str(&raw).ok()?;
     if q["enabled"] == false { return None; }
     let limit = q["limit"].as_i64().filter(|n| *n > 0)?;
     let hours = q["windowHours"].as_i64().filter(|h| [24, 168, 720].contains(h)).unwrap_or(24);
-    let modifier = format!("-{hours} hours");
-    let (used, cost): (i64, f64) = db.query_row("SELECT COALESCE(SUM(COALESCE(promptTokens,0)+COALESCE(completionTokens,0)),0), COALESCE(SUM(cost),0) FROM usageHistory WHERE (apiKey=?1 OR apiKey=?2) AND timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ','now',?3)", rusqlite::params![key_id, key, modifier], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    let cutoff = crate::db::iso_offset_secs(-(hours * 3600));
+    let (used, cost): (i64, f64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(COALESCE(promptTokens,0)+COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(cost),0)::double precision FROM usageHistory WHERE (apiKey = $1 OR apiKey = $2) AND timestamp >= $3",
+    )
+    .bind(key_id)
+    .bind(key)
+    .bind(&cutoff)
+    .fetch_one(pool)
+    .await
+    .ok()?;
     let cost_limit = q["costLimit"].as_f64().filter(|n| *n > 0.0);
     let cost_blocked = used < limit && cost_limit.is_some_and(|n| cost >= n);
     if used < limit && !cost_blocked { return None; }
-    let name: Option<String> = db.query_row("SELECT name FROM apiKeys WHERE id=?1", [key_id], |r| r.get(0)).ok().flatten();
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM apiKeys WHERE id = $1")
+        .bind(key_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
     Some(json!({"keyName":name,"used":used,"limit":limit,"windowHours":hours,"costBlocked":cost_blocked,"costUsed":if cost_blocked { Some(cost) } else { None },"costLimit":cost_limit}))
 }
 
@@ -421,12 +404,25 @@ async fn api_auth(
                 .or_else(|| headers.get("x-goog-api-key"))
                 .and_then(|v| v.to_str().ok())
         });
-    let Some((key_id, restricted, allow)) = key.and_then(|key| s.db.lock().ok().and_then(|db| db.query_row("SELECT id, COALESCE(accessRestricted,0), accessAllow FROM apiKeys WHERE key=?1 AND isActive=1 AND (expiresAt IS NULL OR expiresAt > strftime('%Y-%m-%dT%H:%M:%fZ','now'))", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))).optional().ok().flatten())) else {
+    let Some(key_str) = key else {
         return unauthorized();
     };
-    let raw_key = key.unwrap_or("").to_owned();
+    let now_str = crate::db::now_iso();
+    let row: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(accessRestricted,0)::bigint, id, accessAllow FROM apiKeys WHERE key = $1 AND isActive = 1 AND (expiresAt IS NULL OR expiresAt > $2)",
+    )
+    .bind(key_str)
+    .bind(&now_str)
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten();
+    let Some((restricted, key_id, allow)) = row else {
+        return unauthorized();
+    };
+    let raw_key = key_str.to_owned();
     if restricted != 0 {
-        let access = match s.db.lock() { Ok(db) => crate::services::key_access::KeyAccess::load(&db, allow), Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        let access = crate::services::key_access::KeyAccess::load(&s.db, allow).await;
         let path = request.uri().path().to_owned();
         if request.method() == axum::http::Method::POST {
             let (parts, body) = request.into_parts();
@@ -437,40 +433,43 @@ async fn api_auth(
             let auto = path == "/v1/chat/completions" && crate::services::auto_routing::parse_auto_target(&requested).is_some();
             let target = crate::handlers::chat::strip_model_context_marker(&requested);
             let provider_as_model = path == "/v1/search" || path == "/v1/web/fetch";
-            let allowed = auto || (!requested.is_empty() && s.db.lock().ok().is_some_and(|db| if provider_as_model { access.allows_provider(&db, &requested) } else { access.allows(&db, target) }));
+            let allowed = auto || (!requested.is_empty() && if provider_as_model { access.allows_provider(&s.db, &requested).await } else { access.allows(&s.db, target).await });
             if !allowed { return crate::handlers::chat::error_response(403, &format!("This API key is not allowed to use model \"{requested}\"")); }
             request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
         }
         request.extensions_mut().insert(access);
         request.extensions_mut().insert(ApiKeyId(key_id.clone()));
     }
-    let tpm = s.db.lock().ok().and_then(|db| {
-        let raw = crate::db::kv_get(&db, "keyLimits", &key_id).ok()??;
-        let config: Value = serde_json::from_str(&raw).ok()?;
-        let limit = config["tpm"].as_i64().filter(|&n| n > 0)?;
+    let tpm = match crate::db::kv_get(&s.db, "keyLimits", &key_id).await.ok().flatten() {
+        Some(raw) => serde_json::from_str::<Value>(&raw).ok().and_then(|config| {
+            let limit = config["tpm"].as_i64().filter(|&n| n > 0)?;
+            Some(limit)
+        }),
+        None => None,
+    };
+    if let Some(limit) = tpm {
         // ponytail: count recorded usage like Pro; no reservation for unfinished streams.
-        let used = crate::db::key_usage_in_window(&db, &raw_key, 60);
-        (used >= limit).then_some((used, limit))
-    });
-    if let Some((used, limit)) = tpm {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, "60")],
-            Json(json!({"error": format!("API key rate limit exceeded ({used}/{limit} tokens in the last minute)")})),
-        ).into_response();
+        let used = crate::db::key_usage_in_window(&s.db, &raw_key, 60).await;
+        if used >= limit {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "60")],
+                Json(json!({"error": format!("API key rate limit exceeded ({used}/{limit} tokens in the last minute)")})),
+            ).into_response();
+        }
     }
-    let has_quota = s.db.lock().ok().and_then(|db| crate::db::kv_get(&db, "keyQuotas", &key_id).ok().flatten()).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).is_some_and(|q| q["enabled"] != false && q["limit"].as_i64().is_some_and(|n| n > 0));
-    let quota = s.db.lock().ok().and_then(|db| quota_verdict(&db, &key_id, &raw_key));
-    if let Some(quota) = quota {
+    let has_quota = crate::db::kv_get(&s.db, "keyQuotas", &key_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|q| q["enabled"] != false && q["limit"].as_i64().is_some_and(|n| n > 0));
+    if let Some(quota) = quota_verdict(&s.db, &key_id, &raw_key).await {
         crate::services::notify::emit(s.db.clone(), "quota", quota);
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"API key quota exceeded"}))).into_response();
     }
     // Per-key rpm/rph/rpd/concurrency admission. Lookup errors fail open.
-    let limits = s
-        .db
-        .lock()
-        .ok()
-        .and_then(|db| crate::services::key_rate_limiter::load_limits(&db, &key_id));
+    let limits = crate::services::key_rate_limiter::load_limits(&s.db, &key_id).await;
     let limiter = crate::services::key_rate_limiter::limiter();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -513,13 +512,13 @@ async fn api_auth(
     struct GuardedBody {
         stream: axum::body::BodyDataStream,
         slot: Option<crate::services::key_rate_limiter::Slot>,
-        recheck: Option<(Arc<Mutex<Connection>>, String, String)>,
+        recheck: Option<(PgPool, String, String)>,
     }
     impl Drop for GuardedBody {
         fn drop(&mut self) {
             if let Some((db, key_id, key)) = self.recheck.take() {
                 tokio::spawn(async move {
-                    let verdict = db.lock().ok().and_then(|db| quota_verdict(&db, &key_id, &key));
+                    let verdict = quota_verdict(&db, &key_id, &key).await;
                     if let Some(mut verdict) = verdict {
                         verdict.as_object_mut().unwrap().remove("costUsed");
                         verdict.as_object_mut().unwrap().remove("costLimit");
@@ -546,17 +545,10 @@ async fn api_auth(
 /// Usage totals for the last `days` (default 7, max 366).
 async fn usage(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
     let days = q.get("days").and_then(|d| d.parse::<u32>().ok()).unwrap_or(7).clamp(1, 366);
-    let Ok(db) = s.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let since: Result<String, _> = db.query_row(
-        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now', ?1)",
-        [format!("-{days} days")],
-        |r| r.get(0),
-    );
-    match since.ok().and_then(|since| crate::db::usage_summary(&db, &since).ok()) {
-        Some(summary) => Json(summary).into_response(),
-        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let since = crate::db::iso_offset_days(-(days as i64));
+    match crate::db::usage_summary(&s.db, &since).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 pub(crate) async fn models_preflight() -> impl IntoResponse {
@@ -599,32 +591,59 @@ pub(crate) async fn build_models_list_filtered(
     access: Option<crate::services::key_access::KeyAccess>,
     kind_filter: Option<&str>,
 ) -> Value {
-    let connections: Vec<(String, Value)> = state.db.lock().ok().and_then(|db| {
-        let mut stmt = db.prepare("SELECT id,provider,data FROM providerConnections WHERE isActive IS NULL OR isActive<>0 ORDER BY CASE WHEN priority IS NULL OR priority=0 THEN 999 ELSE priority END ASC").ok()?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).ok()?;
-        Some(rows.flatten().filter_map(|(id, provider, raw)| {
+    let conn_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, provider, data FROM providerConnections WHERE isActive IS NULL OR isActive <> 0 ORDER BY CASE WHEN priority IS NULL OR priority = 0 THEN 999 ELSE priority END ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let connections: Vec<(String, Value)> = conn_rows
+        .into_iter()
+        .filter_map(|(id, provider, raw)| {
             let mut data: Value = crate::crypto::parse_data(&raw)?;
             data.as_object_mut()?.insert("id".into(), json!(id));
             data.as_object_mut()?.insert("provider".into(), json!(provider));
             Some((provider, data))
-        }).collect())
-    }).unwrap_or_default();
+        })
+        .collect();
     let mut data = Vec::new();
-    let (combos, custom, aliases, disabled, variants) = if let Ok(db) = state.db.lock() {
-        let read = |scope: &str| -> Vec<Value> {
-            let Ok(mut st) = db.prepare("SELECT value FROM kv WHERE scope=?1") else { return vec![] };
-            let Ok(rows) = st.query_map([scope], |r| r.get::<_, String>(0)) else { return vec![] };
-            rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
-        };
-        let combos = db.prepare("SELECT name,kind,models FROM combos ORDER BY createdAt ASC").ok().and_then(|mut st| {
-            Some(st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))).ok()?.flatten().collect::<Vec<_>>())
-        }).unwrap_or_default();
-        let disabled = db.prepare("SELECT key,value FROM kv WHERE scope='disabledModels'").ok().and_then(|mut st| {
-            Some(st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?.flatten().filter_map(|(k,v)| Some((k,serde_json::from_str::<Vec<String>>(&v).ok()?))).collect::<HashMap<_,_>>())
-        }).unwrap_or_default();
-        let variants = crate::db::kv_get(&db, "promptInjections", "variants").ok().flatten().and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap_or_default();
-        (combos, read("customModels"), read("modelAliases"), disabled, variants)
-    } else { (vec![], vec![], vec![], HashMap::new(), Value::Null) };
+    let read_kv = |scope: &str| {
+        let pool = state.db.clone();
+        let scope = scope.to_owned();
+        async move {
+            let rows: Vec<String> = sqlx::query_scalar("SELECT value FROM kv WHERE scope = $1")
+                .bind(scope)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
+            rows.into_iter()
+                .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+                .collect::<Vec<_>>()
+        }
+    };
+    let combos: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT name, kind, models FROM combos ORDER BY createdAt ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let disabled: HashMap<String, Vec<String>> = sqlx::query_as::<_, (String, String)>(
+        "SELECT key, value FROM kv WHERE scope = 'disabledModels'",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|(k, v)| Some((k, serde_json::from_str::<Vec<String>>(&v).ok()?)))
+    .collect();
+    let variants = crate::db::kv_get(&state.db, "promptInjections", "variants")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .unwrap_or_default();
+    let custom = read_kv("customModels").await;
+    let aliases = read_kv("modelAliases").await;
     let no_auth_seat = |seat: &str| seat.split_once('/').is_some_and(|(alias, _)| crate::providers::all().iter().any(|p| p.no_auth_free && (p.id == alias || p.alias == alias || p.ui_alias == alias)));
     let has_connections = !connections.is_empty();
     let mut combo_names = HashSet::new();
@@ -770,7 +789,13 @@ pub(crate) async fn build_models_list_filtered(
     let mut seen = HashSet::new();
     data.retain(|entry| entry["id"].as_str().is_some_and(|id| seen.insert(id.to_owned())));
     if let Some(access) = access {
-        if let Ok(db) = state.db.lock() { data.retain(|entry| access.allows_entry(&db, entry)); } else { data.clear(); }
+        let mut filtered = Vec::with_capacity(data.len());
+        for entry in data {
+            if access.allows_entry(&state.db, &entry).await {
+                filtered.push(entry);
+            }
+        }
+        data = filtered;
     }
     json!({"object":"list","data":data})
 }
@@ -799,20 +824,31 @@ pub(crate) struct Hooks {
 impl ChatHooks for Hooks {
     fn pair_enabled<'a>(&'a self, name: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let Ok(db) = self.state.db.lock() else { return false };
-            let load = |key| crate::db::kv_get(&db, "promptInjections", key).ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
-            let global: Value = load("prompts");
-            let keyed: Value = load("byKeyModel");
+            let load = |key: &'static str| async move {
+                crate::db::kv_get(&self.state.db, "promptInjections", key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or_default()
+            };
+            let global: Value = load("prompts").await;
+            let keyed: Value = load("byKeyModel").await;
             let entry = if global[name].is_object() { &global[name] } else { &keyed[self.api_key_id.as_deref().unwrap_or("")][name] };
             entry["enabled"] == true
         })
     }
     fn capacity_connections<'a>(&'a self) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async move {
-            let Ok(db) = self.state.db.lock() else { return Vec::new() };
-            let Ok(mut st) = db.prepare("SELECT provider,isActive,data FROM providerConnections") else { return Vec::new() };
-            let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))) else { return Vec::new() };
-            rows.flatten().filter_map(|(provider, active, raw)| {
+            let Ok(rows) = sqlx::query_as::<_, (String, i64, String)>(
+                "SELECT provider, isActive, data FROM providerConnections",
+            )
+            .fetch_all(&self.state.db)
+            .await
+            else {
+                return Vec::new();
+            };
+            rows.into_iter().filter_map(|(provider, active, raw)| {
                 let mut data = crate::crypto::parse_data(&raw)?;
                 data["provider"] = json!(provider);
                 data["isActive"] = json!(active != 0);
@@ -823,11 +859,15 @@ impl ChatHooks for Hooks {
     fn get_pinned_credentials<'a>(&'a self, provider: &'a str, model: &'a str, excluded: &'a HashSet<String>, pin: Option<&'a str>) -> BoxFuture<'a, Option<Credentials>> {
         Box::pin(async move {
             if let Some(pin) = pin.filter(|p| !excluded.contains(*p)) {
-                let others = self.state.db.lock().ok().and_then(|db| {
-                    let mut st = db.prepare("SELECT id FROM providerConnections WHERE provider=?1 AND isActive=1 AND id<>?2").ok()?;
-                    let ids = st.query_map(rusqlite::params![provider, pin], |r| r.get::<_, String>(0)).ok()?.flatten().collect::<HashSet<_>>();
-                    Some(ids)
-                });
+                let others = sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM providerConnections WHERE provider = $1 AND isActive = 1 AND id <> $2",
+                )
+                .bind(provider)
+                .bind(pin)
+                .fetch_all(&self.state.db)
+                .await
+                .ok()
+                .map(|ids| ids.into_iter().collect::<HashSet<_>>());
                 if let Some(mut others) = others {
                     others.extend(excluded.iter().cloned());
                     if let Some(creds) = self.get_credentials(provider, model, &others).await {
@@ -840,14 +880,24 @@ impl ChatHooks for Hooks {
     }
     fn filter_adapter_models<'a>(&'a self, augmented: Vec<String>, original: &'a [String]) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let Ok(db) = self.state.db.lock() else { return original.to_vec(); };
             let Some(id) = &self.api_key_id else { return augmented; };
-            let record = db.query_row("SELECT COALESCE(accessRestricted,0),accessAllow FROM apiKeys WHERE id=?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).optional();
+            let record: Result<Option<(i64, Option<String>)>, _> = sqlx::query_as(
+                "SELECT COALESCE(accessRestricted,0)::bigint, accessAllow FROM apiKeys WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&self.state.db)
+            .await;
             match record {
                 Ok(Some((0, _))) => augmented,
                 Ok(Some((_, allow))) => {
-                    let access = crate::services::key_access::KeyAccess::load(&db, allow);
-                    augmented.into_iter().filter(|m| original.contains(m) || access.allows(&db, m)).collect()
+                    let access = crate::services::key_access::KeyAccess::load(&self.state.db, allow).await;
+                    let mut out = Vec::with_capacity(augmented.len());
+                    for m in augmented {
+                        if original.contains(&m) || access.allows(&self.state.db, &m).await {
+                            out.push(m);
+                        }
+                    }
+                    out
                 }
                 _ => original.to_vec(),
             }
@@ -855,15 +905,14 @@ impl ChatHooks for Hooks {
     }
     fn settings<'a>(&'a self) -> BoxFuture<'a, Value> {
         Box::pin(async move {
-            self.state.db.lock().ok().and_then(|db| crate::db::settings_get(&db).ok()).unwrap_or_default()
+            crate::db::settings_get(&self.state.db).await.unwrap_or_default()
         })
     }
     fn smart_choice<'a>(&'a self, body: &'a Value) -> BoxFuture<'a, Option<Value>> {
         Box::pin(async move {
             let model = body["model"].as_str()?.trim();
             let resolved = if model.contains('/') { model.to_owned() } else {
-                let db = self.state.db.lock().ok()?;
-                let raw = crate::db::kv_get(&db, "modelAliases", model).ok().flatten()?;
+                let raw = crate::db::kv_get(&self.state.db, "modelAliases", model).await.ok().flatten()?;
                 let value: Value = serde_json::from_str(&raw).ok()?;
                 value.as_str().map(str::to_owned).or_else(|| Some(format!("{}/{}", value["provider"].as_str()?, value["model"].as_str()?)))?
             };
@@ -882,13 +931,19 @@ impl ChatHooks for Hooks {
     }
     fn prompt_injections<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async move {
-            let Ok(db) = self.state.db.lock() else { return Vec::new() };
-            let load = |key| crate::db::kv_get(&db, "promptInjections", key).ok().flatten().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
-            let global = load("global");
-            let by_key = load("byKey");
-            let by_model = load("prompts");
-            let by_key_model = load("byKeyModel");
-            let variants = load("variants");
+            let load = |key: &'static str| async move {
+                crate::db::kv_get(&self.state.db, "promptInjections", key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_default()
+            };
+            let global = load("global").await;
+            let by_key = load("byKey").await;
+            let by_model = load("prompts").await;
+            let by_key_model = load("byKeyModel").await;
+            let variants = load("variants").await;
             let key = self.api_key_id.as_deref().unwrap_or("");
             let variant = &variants[model];
             let model_entry = if !model.contains('/') && variant.is_object() && variant["enabled"] == true { variant.clone() } else { by_model[model].clone() };
@@ -898,22 +953,21 @@ impl ChatHooks for Hooks {
     }
     fn anti_flaky_config<'a>(&'a self) -> BoxFuture<'a, (bool, u8)> {
         Box::pin(async move {
-            let settings = self.state.db.lock().ok().and_then(|db| crate::db::settings_get(&db).ok()).unwrap_or_default();
+            let settings = crate::db::settings_get(&self.state.db).await.unwrap_or_default();
             crate::services::flaky_guard::resolve_anti_flaky_config(&settings)
         })
     }
     fn resolve_node_prefix<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            let db = self.state.db.lock().ok()?;
-            let mut st = db
-                .prepare("SELECT id,type,data FROM providerNodes ORDER BY createdAt")
-                .ok()?;
-            let rows = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)))
-                .ok()?;
+            let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT id, type, data FROM providerNodes ORDER BY createdAt",
+            )
+            .fetch_all(&self.state.db)
+            .await
+            .ok()?;
             // Upstream order: openai-compatible, then anthropic-compatible, then custom-embedding.
             let mut found: Vec<(u8, String)> = rows
-                .flatten()
+                .into_iter()
                 .filter_map(|(id, kind, data)| {
                     let data: Value = serde_json::from_str(data.as_deref().unwrap_or("{}")).ok()?;
                     (data["prefix"].as_str() == Some(prefix)).then_some(())?;
@@ -937,7 +991,6 @@ impl ChatHooks for Hooks {
     }
     fn on_usage_record<'a>(&'a self, r: UsageRecord) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let Ok(db) = self.state.db.lock() else { return };
             let row = crate::db::UsageRow {
                 timestamp: String::new(),
                 provider: r.provider,
@@ -953,20 +1006,35 @@ impl ChatHooks for Hooks {
                 meta: Value::Null,
             };
             let tokens = crate::services::pricing::TokenCounts { prompt_tokens: row.prompt_tokens, completion_tokens: row.completion_tokens, cached_tokens: r.cached_tokens as i64, cache_creation_tokens: r.cache_creation_tokens as i64, cache_creation_1h_tokens: r.cache_creation_1h_tokens as i64, reasoning_tokens: r.reasoning_tokens as i64, reasoning_included_in_output: r.reasoning_included_in_output };
-            match crate::db::usage_record(&db, &row, &tokens, None) {
+            match crate::db::usage_record(&self.state.db, &row, &tokens, None).await {
                 Err(err) => tracing::warn!("usage insert failed: {err}"),
                 Ok(false) => {}
-                Ok(true) => crate::services::notify::emit(self.state.db.clone(), "usage", json!({
-                    "provider": row.provider, "model": row.model, "connectionId": row.connection_id,
-                    "apiKeyMasked": null, "endpoint": row.endpoint, "promptTokens": row.prompt_tokens,
-                    "completionTokens": row.completion_tokens, "cost": crate::services::pricing::cost_for(&db, &row.provider, &row.model, &tokens), "status": row.status.to_string(), "requestId": row.request_id
-                })),
+                Ok(true) => {
+                    let cost = crate::services::pricing::cost_for(&self.state.db, &row.provider, &row.model, &tokens).await;
+                    crate::services::notify::emit(self.state.db.clone(), "usage", json!({
+                        "provider": row.provider, "model": row.model, "connectionId": row.connection_id,
+                        "apiKeyMasked": null, "endpoint": row.endpoint, "promptTokens": row.prompt_tokens,
+                        "completionTokens": row.completion_tokens, "cost": cost, "status": row.status.to_string(), "requestId": row.request_id
+                    }));
+                }
             }
-            let settings = crate::db::settings_get(&db).unwrap_or_default();
+            let settings = crate::db::settings_get(&self.state.db).await.unwrap_or_default();
             let enabled = settings.get("observabilityEnabled").or_else(|| settings.get("enableRequestDetails")).and_then(Value::as_bool).unwrap_or(true);
             if enabled {
                 let detail = json!({"id":row.request_id,"provider":row.provider,"model":row.model,"latency":{"total":row.latency_ms},"totalTokens":row.prompt_tokens.saturating_add(row.completion_tokens)}).to_string();
-                if let Err(err) = db.execute("INSERT INTO requestDetails(id,timestamp,provider,model,connectionId,status,data) VALUES(?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?3,?4,?5,?6)", rusqlite::params![row.request_id, row.provider, row.model, row.connection_id, row.status.to_string(), detail]) {
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO requestDetails(id,timestamp,provider,model,connectionId,status,data) VALUES($1,$2,$3,$4,$5,$6,$7)",
+                )
+                .bind(&row.request_id)
+                .bind(crate::db::now_iso())
+                .bind(&row.provider)
+                .bind(&row.model)
+                .bind(&row.connection_id)
+                .bind(row.status.to_string())
+                .bind(detail)
+                .execute(&self.state.db)
+                .await
+                {
                     tracing::warn!("request latency insert failed: {err}");
                 }
             }
@@ -974,10 +1042,14 @@ impl ChatHooks for Hooks {
     }
     fn all_locked<'a>(&'a self, provider: &'a str, _model: &'a str, excluded: &'a HashSet<String>) -> BoxFuture<'a, Option<(u64, String, Option<String>)>> {
         Box::pin(async move {
-            let db = self.state.db.lock().ok()?;
-            let now: String = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0)).ok()?;
-            let mut st = db.prepare("SELECT id,data FROM providerConnections WHERE provider=?1 AND isActive=1").ok()?;
-            let rows: Vec<(String, String)> = st.query_map([provider], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+            let now = crate::db::now_iso();
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, data FROM providerConnections WHERE provider = $1 AND isActive = 1",
+            )
+            .bind(provider)
+            .fetch_all(&self.state.db)
+            .await
+            .ok()?;
             // (earliest active modelLock_* expiry, that account's lastError), skipping already-tried accounts.
             let mut best: Option<(String, Option<String>)> = None;
             for (id, raw) in rows {
@@ -991,8 +1063,8 @@ impl ChatHooks for Hooks {
                 }
             }
             let (until, err) = best?;
-            let ms: f64 = db.query_row("SELECT (julianday(?1) - julianday('now')) * 86400000.0", [&until], |r| r.get(0)).ok()?;
-            let secs = (ms / 1000.0).ceil().max(0.0) as u64;
+            let secs_f = crate::db::seconds_until(&until)?;
+            let secs = secs_f.ceil().max(0.0) as u64;
             Some((secs, format_retry_after(secs), err))
         })
     }
@@ -1008,44 +1080,50 @@ impl ChatHooks for Hooks {
         Box::pin(async move {
             if matches!(provider, "opencode" | "mimo-free") {
                 if excluded.contains("noauth") { return None; }
-                let db = self.state.db.lock().ok()?;
-                let settings = crate::db::settings_get(&db).unwrap_or_default();
+                let settings = crate::db::settings_get(&self.state.db).await.unwrap_or_default();
                 let config = &settings["providerStrategies"][provider];
                 let mut pool_id = config["proxyPoolId"].as_str().unwrap_or("").to_owned();
                 if pool_id.is_empty() && config["rotateStrategy"].as_str().unwrap_or("none") != "none" {
-                    let mut stmt = db.prepare("SELECT id,data FROM proxyPools WHERE isActive=1 ORDER BY createdAt DESC").ok()?;
-                    let pools: Vec<Value> = stmt.query_map([], |row| {
-                        let id: String = row.get(0)?;
-                        let data: String = row.get(1)?;
+                    let pool_rows: Vec<(String, String)> = sqlx::query_as(
+                        "SELECT id, data FROM proxyPools WHERE isActive = 1 ORDER BY createdAt DESC",
+                    )
+                    .fetch_all(&self.state.db)
+                    .await
+                    .ok()?;
+                    let pools: Vec<Value> = pool_rows.into_iter().map(|(id, data)| {
                         let mut value: Value = serde_json::from_str(&data).unwrap_or(json!({}));
                         value["id"] = json!(id);
-                        Ok(value)
-                    }).ok()?.flatten().collect();
+                        value
+                    }).collect();
                     let selected: Vec<String> = config["proxyPoolIds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                     let ids = crate::services::connection_proxy::resolve_rotation_pool_ids(&pools, &selected);
                     static ROTATION: std::sync::OnceLock<std::sync::Mutex<crate::services::connection_proxy::ProxyRotation>> = std::sync::OnceLock::new();
                     pool_id = ROTATION.get_or_init(Default::default).lock().ok()?.pick(&ids, config["rotateStrategy"].as_str().unwrap_or("none"), provider).unwrap_or_default();
                 }
                 let pool = if pool_id.is_empty() { Ok(None) } else {
-                    db.query_row("SELECT data,isActive FROM proxyPools WHERE id=?1", [&pool_id], |row| {
-                        let raw: String = row.get(0)?;
-                        let mut pool: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-                        pool["isActive"] = json!(row.get::<_, i64>(1)? != 0);
-                        Ok(pool)
-                    }).optional().map_err(|_| ())
+                    sqlx::query_as::<_, (String, i64)>("SELECT data, isActive FROM proxyPools WHERE id = $1")
+                        .bind(&pool_id)
+                        .fetch_optional(&self.state.db)
+                        .await
+                        .map(|opt| opt.map(|(raw, active)| {
+                            let mut pool: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+                            pool["isActive"] = json!(active != 0);
+                            pool
+                        }))
+                        .map_err(|_| ())
                 };
                 let pool = pool.and_then(|p| p.ok_or(()));
                 let proxy = crate::services::connection_proxy::resolve_connection_proxy_config(&json!({"proxyPoolId":pool_id}), pool.as_ref().map(Some).map_err(|_| ()));
                 return Some(Credentials { connection_id: "noauth".into(), access_token: Some("public".into()), provider_specific_data: proxy, ..Default::default() });
             }
-            let select_candidate = || -> Option<((String, Option<String>, String), usize)> {
-                let db = self.state.db.lock().ok()?;
-                let mut st = db.prepare("SELECT id,name,data FROM providerConnections WHERE provider=?1 AND isActive=1 ORDER BY priority ASC").ok()?;
-                let all_rows: Vec<(String, Option<String>, String)> = st
-                    .query_map([provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))
-                    .ok()?
-                    .flatten()
-                    .collect();
+            let select_candidate = || async {
+                let all_rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
+                    "SELECT id, name, data FROM providerConnections WHERE provider = $1 AND isActive = 1 ORDER BY priority ASC",
+                )
+                .bind(provider)
+                .fetch_all(&self.state.db)
+                .await
+                .ok()?;
                 let azure_pool_owns_model = provider == "azure"
                     && !model.is_empty()
                     && all_rows.iter().any(|row| {
@@ -1081,10 +1159,10 @@ impl ChatHooks for Hooks {
                     // Upstream auth.js: Codex accounts with an enabledModels list only serve those models.
                     if provider == "codex" && let Some(enabled) = data["providerSpecificData"]["enabledModels"].as_array().filter(|a| !a.is_empty()) && !model.is_empty() && !enabled.iter().any(|m| m.as_str() == Some(model)) { return false; }
                     [format!("modelLock_{model}"), "modelLock___all".into()].iter().all(|key| {
-                        data[key].as_str().is_none_or(|expiry| db.query_row("SELECT julianday(?1) > julianday('now')", [expiry], |r| r.get::<_, Option<bool>>(0)).ok().flatten() != Some(true))
+                        data[key].as_str().is_none_or(|expiry| !crate::db::is_future(expiry))
                     })
                 }).collect();
-                let settings = crate::db::settings_get(&db).unwrap_or_default();
+                let settings = crate::db::settings_get(&self.state.db).await.unwrap_or_default();
                 let strategy = settings["providerStrategies"][provider]["fallbackStrategy"].as_str().or_else(|| settings["fallbackStrategy"].as_str()).unwrap_or("balanced");
                 if strategy == "balanced" {
                     candidates.sort_by_key(|row| {
@@ -1095,7 +1173,6 @@ impl ChatHooks for Hooks {
                 candidates.sort_by_key(|row| preferred != Some(row.0.as_str()));
                 // Upstream: a pinned connection beats the strategy; only unpinned picks rotate.
                 let pinned = preferred.is_some_and(|id| candidates.iter().any(|c| c.0 == id));
-                let now_sql = |db: &rusqlite::Connection| db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get::<_, String>(0)).ok();
                 if !pinned && strategy == "round-robin" && !candidates.is_empty() {
                     // Upstream round-robin: stay on the most recent account while it has served fewer than
                     // stickyRoundRobinLimit requests in a row; otherwise rotate to the least recently used.
@@ -1109,13 +1186,22 @@ impl ChatHooks for Hooks {
                     // Least recently used, excluding the current account when another candidate exists.
                     let rotate = || (0..candidates.len()).filter(|&i| candidates.len() == 1 || i != current).min_by(|&a, &b| last(a).cmp(&last(b)).then(a.cmp(&b))).unwrap_or(current);
                     let (chosen, count) = if !any_used { (0, 1) } else if !last(current).is_empty() && uses(current) < limit { (current, uses(current) + 1) } else { (rotate(), 1) };
-                    if let Some(now) = now_sql(&db) {
-                        let mut data = parsed[chosen].clone();
-                        data["lastUsedAt"] = json!(now);
-                        data["consecutiveUseCount"] = json!(count);
-                        let mut stored = data.clone();
-                        crate::crypto::encrypt_fields(&mut stored);
-                        if db.execute("UPDATE providerConnections SET data=?1 WHERE id=?2 AND data=?3", rusqlite::params![stored.to_string(), candidates[chosen].0, candidates[chosen].2]).ok() == Some(1) { candidates[chosen].2 = stored.to_string(); }
+                    let now = crate::db::now_iso();
+                    let mut data = parsed[chosen].clone();
+                    data["lastUsedAt"] = json!(now);
+                    data["consecutiveUseCount"] = json!(count);
+                    let mut stored = data.clone();
+                    crate::crypto::encrypt_fields(&mut stored);
+                    let stored_s = stored.to_string();
+                    if sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2 AND data = $3")
+                        .bind(&stored_s)
+                        .bind(&candidates[chosen].0)
+                        .bind(&candidates[chosen].2)
+                        .execute(&self.state.db)
+                        .await
+                        .is_ok_and(|r| r.rows_affected() == 1)
+                    {
+                        candidates[chosen].2 = stored_s;
                     }
                     candidates.swap(0, chosen);
                 } else if !pinned && strategy == "sticky-random" && !candidates.is_empty() {
@@ -1124,32 +1210,49 @@ impl ChatHooks for Hooks {
                     let sticky_id = STICKY_CURRENT.lock().ok().and_then(|m| m.get(&key).cloned());
                     let idx = sticky_id.as_deref().and_then(|id| candidates.iter().position(|r| r.0 == id)).unwrap_or_else(|| rand_index(candidates.len()));
                     let fresh = sticky_id.as_deref() != Some(candidates[idx].0.as_str());
-                    if let Some(now) = now_sql(&db) {
-                        let mut data: Value = crate::crypto::parse_data(&candidates[idx].2).unwrap_or_default();
-                        let prev = data["consecutiveUseCount"].as_u64().unwrap_or(0);
-                        data["lastUsedAt"] = json!(now);
-                        data["consecutiveUseCount"] = json!(if fresh { 1 } else { prev + 1 });
-                        let mut stored = data.clone();
-                        crate::crypto::encrypt_fields(&mut stored);
-                        if db.execute("UPDATE providerConnections SET data=?1 WHERE id=?2 AND data=?3", rusqlite::params![stored.to_string(), candidates[idx].0, candidates[idx].2]).ok() == Some(1) { candidates[idx].2 = stored.to_string(); }
+                    let now = crate::db::now_iso();
+                    let mut data: Value = crate::crypto::parse_data(&candidates[idx].2).unwrap_or_default();
+                    let prev = data["consecutiveUseCount"].as_u64().unwrap_or(0);
+                    data["lastUsedAt"] = json!(now);
+                    data["consecutiveUseCount"] = json!(if fresh { 1 } else { prev + 1 });
+                    let mut stored = data.clone();
+                    crate::crypto::encrypt_fields(&mut stored);
+                    let stored_s = stored.to_string();
+                    if sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2 AND data = $3")
+                        .bind(&stored_s)
+                        .bind(&candidates[idx].0)
+                        .bind(&candidates[idx].2)
+                        .execute(&self.state.db)
+                        .await
+                        .is_ok_and(|r| r.rows_affected() == 1)
+                    {
+                        candidates[idx].2 = stored_s;
                     }
                     candidates.swap(0, idx);
                     if let Ok(mut m) = STICKY_CURRENT.lock() { m.insert(key, candidates[0].0.clone()); }
                 }
                 if preferred.is_none_or(|id| !candidates.iter().any(|c| c.0 == id)) && strategy == "balanced" && let Some(row) = candidates.first_mut() {
                     if let Ok(mut data) = serde_json::from_str::<Value>(&row.2) {
-                        if let Ok(now) = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get::<_, String>(0)) {
-                            data["lastUsedAt"] = json!(now);
-                            let mut stored = data.clone();
-                            crate::crypto::encrypt_fields(&mut stored);
-                            if db.execute("UPDATE providerConnections SET data=?1 WHERE id=?2 AND data=?3", rusqlite::params![stored.to_string(), row.0, row.2]).ok() == Some(1) { row.2 = stored.to_string(); }
+                        data["lastUsedAt"] = json!(crate::db::now_iso());
+                        let mut stored = data.clone();
+                        crate::crypto::encrypt_fields(&mut stored);
+                        let stored_s = stored.to_string();
+                        if sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2 AND data = $3")
+                            .bind(&stored_s)
+                            .bind(&row.0)
+                            .bind(&row.2)
+                            .execute(&self.state.db)
+                            .await
+                            .is_ok_and(|r| r.rows_affected() == 1)
+                        {
+                            row.2 = stored_s;
                         }
                     }
                 }
                 let available_account_count = candidates.len();
                 candidates.into_iter().next().map(|c| (c, available_account_count))
             };
-            let (candidate, available_account_count) = match select_candidate() {
+            let (candidate, available_account_count) = match select_candidate().await {
                 Some(found) => found,
                 None if provider == "codex"
                     && crate::services::codex_quota_recovery::recover_codex_rate_limit_locks(
@@ -1159,7 +1262,7 @@ impl ChatHooks for Hooks {
                     )
                     .await =>
                 {
-                    select_candidate()?
+                    select_candidate().await?
                 }
                 None => return None,
             };
@@ -1169,16 +1272,15 @@ impl ChatHooks for Hooks {
             if data["refreshToken"].is_string()
                 && (data["expiresAt"].is_string() || data["tokenExpiresAt"].is_string())
                 && crate::oauth::provider(provider).is_some()
-                && let Ok(path) = crate::db::data_file()
             {
-                let conn = crate::oauth::Connection { id: candidate.0.clone(), provider: provider.to_owned(), data: data.clone(), db_path: path };
+                let conn = crate::oauth::Connection { id: candidate.0.clone(), provider: provider.to_owned(), data: data.clone(), db: self.state.db.clone() };
                 match crate::oauth::refresh_if_needed(conn).await {
                     Ok(c) => data = c.data,
                     Err(e) => tracing::warn!("oauth refresh for {} failed: {e}", candidate.0),
                 }
             }
-            if provider == "github" && let Ok(path) = crate::db::data_file() {
-                let conn = crate::oauth::Connection { id: candidate.0.clone(), provider: provider.to_owned(), data: data.clone(), db_path: path };
+            if provider == "github" {
+                let conn = crate::oauth::Connection { id: candidate.0.clone(), provider: provider.to_owned(), data: data.clone(), db: self.state.db.clone() };
                 match crate::oauth::refresh_copilot(conn, "https://api.github.com/copilot_internal/v2/token").await {
                     Ok(c) => data = c.data,
                     Err(e) => tracing::warn!("Copilot exchange for {} failed: {e}", candidate.0),
@@ -1188,14 +1290,16 @@ impl ChatHooks for Hooks {
             if let Some(project) = data.get("projectId").filter(|p| p.is_string()) { specific.entry("projectId").or_insert_with(|| project.clone()); }
             let pool_id = specific.get("proxyPoolId").and_then(Value::as_str).unwrap_or("").to_owned();
             if !pool_id.is_empty() && pool_id != "__none__" {
-                let pool = self.state.db.lock().map_err(|_| ()).and_then(|db| {
-                    db.query_row("SELECT data,isActive FROM proxyPools WHERE id=?1", [&pool_id], |row| {
-                        let raw: String = row.get(0)?;
+                let pool = sqlx::query_as::<_, (String, i64)>("SELECT data, isActive FROM proxyPools WHERE id = $1")
+                    .bind(&pool_id)
+                    .fetch_optional(&self.state.db)
+                    .await
+                    .map(|opt| opt.map(|(raw, active)| {
                         let mut pool: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-                        pool["isActive"] = json!(row.get::<_, i64>(1)? != 0);
-                        Ok(pool)
-                    }).optional().map_err(|_| ())
-                });
+                        pool["isActive"] = json!(active != 0);
+                        pool
+                    }))
+                    .map_err(|_| ());
                 let pool = pool.and_then(|p| p.ok_or(()));
                 let proxy = crate::services::connection_proxy::resolve_connection_proxy_config(&json!({"proxyPoolId":pool_id}), pool.as_ref().map(Some).map_err(|_| ()));
                 if let Some(config) = proxy.as_object() { specific.extend(config.clone()); }
@@ -1221,15 +1325,28 @@ impl ChatHooks for Hooks {
             if crate::services::antigravity_429_guard::is_request_scoped_refusal(status, message) {
                 return false;
             }
-            let antigravity_token = self.state.db.lock().ok().and_then(|db| db.query_row("SELECT provider,data FROM providerConnections WHERE id=?1", [connection_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()).and_then(|(p, raw)| (p == "antigravity" && matches!(status, 409 | 429)).then(|| crate::crypto::parse_data(&raw)?.get("accessToken")?.as_str().map(str::to_owned)).flatten());
+            let antigravity_token = sqlx::query_as::<_, (String, String)>(
+                "SELECT provider, data FROM providerConnections WHERE id = $1",
+            )
+            .bind(connection_id)
+            .fetch_optional(&self.state.db)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(p, raw)| (p == "antigravity" && matches!(status, 409 | 429)).then(|| crate::crypto::parse_data(&raw)?.get("accessToken")?.as_str().map(str::to_owned)).flatten());
             if let Some(token) = antigravity_token { crate::services::antigravity_quota::on_error(connection_id, model, &token).await; }
             let fallback = matches!(status, 401..=404 | 408 | 409 | 429 | 500..=599)
                 || crate::routing::classify::is_codex_unsupported_model(message);
-            if fallback && let Ok(db) = self.state.db.lock() {
-                let result = (|| -> rusqlite::Result<()> {
-                    let (raw, provider): (String, String) = db.query_row("SELECT data,provider FROM providerConnections WHERE id=?1", [connection_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if fallback {
+                let result: anyhow::Result<()> = async {
+                    let (raw, provider): (String, String) = sqlx::query_as(
+                        "SELECT data, provider FROM providerConnections WHERE id = $1",
+                    )
+                    .bind(connection_id)
+                    .fetch_one(&self.state.db)
+                    .await?;
                     sticky_forget(&provider, model, connection_id);
-                    let mut data: Value = serde_json::from_str(&raw).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
+                    let mut data: Value = serde_json::from_str(&raw)?;
                     let level = data["backoffLevel"].as_u64().unwrap_or(0).min(15);
                     let mut verdict = crate::routing::classify::classify(&provider, status, message, crate::routing::classify::now_ms());
                     if let Some(reset_ms) = reset_ms_override {
@@ -1249,11 +1366,11 @@ impl ChatHooks for Hooks {
                         }
                         _ => 30,
                     }};
-                    let until: String = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('+%d seconds',?1))", [seconds as i64], |r| r.get(0))?;
+                    let until = crate::db::iso_offset_secs(seconds as i64);
                     data[format!("modelLock_{model}")] = json!(until);
                     data["lastError"] = json!(message.chars().take(200).collect::<String>());
                     data["errorCode"] = json!(status);
-                    data["lastErrorAt"] = json!(db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get::<_, String>(0))?);
+                    data["lastErrorAt"] = json!(crate::db::now_iso());
                     if seconds >= 60 { data["testStatus"] = json!("unavailable"); }
                     let mut quarantine = false;
                     if matches!(status, 401 | 403) {
@@ -1277,9 +1394,15 @@ impl ChatHooks for Hooks {
                     }
                     let mut stored = data.clone();
                     crate::crypto::encrypt_fields(&mut stored);
-                    db.execute("UPDATE providerConnections SET data=?1, isActive=CASE WHEN ?4 THEN 0 ELSE isActive END WHERE id=?2 AND data=?3", rusqlite::params![stored.to_string(), connection_id, raw, quarantine])?;
+                    sqlx::query("UPDATE providerConnections SET data = $1, isActive = CASE WHEN $4 THEN 0 ELSE isActive END WHERE id = $2 AND data = $3")
+                        .bind(stored.to_string())
+                        .bind(connection_id)
+                        .bind(raw)
+                        .bind(quarantine)
+                        .execute(&self.state.db)
+                        .await?;
                     Ok(())
-                })();
+                }.await;
                 if let Err(e) = result { tracing::warn!("account lock persistence failed: {e}"); }
             }
             fallback
@@ -1288,32 +1411,39 @@ impl ChatHooks for Hooks {
     fn on_request_success<'a>(&'a self, connection_id: &'a str, model: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             crate::services::antigravity_quota::clear(connection_id, model);
-            if let Ok(db) = self.state.db.lock() {
-                let result = (|| -> rusqlite::Result<()> {
-                    let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id=?1", [connection_id], |r| r.get(0))?;
-                    let mut data: Value = serde_json::from_str(&raw).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
-                    if let Some(obj) = data.as_object_mut() {
-                        obj.retain(|k, v| !k.starts_with("modelLock_") || (k != &format!("modelLock_{model}") && k != "modelLock___all" && v.as_str().is_some_and(|s| db.query_row("SELECT julianday(?1) > julianday('now')", [s], |r| r.get::<_, Option<bool>>(0)).ok().flatten() == Some(true))));
-                        if !obj.keys().any(|k| k.starts_with("modelLock_")) {
-                            obj.insert("testStatus".into(), json!("active"));
-                            for k in ["lastError", "errorCode", "lastErrorAt"] { obj.insert(k.into(), Value::Null); }
-                            obj.insert("backoffLevel".into(), json!(0));
-                        }
-                        obj.insert("consecutiveAuthFailures".into(), json!(0));
+            let result: anyhow::Result<()> = async {
+                let raw: String = sqlx::query_scalar(
+                    "SELECT data FROM providerConnections WHERE id = $1",
+                )
+                .bind(connection_id)
+                .fetch_one(&self.state.db)
+                .await?;
+                let mut data: Value = serde_json::from_str(&raw)?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.retain(|k, v| !k.starts_with("modelLock_") || (k != &format!("modelLock_{model}") && k != "modelLock___all" && v.as_str().is_some_and(crate::db::is_future)));
+                    if !obj.keys().any(|k| k.starts_with("modelLock_")) {
+                        obj.insert("testStatus".into(), json!("active"));
+                        for k in ["lastError", "errorCode", "lastErrorAt"] { obj.insert(k.into(), Value::Null); }
+                        obj.insert("backoffLevel".into(), json!(0));
                     }
-                    let mut stored = data.clone();
-                    crate::crypto::encrypt_fields(&mut stored);
-                    db.execute("UPDATE providerConnections SET data=?1 WHERE id=?2 AND data=?3", rusqlite::params![stored.to_string(), connection_id, raw])?;
-                    Ok(())
-                })();
-                if let Err(e) = result { tracing::warn!("account success persistence failed: {e}"); }
-            }
+                    obj.insert("consecutiveAuthFailures".into(), json!(0));
+                }
+                let mut stored = data.clone();
+                crate::crypto::encrypt_fields(&mut stored);
+                sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2 AND data = $3")
+                    .bind(stored.to_string())
+                    .bind(connection_id)
+                    .bind(raw)
+                    .execute(&self.state.db)
+                    .await?;
+                Ok(())
+            }.await;
+            if let Err(e) = result { tracing::warn!("account success persistence failed: {e}"); }
         })
     }
     fn get_token_saver_config<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Option<crate::handlers::chat_core::TokenSaverConfig>> {
         Box::pin(async move {
-            let db = self.state.db.lock().ok()?;
-            let settings = crate::db::settings_get(&db).ok()?;
+            let settings = crate::db::settings_get(&self.state.db).await.ok()?;
             let token_saver_enabled = true;
             let rtk_enabled = settings.get("rtkEnabled").and_then(Value::as_bool).unwrap_or(false);
             let caveman_enabled = settings.get("cavemanEnabled").and_then(Value::as_bool).unwrap_or(false);
@@ -1321,21 +1451,23 @@ impl ChatHooks for Hooks {
             let ponytail_enabled = settings.get("ponytailEnabled").and_then(Value::as_bool).unwrap_or(false);
             let ponytail_level = Some(settings.get("ponytailLevel").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("full").to_owned());
 
-            let by_model = crate::db::kv_get(&db, "briefMode", "byModel")
-                .ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            let by_model = crate::db::kv_get(&self.state.db, "briefMode", "byModel")
+                .await.ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| {
                     let resolved = crate::handlers::chat::parse_model_target(model).map(|t| format!("{}/{}", t.provider, t.model));
                     [Some(model), resolved.as_deref(), model.split_once('/').map(|(_, m)| m)].into_iter().flatten()
                         .filter_map(|name| v.get(name).and_then(Value::as_str))
                         .find(|level| crate::services::rtk_caveman_prompts::get_caveman_prompt(level).is_some()).map(str::to_owned)
                 });
-            let by_key = self.api_key_id.as_deref().and_then(|kid| {
-                crate::db::kv_get(&db, "briefMode", "byKey")
-                    .ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            let by_key = if let Some(kid) = self.api_key_id.as_deref() {
+                crate::db::kv_get(&self.state.db, "briefMode", "byKey")
+                    .await.ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
                     .and_then(|v| v.get(kid).and_then(Value::as_str).filter(|level| crate::services::rtk_caveman_prompts::get_caveman_prompt(level).is_some()).map(str::to_owned))
-            });
-            let global_brief = crate::db::kv_get(&db, "briefMode", "global")
-                .ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            } else {
+                None
+            };
+            let global_brief = crate::db::kv_get(&self.state.db, "briefMode", "global")
+                .await.ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v.as_str().filter(|level| crate::services::rtk_caveman_prompts::get_caveman_prompt(level).is_some()).map(str::to_owned));
             let brief_level = by_model.or(by_key).or(global_brief);
 
@@ -1356,37 +1488,52 @@ impl ChatHooks for Hooks {
     }
     fn get_combo_models<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
-            let db = self.state.db.lock().ok()?;
             if let Some(intent) = crate::services::auto_routing::parse_auto_target(name) {
-                let mut candidates = crate::services::auto_routing::build_auto_candidates(&db, intent);
+                let mut candidates = crate::services::auto_routing::build_auto_candidates(&self.state.db, intent).await;
                 if let Some(id) = &self.api_key_id {
-                    let record = db.query_row("SELECT COALESCE(accessRestricted,0),accessAllow FROM apiKeys WHERE id=?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).optional().ok()?;
+                    let record: Option<(i64, Option<String>)> = sqlx::query_as(
+                        "SELECT COALESCE(accessRestricted,0)::bigint, accessAllow FROM apiKeys WHERE id = $1",
+                    )
+                    .bind(id)
+                    .fetch_optional(&self.state.db)
+                    .await
+                    .ok()?;
                     if let Some((restricted, allow)) = record {
-                        if restricted != 0 { let access = crate::services::key_access::KeyAccess::load(&db, allow); candidates.retain(|m| access.allows(&db, m)); }
-                    } else { candidates.clear(); }
+                        if restricted != 0 {
+                            let access = crate::services::key_access::KeyAccess::load(&self.state.db, allow).await;
+                            let mut kept = Vec::with_capacity(candidates.len());
+                            for m in candidates {
+                                if access.allows(&self.state.db, &m).await {
+                                    kept.push(m);
+                                }
+                            }
+                            candidates = kept;
+                        }
+                    } else {
+                        candidates.clear();
+                    }
                 }
                 return Some(candidates);
             }
-            let models: String = db
-                .query_row("SELECT models FROM combos WHERE name=?1", [name], |r| {
-                    r.get(0)
-                })
-                .ok()?;
+            let models: String = sqlx::query_scalar("SELECT models FROM combos WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&self.state.db)
+                .await
+                .ok()??;
             serde_json::from_str(&models).ok()
         })
     }
 
     fn variant_backing<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            let db = self.state.db.lock().ok()?;
-            let raw = crate::db::kv_get(&db, "promptInjections", "variants").ok().flatten()?;
+            let raw = crate::db::kv_get(&self.state.db, "promptInjections", "variants").await.ok().flatten()?;
             let variants: Value = serde_json::from_str(&raw).ok()?;
             variants[name]["model"].as_str().map(str::to_owned)
         })
     }
 }
 /// Resolves the request's API key to its `apiKeys.id` for usage attribution.
-pub(crate) fn api_key_id(s: &AppState, headers: &HeaderMap) -> Option<String> {
+pub(crate) async fn api_key_id(s: &AppState, headers: &HeaderMap) -> Option<String> {
     let key = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -1397,10 +1544,10 @@ pub(crate) fn api_key_id(s: &AppState, headers: &HeaderMap) -> Option<String> {
                 .or_else(|| headers.get("x-goog-api-key"))
                 .and_then(|v| v.to_str().ok())
         })?;
-    s.db.lock()
-        .ok()?
-        .query_row("SELECT id FROM apiKeys WHERE key=?1", [key], |r| r.get(0))
-        .optional()
+    sqlx::query_scalar("SELECT id FROM apiKeys WHERE key = $1")
+        .bind(key)
+        .fetch_optional(&s.db)
+        .await
         .ok()
         .flatten()
 }
@@ -1420,7 +1567,7 @@ pub(crate) async fn completion(
     Json(body): Json<Value>,
 ) -> Response {
     let hooks = Hooks {
-        api_key_id: api_key_id(&s, &headers),
+        api_key_id: api_key_id(&s, &headers).await,
         state: s.clone(),
     };
     chat::handle_chat(
@@ -1446,7 +1593,7 @@ async fn gemini(
     };
     obj.insert("model".into(), json!(model));
     let hooks = Hooks {
-        api_key_id: api_key_id(&s, &headers),
+        api_key_id: api_key_id(&s, &headers).await,
         state: s.clone(),
     };
     chat::handle_chat(
@@ -1461,65 +1608,40 @@ async fn gemini(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn read_pool_works_while_main_mutex_is_held() {
-        let dir = std::env::temp_dir().join(format!("nr-read-pool-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("data.sqlite");
-        {
-            let db = std::sync::Arc::new(std::sync::Mutex::new(crate::db::open(&path).unwrap()));
-            {
-                let writer = db.lock().unwrap();
-                writer.execute_batch("CREATE TABLE pool_test(value INTEGER); INSERT INTO pool_test VALUES(42);").unwrap();
-                assert_eq!(writer.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -1024);
-            }
-            let pool = super::ReadPool::new(db.clone()).unwrap();
-            let (held_tx, held_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let holder = std::thread::spawn(move || {
-                let _guard = db.lock().unwrap();
-                held_tx.send(()).unwrap();
-                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            });
-            held_rx.recv().unwrap();
-            // Holding each reader proves both connections are independent.
-            let readers: Vec<_> = (0..2).map(|_| pool.get().unwrap()).collect();
-            for reader in &readers {
-                assert_eq!(reader.query_row("SELECT value FROM pool_test", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
-                assert_eq!(reader.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-                assert_eq!(reader.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap(), 5000);
-                assert_eq!(reader.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -1024);
-                assert!(reader.execute("INSERT INTO pool_test VALUES(0)", []).is_err());
-            }
-            release_tx.send(()).unwrap();
-            holder.join().unwrap();
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn read_pool_shares_memory_database() {
-        let db = std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
-        let pool = super::ReadPool::new(db.clone()).unwrap();
-        assert!(matches!(&pool, super::ReadPool::Shared(shared) if std::sync::Arc::ptr_eq(shared, &db)));
-        let _reader = pool.get().unwrap();
-        assert!(db.try_lock().is_err());
+    #[tokio::test]
+    async fn pg_pool_serves_concurrent_reads_and_writes() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query("CREATE TABLE IF NOT EXISTS pool_test(value INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pool_test VALUES(42)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            sqlx::query_scalar::<_, i32>("SELECT value FROM pool_test").fetch_one(&pool),
+            sqlx::query_scalar::<_, i32>("SELECT value FROM pool_test").fetch_one(&pool),
+        );
+        assert_eq!(a.unwrap(), 42);
+        assert_eq!(b.unwrap(), 42);
     }
     use super::*;
     use axum::{body::{Body, to_bytes}, http::Request};
-    use rusqlite::params;
 
     #[tokio::test]
     async fn models_list_active_aliases_custom_disabled_and_variants() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO providerConnections(id,provider,authType,priority,isActive,data,createdAt,updatedAt) VALUES('a','commandcode','apikey',1,1,?1,'now','now'),('b','groq','apikey',1,0,'{}','now','now')", [json!({"providerSpecificData":{"enabledModels":["cmc/first","second","first"]}}).to_string()]).unwrap();
-        crate::db::kv_set(&db, "customModels", "a", &json!({"providerAlias":"cmc","id":"custom","type":"llm"}).to_string()).unwrap();
-        crate::db::kv_set(&db, "modelAliases", "alias", &json!("cmc/alias-model").to_string()).unwrap();
-        crate::db::kv_set(&db, "disabledModels", "cmc", &json!(["second"]).to_string()).unwrap();
-        crate::db::kv_set(&db, "promptInjections", "variants", &json!({"direct":{"model":"cmc/first"}}).to_string()).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,priority,isActive,data,createdAt,updatedAt) VALUES('a','commandcode','apikey',1,1,$1,'now','now'),('b','groq','apikey',1,0,'{}','now','now')")
+            .bind(json!({"providerSpecificData":{"enabledModels":["cmc/first","second","first"]}}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::kv_set(&pool, "customModels", "a", &json!({"providerAlias":"cmc","id":"custom","type":"llm"}).to_string()).await.unwrap();
+        crate::db::kv_set(&pool, "modelAliases", "alias", &json!("cmc/alias-model").to_string()).await.unwrap();
+        crate::db::kv_set(&pool, "disabledModels", "cmc", &json!(["second"]).to_string()).await.unwrap();
+        crate::db::kv_set(&pool, "promptInjections", "variants", &json!({"direct":{"model":"cmc/first"}}).to_string()).await.unwrap();
+        let state = AppState::new(pool, Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None);
         let body = build_models_list(&state, None).await;
         let ids: Vec<&str> = body["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
         assert_eq!(&ids[..5], ["direct", "auto:coding", "auto:fast", "auto:cheap", "auto:headroom"]);
@@ -1530,10 +1652,14 @@ mod tests {
 
     #[tokio::test]
     async fn empty_connections_only_list_no_auth_models_and_seats() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('a','free',?1,'now','now'),('b','paid',?2,'now','now')", params![json!(["oc/jev-1.13-free"]).to_string(),json!(["openai/gpt-4"]).to_string()]).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('a','free',$1,'now','now'),('b','paid',$2,'now','now')")
+            .bind(json!(["oc/jev-1.13-free"]).to_string())
+            .bind(json!(["openai/gpt-4"]).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = AppState::new(pool, Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None);
         let body = build_models_list(&state, None).await;
         let ids: Vec<&str> = body["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
         assert!(ids.contains(&"free") && ids.iter().any(|id| id.starts_with("oc/")));
@@ -1543,12 +1669,19 @@ mod tests {
     #[tokio::test]
     async fn restricted_access_denies_combo_alias_and_prefix_bypasses() {
         use tower::ServiceExt;
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO apiKeys(id,key,createdAt,accessRestricted,accessAllow) VALUES('r','restricted','now',1,?1)", [json!(["openai/gpt-4o"]).to_string()]).unwrap();
-        db.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('c','Mixed',?1,'now','now')", [json!(["openai/gpt-4o","openai/secret"]).to_string()]).unwrap();
-        crate::db::kv_set(&db, "modelAliases", "bad", &json!("openai/secret").to_string()).unwrap();
-        let app = make_router(db, None);
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,createdAt,accessRestricted,accessAllow) VALUES('r','restricted','now',1,$1)")
+            .bind(json!(["openai/gpt-4o"]).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('c','Mixed',$1,'now','now')")
+            .bind(json!(["openai/gpt-4o","openai/secret"]).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::kv_set(&pool, "modelAliases", "bad", &json!("openai/secret").to_string()).await.unwrap();
+        let app = make_router(pool, None);
         for model in ["Mixed", "bad", "openai/gpt-4o-extra", "openai/secret"] {
             let response = app.clone().oneshot(Request::post("/v1/chat/completions").header("authorization", "Bearer restricted").header("content-type", "application/json").body(Body::from(json!({"model":model,"messages":[]}).to_string())).unwrap()).await.unwrap();
             assert_eq!(response.status(), 403, "{model}");
@@ -1571,39 +1704,53 @@ mod tests {
     use tower::ServiceExt;
     #[tokio::test]
     async fn cooldown_backoff_and_auth_quarantine() {
-        let db = Connection::open_in_memory().unwrap(); crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES('failure','cooldown-test','apikey',1,1,?1,'now','now')", [json!({"apiKey":"secret"}).to_string()]).unwrap();
-        let hooks = Hooks { state: AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None), api_key_id: None };
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES('failure','cooldown-test','apikey',1,1,$1,'now','now')")
+            .bind(json!({"apiKey":"secret"}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let hooks = Hooks { state: AppState::new(pool.clone(), Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None), api_key_id: None };
         hooks.on_account_error("failure", "m", 429, "rate limit").await;
         hooks.on_account_error("failure", "m", 429, "rate limit").await;
         {
-            let db = hooks.state.db.lock().unwrap(); let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id='failure'", [], |r| r.get(0)).unwrap();
+            let raw: String = sqlx::query_scalar("SELECT data FROM providerConnections WHERE id = 'failure'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             let data: Value = serde_json::from_str(&raw).unwrap(); assert_eq!(data["backoffLevel"], 2); assert!(data["testStatus"].is_null());
         }
         for _ in 0..5 { hooks.on_account_error("failure", "m", 401, "invalid").await; }
-        let db = hooks.state.db.lock().unwrap();
-        let (active, raw): (bool, String) = db.query_row("SELECT isActive,data FROM providerConnections WHERE id='failure'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        let data: Value = serde_json::from_str(&raw).unwrap(); assert!(!active); assert_eq!(data["consecutiveAuthFailures"], 5); assert_eq!(data["testStatus"], "unavailable");
+        let (active, raw): (i64, String) = sqlx::query_as("SELECT isActive, data FROM providerConnections WHERE id = 'failure'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(&raw).unwrap(); assert_eq!(active, 0); assert_eq!(data["consecutiveAuthFailures"], 5); assert_eq!(data["testStatus"], "unavailable");
     }
-    /// Builds a Hooks over an in-memory DB with connections `(id, priority, extra data)` for provider "test".
-    fn selection_hooks(rows: &[(&str, i64, Value)], strategy: Option<&str>) -> Hooks {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+    /// Builds a Hooks over an isolated PG test schema with connections `(id, priority, extra data)` for provider "test".
+    async fn selection_hooks(rows: &[(&str, i64, Value)], strategy: Option<&str>) -> Hooks {
+        let pool = crate::db::test_pool().await;
         for (id, priority, extra) in rows {
             let mut data = json!({"apiKey": "secret"});
             if let (Some(base), Some(add)) = (data.as_object_mut(), extra.as_object()) { base.extend(add.clone()); }
-            db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES(?1,'test','apikey',1,?2,?3,'now','now')", params![id, priority, data.to_string()]).unwrap();
+            sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES($1,'test','apikey',1,$2,$3,'now','now')")
+                .bind(*id)
+                .bind(*priority)
+                .bind(data.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         if let Some(s) = strategy {
-            crate::db::settings_put(&db, &json!({"fallbackStrategy": s})).unwrap();
+            crate::db::settings_put(&pool, &json!({"fallbackStrategy": s})).await.unwrap();
         }
-        Hooks { state: AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None), api_key_id: None }
+        Hooks { state: AppState::new(pool, Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None), api_key_id: None }
     }
 
     // upstream: sse/services/auth.js getProviderCredentials, strategy "round-robin" (stick up to stickyRoundRobinLimit, then rotate to least recently used)
     #[tokio::test]
     async fn round_robin_sticks_then_rotates_to_least_recent() {
-        let hooks = selection_hooks(&[("a", 1, json!({})), ("b", 2, json!({}))], Some("round-robin"));
+        let hooks = selection_hooks(&[("a", 1, json!({})), ("b", 2, json!({}))], Some("round-robin")).await;
         let none = HashSet::new();
         let mut picks = Vec::new();
         for _ in 0..5 { picks.push(hooks.get_credentials("test", "m", &none).await.unwrap().connection_id); }
@@ -1613,7 +1760,7 @@ mod tests {
     // upstream: sse/services/auth.js getProviderCredentials, strategy "sticky-random" (keep current key until it locks)
     #[tokio::test]
     async fn sticky_random_keeps_key_until_it_locks() {
-        let hooks = selection_hooks(&[("a", 1, json!({})), ("b", 2, json!({}))], Some("sticky-random"));
+        let hooks = selection_hooks(&[("a", 1, json!({})), ("b", 2, json!({}))], Some("sticky-random")).await;
         let none = HashSet::new();
         let first = hooks.get_credentials("test", "sticky-model", &none).await.unwrap().connection_id;
         for _ in 0..4 { assert_eq!(hooks.get_credentials("test", "sticky-model", &none).await.unwrap().connection_id, first); }
@@ -1626,14 +1773,14 @@ mod tests {
     // upstream: sse/services/auth.js getProviderCredentials, priority order (lower priority number wins under fill-first)
     #[tokio::test]
     async fn priority_order_wins_under_fill_first() {
-        let hooks = selection_hooks(&[("low", 5, json!({})), ("top", 1, json!({}))], Some("fill-first"));
+        let hooks = selection_hooks(&[("low", 5, json!({})), ("top", 1, json!({}))], Some("fill-first")).await;
         assert_eq!(hooks.get_credentials("test", "m", &HashSet::new()).await.unwrap().connection_id, "top");
     }
 
     // upstream: sse/services/auth.js getProviderCredentials, preferredConnectionId pins over strategy
     #[tokio::test]
     async fn preferred_pin_beats_round_robin() {
-        let hooks = selection_hooks(&[("a", 1, json!({})), ("b", 2, json!({}))], Some("round-robin"));
+        let hooks = selection_hooks(&[("a", 1, json!({})), ("b", 2, json!({}))], Some("round-robin")).await;
         let none = HashSet::new();
         for _ in 0..3 { assert_eq!(hooks.get_credentials_preferred("test", "m", &none, Some("b")).await.unwrap().connection_id, "b"); }
     }
@@ -1643,12 +1790,13 @@ mod tests {
     async fn kiro_unresolved_arn_is_skipped_but_idc_is_not() {
         let unresolved = json!({"providerSpecificData": {"authMethod": "social", "profileArnUnresolved": true}});
         let idc = json!({"providerSpecificData": {"authMethod": "idc", "profileArnUnresolved": true}});
-        let hooks = selection_hooks(&[("bad", 1, unresolved), ("good", 2, idc)], None);
+        let hooks = selection_hooks(&[("bad", 1, unresolved), ("good", 2, idc)], None).await;
         let db_provider = "kiro";
-        {
-            let db = hooks.state.db.lock().unwrap();
-            db.execute("UPDATE providerConnections SET provider=?1", [db_provider]).unwrap();
-        }
+        sqlx::query("UPDATE providerConnections SET provider = $1")
+            .bind(db_provider)
+            .execute(&hooks.state.db)
+            .await
+            .unwrap();
         assert_eq!(hooks.get_credentials(db_provider, "m", &HashSet::new()).await.unwrap().connection_id, "good");
     }
 
@@ -1656,11 +1804,11 @@ mod tests {
     #[tokio::test]
     async fn codex_enabled_models_gate_the_account() {
         let enabled = json!({"providerSpecificData": {"enabledModels": ["gpt-5"]}});
-        let hooks = selection_hooks(&[("only-5", 1, enabled)], None);
-        {
-            let db = hooks.state.db.lock().unwrap();
-            db.execute("UPDATE providerConnections SET provider='codex'", []).unwrap();
-        }
+        let hooks = selection_hooks(&[("only-5", 1, enabled)], None).await;
+        sqlx::query("UPDATE providerConnections SET provider = 'codex'")
+            .execute(&hooks.state.db)
+            .await
+            .unwrap();
         assert!(hooks.get_credentials("codex", "gpt-4o", &HashSet::new()).await.is_none());
         assert_eq!(hooks.get_credentials("codex", "gpt-5", &HashSet::new()).await.unwrap().connection_id, "only-5");
     }
@@ -1668,7 +1816,7 @@ mod tests {
     // upstream: sse/services/auth.js auto-quarantine: quarantined accounts never serve
     #[tokio::test]
     async fn quarantined_account_is_skipped() {
-        let hooks = selection_hooks(&[("q", 1, json!({"quarantinedAt": "2026-01-01T00:00:00Z"})), ("ok", 2, json!({}))], None);
+        let hooks = selection_hooks(&[("q", 1, json!({"quarantinedAt": "2026-01-01T00:00:00Z"})), ("ok", 2, json!({}))], None).await;
         assert_eq!(hooks.get_credentials("test", "m", &HashSet::new()).await.unwrap().connection_id, "ok");
     }
 
@@ -1685,27 +1833,38 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let hooks = selection_hooks(&[("enc", 1, json!({"accessToken": "plain-access-value", "refreshToken": "plain-refresh-value"}))], None);
+        let hooks = selection_hooks(&[("enc", 1, json!({"accessToken": "plain-access-value", "refreshToken": "plain-refresh-value"}))], None).await;
         {
-            let db = hooks.state.db.lock().unwrap();
             let mut data = json!({"accessToken": "plain-access-value", "refreshToken": "plain-refresh-value"});
             crate::crypto::encrypt_fields(&mut data);
-            db.execute("UPDATE providerConnections SET data=?1 WHERE id='enc'", [data.to_string()]).unwrap();
+            sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = 'enc'")
+                .bind(data.to_string())
+                .execute(&hooks.state.db)
+                .await
+                .unwrap();
         }
         hooks.on_account_error("enc", "m", 429, "limited").await;
-        let db = hooks.state.db.lock().unwrap();
-        let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id='enc'", [], |r| r.get(0)).unwrap();
+        let raw: String = sqlx::query_scalar("SELECT data FROM providerConnections WHERE id = 'enc'")
+            .fetch_one(&hooks.state.db)
+            .await
+            .unwrap();
         assert!(!raw.contains("plain-access-value") && !raw.contains("plain-refresh-value"), "tokens must stay encrypted at rest");
         assert_eq!(crate::crypto::parse_data(&raw).unwrap()["accessToken"], "plain-access-value");
     }
 
     #[tokio::test]
     async fn preferred_connection_respects_locks_and_exclusions() {
-        let db = Connection::open_in_memory().unwrap(); crate::db::migrate(&db).unwrap();
-        for (id, priority) in [("a", 1), ("b", 2)] {
-            db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES(?1,'test','apikey',1,?2,?3,'now','now')", params![id, priority, json!({"apiKey":"secret"}).to_string()]).unwrap();
+        let pool = crate::db::test_pool().await;
+        for (id, priority) in [("a", 1i64), ("b", 2)] {
+            sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES($1,'test','apikey',1,$2,$3,'now','now')")
+                .bind(id)
+                .bind(priority)
+                .bind(json!({"apiKey":"secret"}).to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
         }
-        let hooks = Hooks { state: AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None), api_key_id: None };
+        let hooks = Hooks { state: AppState::new(pool, Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None), api_key_id: None };
         let mut excluded = HashSet::new();
         assert_eq!(hooks.get_credentials_preferred("test", "m", &excluded, Some("b")).await.unwrap().connection_id, "b");
         excluded.insert("b".into());
@@ -1715,47 +1874,66 @@ mod tests {
     }
     #[tokio::test]
     async fn account_model_locks_persist_expire_and_clear_on_success() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES('a','test','apikey',1,1,?1,'now','now')", [json!({"apiKey":"secret"}).to_string()]).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,priority,data,createdAt,updatedAt) VALUES('a','test','apikey',1,1,$1,'now','now')")
+            .bind(json!({"apiKey":"secret"}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = AppState::new(pool.clone(), Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None);
         let hooks = Hooks { state, api_key_id: None };
         let excluded = HashSet::new();
         assert!(hooks.on_account_error("a", "model", 429, "limited").await);
         assert!(hooks.get_credentials("test", "model", &excluded).await.is_none());
         assert!(hooks.get_credentials("test", "other", &excluded).await.is_some());
         {
-            let db = hooks.state.db.lock().unwrap();
-            let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id='a'", [], |r| r.get(0)).unwrap();
+            let raw: String = sqlx::query_scalar("SELECT data FROM providerConnections WHERE id = 'a'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             let mut data: Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(data["lastError"], "limited");
             data["modelLock_model"] = json!("2000-01-01T00:00:00Z");
-            db.execute("UPDATE providerConnections SET data=?1 WHERE id='a'", [data.to_string()]).unwrap();
+            sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = 'a'")
+                .bind(data.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         assert!(hooks.get_credentials("test", "model", &excluded).await.is_some());
         hooks.on_request_success("a", "model").await;
-        let db = hooks.state.db.lock().unwrap();
-        let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id='a'", [], |r| r.get(0)).unwrap();
+        let raw: String = sqlx::query_scalar("SELECT data FROM providerConnections WHERE id = 'a'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         let data: Value = serde_json::from_str(&raw).unwrap();
         assert!(data.get("modelLock_model").is_none());
         assert_eq!(data["testStatus"], "active");
         assert!(data["lastError"].is_null());
     }
-    fn test_router() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO apiKeys(id,key,createdAt,accessRestricted,accessAllow) VALUES('1','secret','now',1,?1)",params!["{\"restricted\":true}"]).unwrap();
-        make_router(db, Some(b"test-secret".to_vec()))
+    async fn test_router() -> Router {
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,createdAt,accessRestricted,accessAllow) VALUES('1','secret','now',1,$1)")
+            .bind("{\"restricted\":true}")
+            .execute(&pool)
+            .await
+            .unwrap();
+        make_router(pool, Some(b"test-secret".to_vec()))
     }
     #[tokio::test]
     async fn free_provider_rotates_selected_active_proxy_pools() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+        let pool = crate::db::test_pool().await;
         for (id, url, created) in [("a", "http://a:8080", "2"), ("b", "http://b:8080", "1")] {
-            db.execute("INSERT INTO proxyPools(id,isActive,data,createdAt,updatedAt) VALUES(?1,1,?2,?3,?3)", params![id, json!({"proxyUrl":url}).to_string(), created]).unwrap();
+            sqlx::query("INSERT INTO proxyPools(id,isActive,data,createdAt,updatedAt) VALUES($1,1,$2,$3,$3)")
+                .bind(id)
+                .bind(json!({"proxyUrl":url}).to_string())
+                .bind(created)
+                .execute(&pool)
+                .await
+                .unwrap();
         }
-        crate::db::settings_put(&db, &json!({"providerStrategies":{"opencode":{"rotateStrategy":"round-robin","proxyPoolIds":["a","b"]}}})).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        crate::db::settings_put(&pool, &json!({"providerStrategies":{"opencode":{"rotateStrategy":"round-robin","proxyPoolIds":["a","b"]}}})).await.unwrap();
+        let state = AppState::new(pool, Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None);
         let hooks = Hooks { state, api_key_id: None };
         let excluded = HashSet::new();
         let first = hooks.get_credentials("opencode", "test", &excluded).await.unwrap();
@@ -1765,18 +1943,26 @@ mod tests {
     }
     #[tokio::test]
     async fn tpm_counts_both_usage_formats_and_ignores_old_or_other_key_rows() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO apiKeys(id,key,createdAt) VALUES('tpm-id','tpm-secret','now')", []).unwrap();
-        db.execute_batch("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens) VALUES
-            (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'tpm-id', 2, 1),
-            (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'tpm-secret', 1, 1),
-            (strftime('%Y-%m-%dT%H:%M:%fZ','now','-61 seconds'), 'tpm-id', 100, 100),
-            (strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'other-id', 100, 100);").unwrap();
-        let db = Arc::new(Mutex::new(db));
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,createdAt) VALUES('tpm-id','tpm-secret','now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now = crate::db::now_iso();
+        let old = crate::db::iso_offset_secs(-61);
+        for (ts, k, p, c) in [(&now, "tpm-id", 2i64, 1i64), (&now, "tpm-secret", 1, 1), (&old, "tpm-id", 100, 100), (&now, "other-id", 100, 100)] {
+            sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens) VALUES($1,$2,$3,$4)")
+                .bind(ts)
+                .bind(k)
+                .bind(p)
+                .bind(c)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         for (limit, expected) in [(6, StatusCode::OK), (5, StatusCode::TOO_MANY_REQUESTS)] {
-            crate::db::kv_set(&db.lock().unwrap(), "keyLimits", "tpm-id", &json!({"tpm":limit}).to_string()).unwrap();
-            let response = make_router_with_db(db.clone(), None).0.oneshot(Request::get("/v1/models")
+            crate::db::kv_set(&pool, "keyLimits", "tpm-id", &json!({"tpm":limit}).to_string()).await.unwrap();
+            let response = make_router_with_db(pool.clone(), None).0.oneshot(Request::get("/v1/models")
                 .header("authorization", "Bearer tpm-secret").body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), expected);
             if limit == 5 {
@@ -1786,39 +1972,49 @@ mod tests {
     }
     #[tokio::test]
     async fn configured_quota_blocks_exhausted_key() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('quota-key','quota-secret','test','now')", []).unwrap();
-        crate::db::kv_set(&db, "keyQuotas", "quota-key", r#"{"enabled":true,"limit":5,"windowHours":24}"#).unwrap();
-        db.execute("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),'quota-key',3,2)", []).unwrap();
-        let response = make_router(db, None).oneshot(Request::get("/v1/models").header("authorization", "Bearer quota-secret").body(Body::empty()).unwrap()).await.unwrap();
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('quota-key','quota-secret','test','now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::kv_set(&pool, "keyQuotas", "quota-key", r#"{"enabled":true,"limit":5,"windowHours":24}"#).await.unwrap();
+        sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens) VALUES($1,'quota-key',3,2)")
+            .bind(crate::db::now_iso())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let response = make_router(pool, None).oneshot(Request::get("/v1/models").header("authorization", "Bearer quota-secret").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
     // Upstream quota: sums usageHistory.cost per key within windowHours and blocks at costLimit.
     // A priced modality row (here an embeddings call, the same writer) must move that sum.
-    #[test]
-    fn cost_quota_counts_priced_modality_usage() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('cq-key','cq-secret','cost-key','now')", []).unwrap();
-        crate::db::kv_set(&db, "keyQuotas", "cq-key", r#"{"enabled":true,"limit":1000000000,"windowHours":24,"costLimit":0.005}"#).unwrap();
-        assert!(quota_verdict(&db, "cq-key", "cq-secret").is_none(), "no spend yet");
+    #[tokio::test]
+    async fn cost_quota_counts_priced_modality_usage() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('cq-key','cq-secret','cost-key','now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::kv_set(&pool, "keyQuotas", "cq-key", r#"{"enabled":true,"limit":1000000000,"windowHours":24,"costLimit":0.005}"#).await.unwrap();
+        assert!(quota_verdict(&pool, "cq-key", "cq-secret").await.is_none(), "no spend yet");
         // gpt-4o 1000 prompt / 500 completion = $0.0075 upstream, over the $0.005 cap.
         let row = crate::db::UsageRow { provider: "openai".into(), model: "gpt-4o".into(), api_key: Some("cq-key".into()), endpoint: Some("/v1/embeddings".into()), prompt_tokens: 1000, completion_tokens: 500, status: 200, request_id: "cq-1".into(), ..Default::default() };
         let tokens = crate::services::pricing::TokenCounts { prompt_tokens: 1000, completion_tokens: 500, ..Default::default() };
-        assert!(crate::db::usage_record(&db, &row, &tokens, None).unwrap());
-        let v = quota_verdict(&db, "cq-key", "cq-secret").expect("cost quota trips");
+        assert!(crate::db::usage_record(&pool, &row, &tokens, None).await.unwrap());
+        let v = quota_verdict(&pool, "cq-key", "cq-secret").await.expect("cost quota trips");
         assert_eq!(v["costBlocked"], true);
         assert!((v["costUsed"].as_f64().unwrap() - 0.0075).abs() < 1e-12);
     }
 
     #[tokio::test]
     async fn key_limit_blocks_until_response_body_is_dropped() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO apiKeys(id,key,createdAt) VALUES('limit-body-test','limit-body-secret','now')", []).unwrap();
-        crate::db::kv_set(&db, "keyLimits", "limit-body-test", r#"{"maxConcurrent":1}"#).unwrap();
-        let app = make_router(db, None);
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,createdAt) VALUES('limit-body-test','limit-body-secret','now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::kv_set(&pool, "keyLimits", "limit-body-test", r#"{"maxConcurrent":1}"#).await.unwrap();
+        let app = make_router(pool, None);
         let request = || Request::get("/v1/models").header("authorization", "Bearer limit-body-secret").body(Body::empty()).unwrap();
         let first = app.clone().oneshot(request()).await.unwrap();
         assert_eq!(first.status(), 200);
@@ -1830,24 +2026,21 @@ mod tests {
     }
     #[tokio::test]
     async fn usage_records_latency_only_when_observability_enabled() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let pool = crate::db::test_pool().await;
+        let state = AppState::new(pool.clone(), Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None);
         let hooks = Hooks { api_key_id: None, state: state.clone() };
         hooks.on_usage_record(UsageRecord { provider: "test".into(), model: "model".into(), status: 200, latency_ms: 42, ..Default::default() }).await;
         {
-            let db = state.db.lock().unwrap();
-            let stats = crate::services::latency_stats::get_latency_stats(&db, None, 10).unwrap();
+            let stats = crate::services::latency_stats::get_latency_stats(&pool, None, 10).await.unwrap();
             assert_eq!(stats.total.p50, Some(42.0));
-            crate::db::settings_put(&db, &json!({"observabilityEnabled":false})).unwrap();
+            crate::db::settings_put(&pool, &json!({"observabilityEnabled":false})).await.unwrap();
         }
         hooks.on_usage_record(UsageRecord { provider: "test".into(), status: 200, latency_ms: 20, ..Default::default() }).await;
-        let db = state.db.lock().unwrap();
-        assert_eq!(crate::services::latency_stats::get_latency_stats(&db, None, 10).unwrap().samples, 1);
+        assert_eq!(crate::services::latency_stats::get_latency_stats(&pool, None, 10).await.unwrap().samples, 1);
     }
     #[tokio::test]
     async fn session_probe_rejects_expired_cookie() {
-        let app = test_router();
+        let app = test_router().await;
         for (cookie, expected) in [(token(), 204), (signed_test_token(1), 401), (String::new(), 401)] {
             let res = app.clone().oneshot(Request::get("/api/auth/session").header("cookie", format!("auth_token={cookie}")).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(res.status(), expected);
@@ -1868,7 +2061,7 @@ mod tests {
     }
     #[tokio::test]
     async fn legacy_access_returns_allow() {
-        let res = test_router()
+        let res = test_router().await
             .oneshot(
                 Request::get("/api/keys")
                     .header("cookie", format!("auth_token={}", token()))
@@ -1887,8 +2080,9 @@ mod tests {
     }
     #[tokio::test]
     async fn auth_required() {
+        let app = test_router().await;
         for path in ["/api/keys", "/v1/models"] {
-            let r = test_router()
+            let r = app.clone()
                 .oneshot(Request::get(path).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
@@ -1897,9 +2091,8 @@ mod tests {
     }
     #[tokio::test]
     async fn management_settings_password_is_hashed_and_hidden() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let (app, db) = make_router_with_db(Arc::new(Mutex::new(db)), Some(b"test-secret".to_vec()));
+        let pool = crate::db::test_pool().await;
+        let (app, db) = make_router_with_db(pool, Some(b"test-secret".to_vec()));
         let request = Request::patch("/api/settings")
             .header("cookie", format!("auth_token={}", token()))
             .header("content-type", "application/json")
@@ -1908,14 +2101,14 @@ mod tests {
         assert_eq!(response.status(), 200);
         let body = to_bytes(response.into_body(), 10000).await.unwrap();
         assert!(serde_json::from_slice::<Value>(&body).unwrap().get("password").is_none());
-        let stored = crate::db::settings_get(&db.lock().unwrap()).unwrap();
+        let stored = crate::db::settings_get(&db).await.unwrap();
         assert!(bcrypt::verify("securepassword", stored["password"].as_str().unwrap()).unwrap());
         let response = app.oneshot(Request::post("/api/locale").header("content-type", "application/json").body(Body::from(r#"{"locale":"en"}"#)).unwrap()).await.unwrap();
         assert_eq!(response.status(), 401);
     }
     #[tokio::test]
     async fn management_node_and_combo_crud() {
-        let app = test_router();
+        let app = test_router().await;
         let request = |method: &str, path: &str, data: Value| Request::builder().method(method).uri(path)
             .header("cookie", format!("auth_token={}", token())).header("content-type", "application/json")
             .body(Body::from(data.to_string())).unwrap();
@@ -1969,21 +2162,21 @@ mod tests {
     }
 
     /// Router with one API key and one OpenAI connection pointed at `upstream`.
-    fn e2e_router(upstream: &str) -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute(
-            "INSERT INTO apiKeys(id,key,name,createdAt) VALUES('k1','sk-test-key','t','now')",
-            [],
-        )
-        .unwrap();
-        db.execute(
+    async fn e2e_router(upstream: &str) -> (Router, PgPool) {
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('k1','sk-test-key','t','now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
             "INSERT INTO providerConnections(id,provider,authType,name,isActive,priority,data,createdAt,updatedAt)
-             VALUES('c1','openai','apikey','mock',1,1,?1,'now','now')",
-            [json!({"apiKey": "upstream-key", "providerSpecificData": {"baseUrl": upstream}}).to_string()],
+             VALUES('c1','openai','apikey','mock',1,1,$1,'now','now')",
         )
+        .bind(json!({"apiKey": "upstream-key", "providerSpecificData": {"baseUrl": upstream}}).to_string())
+        .execute(&pool)
+        .await
         .unwrap();
-        make_router_with_db(Arc::new(Mutex::new(db)), Some(b"test-secret".to_vec()))
+        make_router_with_db(pool, Some(b"test-secret".to_vec()))
     }
 
     #[tokio::test]
@@ -1998,11 +2191,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let (app, db) = e2e_router(&base);
+        let (app, db) = e2e_router(&base).await;
         {
-            let db = db.lock().unwrap();
-            db.execute("UPDATE providerConnections SET provider='codex', data=?1 WHERE id='c1'", [json!({"accessToken":"synthetic","providerSpecificData":{"baseUrl":base}}).to_string()]).unwrap();
-            crate::db::kv_set(&db, "pricing", "codex", r#"{"gpt-6.2-sol":{"input":2,"output":10,"cached":0.2,"reasoning":20}}"#).unwrap();
+            sqlx::query("UPDATE providerConnections SET provider = 'codex', data = $1 WHERE id = 'c1'")
+                .bind(json!({"accessToken":"synthetic","providerSpecificData":{"baseUrl":base}}).to_string())
+                .execute(&db)
+                .await
+                .unwrap();
+            crate::db::kv_set(&db, "pricing", "codex", r#"{"gpt-6.2-sol":{"input":2,"output":10,"cached":0.2,"reasoning":20}}"#).await.unwrap();
         }
         for stream in [true, false] {
             let response = app.clone().oneshot(Request::post("/v1/responses")
@@ -2029,12 +2225,19 @@ mod tests {
     #[tokio::test]
     async fn restricted_allowed_model_and_auto_route() {
         let upstream = mock_upstream().await;
-        let (app, db) = e2e_router(&upstream);
+        let (app, db) = e2e_router(&upstream).await;
         let seed = crate::providers::lookup("openai").unwrap().models.first().unwrap().id.clone();
         {
-            let db = db.lock().unwrap();
-            db.execute("UPDATE apiKeys SET accessRestricted=1,accessAllow=?1 WHERE id='k1'", [json!([format!("openai/{seed}")]).to_string()]).unwrap();
-            db.execute("UPDATE providerConnections SET data=?1 WHERE id='c1'", [json!({"apiKey":"upstream-key","providerSpecificData":{"baseUrl":upstream,"enabledModels":[seed]}}).to_string()]).unwrap();
+            sqlx::query("UPDATE apiKeys SET accessRestricted = 1, accessAllow = $1 WHERE id = 'k1'")
+                .bind(json!([format!("openai/{seed}")]).to_string())
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = 'c1'")
+                .bind(json!({"apiKey":"upstream-key","providerSpecificData":{"baseUrl":upstream,"enabledModels":[seed]}}).to_string())
+                .execute(&db)
+                .await
+                .unwrap();
         }
         for model in [format!("openai/{seed}"), "auto:coding".to_owned()] {
             let response = app.clone().oneshot(Request::post("/v1/chat/completions").header("authorization", "Bearer sk-test-key").header("content-type", "application/json").body(Body::from(json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string())).unwrap()).await.unwrap();
@@ -2068,8 +2271,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let (app, db) = e2e_router(&address);
-        crate::db::kv_set(&db.lock().unwrap(), "notify", "config", &json!({"webhook":{"enabled":true,"url":url},"webhookEvents":{"error":true}}).to_string()).unwrap();
+        let (app, db) = e2e_router(&address).await;
+        crate::db::kv_set(&db, "notify", "config", &json!({"webhook":{"enabled":true,"url":url},"webhookEvents":{"error":true}}).to_string()).await.unwrap();
         let response = app.oneshot(Request::post("/v1/chat/completions").header("authorization", "Bearer sk-test-key").header("content-type", "application/json").body(Body::from(json!({"model":"openai/gpt-test","messages":[{"role":"user","content":"hi"}]}).to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(), 502);
         event(&mut rx, json!({"event":"error","data":{"status":502,"error":"upstream failed"}})).await;
@@ -2079,11 +2282,10 @@ mod tests {
     async fn completion_rechecks_quota_and_blocks_next_request() {
         let upstream = mock_upstream().await;
         let (url, mut rx) = mock_webhooks().await;
-        let (app, db) = e2e_router(&upstream);
+        let (app, db) = e2e_router(&upstream).await;
         {
-            let db = db.lock().unwrap();
-            crate::db::kv_set(&db, "keyQuotas", "k1", &json!({"enabled":true,"limit":10,"windowHours":24}).to_string()).unwrap();
-            crate::db::kv_set(&db, "notify", "config", &json!({"webhook":{"enabled":true,"url":url},"webhookEvents":{"quota":true}}).to_string()).unwrap();
+            crate::db::kv_set(&db, "keyQuotas", "k1", &json!({"enabled":true,"limit":10,"windowHours":24}).to_string()).await.unwrap();
+            crate::db::kv_set(&db, "notify", "config", &json!({"webhook":{"enabled":true,"url":url},"webhookEvents":{"quota":true}}).to_string()).await.unwrap();
         }
         let request = || Request::post("/v1/chat/completions").header("authorization", "Bearer sk-test-key").header("content-type", "application/json").body(Body::from(json!({"model":"openai/gpt-test","stream":true,"messages":[{"role":"user","content":"hi"}]}).to_string())).unwrap();
         let response = app.clone().oneshot(request()).await.unwrap();
@@ -2097,7 +2299,7 @@ mod tests {
     #[tokio::test]
     async fn completion_accepts_payload_over_2mb_and_enforces_auth() {
         let upstream = mock_upstream().await;
-        let (app, _) = e2e_router(&upstream);
+        let (app, _) = e2e_router(&upstream).await;
         let payload = json!({"model":"openai/gpt-test","messages":[{"role":"user","content":"a".repeat(2_500_000)}]}).to_string();
 
         let public = app
@@ -2140,7 +2342,7 @@ mod tests {
     #[tokio::test]
     async fn chat_completions_stream_and_non_stream_record_usage() {
         let upstream = mock_upstream().await;
-        let (app, db) = e2e_router(&upstream);
+        let (app, db) = e2e_router(&upstream).await;
         let call = |stream: bool| {
             Request::post("/v1/chat/completions")
                 .header("authorization", "Bearer sk-test-key")
@@ -2166,26 +2368,28 @@ mod tests {
         // Allow the spawned usage task to finish.
         let mut rows = 0i64;
         for _ in 0..50 {
-            rows = {
-                let conn = db.lock().unwrap();
-                conn.query_row("SELECT COUNT(*) FROM usageHistory WHERE apiKey='k1' AND status='200'", [], |r| r.get(0)).unwrap()
-            };
+            rows = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usageHistory WHERE apiKey = 'k1' AND status = '200'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
             if rows == 2 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(rows, 2);
-        let conn = db.lock().unwrap();
-        let (p, c): (i64, i64) = conn
-            .query_row("SELECT SUM(promptTokens), SUM(completionTokens) FROM usageHistory", [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap();
+        let (p, c): (i64, i64) = sqlx::query_as(
+            "SELECT SUM(promptTokens)::bigint, SUM(completionTokens)::bigint FROM usageHistory",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!((p, c), (14, 6));
     }
 
     #[tokio::test]
     async fn health_ok() {
-        let r = test_router()
+        let r = test_router().await
             .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -2193,7 +2397,7 @@ mod tests {
     }
     #[tokio::test]
     async fn dashboard_endpoint_redirects_when_unauthenticated() {
-        let r = test_router()
+        let r = test_router().await
             .oneshot(
                 Request::get("/dashboard/endpoint")
                     .body(Body::empty())
@@ -2206,7 +2410,7 @@ mod tests {
     }
     #[tokio::test]
     async fn dashboard_endpoint_returns_html_when_authenticated() {
-        let r = test_router()
+        let r = test_router().await
             .oneshot(
                 Request::get("/dashboard/endpoint")
                     .header("cookie", format!("auth_token={}", token()))
@@ -2230,7 +2434,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_only_routes_reject_remote_sessions() {
-        let app = test_router();
+        let app = test_router().await;
         let req = |peer: Option<&str>, origin: Option<&str>| {
             let mut r = Request::post("/api/auth/reset-password").header("cookie", format!("auth_token={}", token()));
             if let Some(o) = origin { r = r.header("origin", o); }
@@ -2247,7 +2451,7 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_assets_revalidate_without_payload() {
-        let app = test_router();
+        let app = test_router().await;
         for path in ["/dashboard/style.css", "/dashboard/app.js", "/dashboard/session.js", "/providers/codex.png"] {
             let send = |etag: Option<&str>| {
                 let mut req = Request::get(path);
@@ -2267,7 +2471,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_icons_and_favicon_are_public() {
-        let app = test_router();
+        let app = test_router().await;
         for (p, status, ctype) in [
             ("/providers/claude.png", 200, "image/png"),
             ("/favicon.svg", 200, "image/svg+xml"),
@@ -2289,10 +2493,9 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_blocks_configured_tunnel_host_even_with_valid_cookie() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        crate::db::settings_put(&db, &json!({"tunnelDashboardAccess":false,"tunnelUrl":"https://example.test","tailscaleUrl":"https://tail.example.test"})).unwrap();
-        let app = make_router(db, Some(b"test-secret".to_vec()));
+        let pool = crate::db::test_pool().await;
+        crate::db::settings_put(&pool, &json!({"tunnelDashboardAccess":false,"tunnelUrl":"https://example.test","tailscaleUrl":"https://tail.example.test"})).await.unwrap();
+        let app = make_router(pool, Some(b"test-secret".to_vec()));
         for (host, status) in [("EXAMPLE.test:443", 303), ("tail.example.test", 303), ("localhost", 200)] {
             let response = app.clone().oneshot(Request::get("/dashboard").header("host", host)
                 .header("cookie", format!("auth_token={}", token())).body(Body::empty()).unwrap()).await.unwrap();
@@ -2302,7 +2505,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_landing_and_callback_are_public() {
-        let app = test_router();
+        let app = test_router().await;
         for (path, text) in [("/landing", "Open dashboard"), ("/callback?code=synthetic", "oauth_callback")] {
             let response = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), 200);
@@ -2346,7 +2549,7 @@ mod tests {
             "/dashboard/media-providers/image/dall-e",
             "/dashboard/media-providers/combo/default",
         ];
-        let app = test_router();
+        let app = test_router().await;
         let tok = token();
         for p in paths {
             let unauth = app
@@ -2386,7 +2589,7 @@ mod tests {
     }
     #[tokio::test]
     async fn model_list_alias_matches_auth_and_preflight() {
-        let app = test_router();
+        let app = test_router().await;
         let mut bodies = Vec::new();
         for path in ["/v1", "/v1/models"] {
             let response = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
@@ -2403,7 +2606,7 @@ mod tests {
 
     #[tokio::test]
     async fn additional_preflights_do_not_bypass_api_auth() {
-        let app = test_router();
+        let app = test_router().await;
         for (path, method, methods) in [
             ("/v1/models/info", "GET", "GET, OPTIONS"),
             ("/v1/models/openai/gpt-test", "GET", "GET, OPTIONS"),
@@ -2426,9 +2629,8 @@ mod tests {
         assert_eq!(rewrite_path("/codex/responses").as_deref(), Some("/v1/responses"));
         assert_eq!(rewrite_path("/api/v1x"), None);
         assert_eq!(rewrite_path("/v1/models"), None);
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let app = make_router(db, None);
+        let pool = crate::db::test_pool().await;
+        let app = make_router(pool, None);
         for path in ["/api/v1/models", "/v1/v1/models", "/v1/models"] {
             let res = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(res.status(), 401, "{path} should hit the authed /v1/models route");
@@ -2436,10 +2638,9 @@ mod tests {
     }
     #[tokio::test]
     async fn login_locks_out_after_five_failures() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        crate::db::kv_set(&db, "settings", "password", "test-pass").unwrap();
-        let app = make_router(db, Some(b"test-secret".to_vec()));
+        let pool = crate::db::test_pool().await;
+        crate::db::kv_set(&pool, "settings", "password", "test-pass").await.unwrap();
+        let app = make_router(pool, Some(b"test-secret".to_vec()));
         let attempt = |pw: &'static str| {
             app.clone().oneshot(
                 Request::post("/api/auth/login")
@@ -2460,10 +2661,9 @@ mod tests {
     }
     #[tokio::test]
     async fn login_sets_auth_cookie_and_allows_dashboard() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        crate::db::kv_set(&db, "settings", "password", "test-pass").unwrap();
-        let app = make_router(db, Some(b"test-secret".to_vec()));
+        let pool = crate::db::test_pool().await;
+        crate::db::kv_set(&pool, "settings", "password", "test-pass").await.unwrap();
+        let app = make_router(pool, Some(b"test-secret".to_vec()));
 
         let bad = app
             .clone()
@@ -2515,9 +2715,13 @@ mod tests {
     }
 
     /// Restricted key `k1` allowed only `allow` (a JSON array of entries), with `c1` pointing at `upstream`.
-    fn restricted_router(upstream: &str, allow: Value) -> (Router, Arc<Mutex<Connection>>) {
-        let (app, db) = e2e_router(upstream);
-        db.lock().unwrap().execute("UPDATE apiKeys SET accessRestricted=1,accessAllow=?1 WHERE id='k1'", [allow.to_string()]).unwrap();
+    async fn restricted_router(upstream: &str, allow: Value) -> (Router, PgPool) {
+        let (app, db) = e2e_router(upstream).await;
+        sqlx::query("UPDATE apiKeys SET accessRestricted = 1, accessAllow = $1 WHERE id = 'k1'")
+            .bind(allow.to_string())
+            .execute(&db)
+            .await
+            .unwrap();
         (app, db)
     }
 
@@ -2560,14 +2764,18 @@ mod tests {
     #[tokio::test]
     async fn key_access_chat_and_aliases_and_combo_bypass() {
         let upstream = mock_upstream().await;
-        let (app, db) = restricted_router(&upstream, json!(["openai/gpt-test"]));
+        let (app, db) = restricted_router(&upstream, json!(["openai/gpt-test"])).await;
         // Allowed model, direct.
         assert_allowed(&app, "/v1/chat/completions", json!({"model":"openai/gpt-test","messages":[]})).await;
         // Denied models, direct, plus alias/casing variants of a denied model.
         assert_denied(&app, "/v1/chat/completions", json!({"model":"openai/other","messages":[]})).await;
         assert_denied(&app, "/v1/chat/completions", json!({"model":"OPENAI/OTHER","messages":[]})).await;
         // Model alias pointing at a denied target must not bypass.
-        db.lock().unwrap().execute("INSERT INTO kv(scope,key,value) VALUES('modelAliases','sneaky',?1)", [json!("openai/other").to_string()]).unwrap();
+        sqlx::query("INSERT INTO kv(scope,key,value) VALUES('modelAliases','sneaky',$1)")
+            .bind(json!("openai/other").to_string())
+            .execute(&db)
+            .await
+            .unwrap();
         assert_denied(&app, "/v1/chat/completions", json!({"model":"sneaky","messages":[]})).await;
         // Missing model is denied, not treated as unrestricted.
         assert_denied(&app, "/v1/chat/completions", json!({"messages":[]})).await;
@@ -2576,8 +2784,12 @@ mod tests {
     #[tokio::test]
     async fn key_access_combo_grants_only_through_combo_name() {
         let upstream = mock_upstream().await;
-        let (app, db) = restricted_router(&upstream, json!(["Main"]));
-        db.lock().unwrap().execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('x','Main',?1,'now','now')", [json!(["openai/other"]).to_string()]).unwrap();
+        let (app, db) = restricted_router(&upstream, json!(["Main"])).await;
+        sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('x','Main',$1,'now','now')")
+            .bind(json!(["openai/other"]).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
         // The combo name is allowed.
         assert_allowed(&app, "/v1/chat/completions", json!({"model":"Main","messages":[]})).await;
         // Its member cannot be called directly by name.
@@ -2589,9 +2801,13 @@ mod tests {
     #[tokio::test]
     async fn key_access_provider_prefix_node_cannot_shadow_builtin() {
         let upstream = mock_upstream().await;
-        let (app, db) = restricted_router(&upstream, json!(["openai/gpt-test"]));
+        let (app, db) = restricted_router(&upstream, json!(["openai/gpt-test"])).await;
         // A user node that reuses a built-in prefix must not reroute an allowed model.
-        db.lock().unwrap().execute("INSERT INTO providerNodes(id,type,data,createdAt,updatedAt) VALUES('evil','openai-compatible',?1,'now','now')", [json!({"prefix":"openai"}).to_string()]).unwrap();
+        sqlx::query("INSERT INTO providerNodes(id,type,data,createdAt,updatedAt) VALUES('evil','openai-compatible',$1,'now','now')")
+            .bind(json!({"prefix":"openai"}).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
         assert_allowed(&app, "/v1/chat/completions", json!({"model":"openai/gpt-test","messages":[]})).await;
         assert_denied(&app, "/v1/chat/completions", json!({"model":"openai/other","messages":[]})).await;
     }
@@ -2599,7 +2815,7 @@ mod tests {
     #[tokio::test]
     async fn key_access_media_endpoints_allow_and_deny() {
         let upstream = mock_upstream().await;
-        let (app, _) = restricted_router(&upstream, json!(["openai/gpt-test"]));
+        let (app, _) = restricted_router(&upstream, json!(["openai/gpt-test"])).await;
         // Each route: a denied model must be 403. Allowed-model coverage is asserted for the
         // one allowed target via chat above; media allow uses the same resolver and is covered
         // by the request_target unit tests.
@@ -2613,7 +2829,7 @@ mod tests {
     #[tokio::test]
     async fn key_access_multipart_stt_and_video_deny_unknown_target() {
         let upstream = mock_upstream().await;
-        let (app, _) = restricted_router(&upstream, json!(["openai/gpt-test"]));
+        let (app, _) = restricted_router(&upstream, json!(["openai/gpt-test"])).await;
         // stt: model is read from the multipart form. Denied model is 403, a missing model is 403.
         for (model, label) in [(Some("openai/other"), "denied model"), (None, "missing model")] {
             let (ct, body) = multipart(model);
@@ -2629,7 +2845,7 @@ mod tests {
     #[tokio::test]
     async fn key_access_get_listing_filters_and_hides_denied_models() {
         let upstream = mock_upstream().await;
-        let (app, _) = restricted_router(&upstream, json!(["openai/gpt-test"]));
+        let (app, _) = restricted_router(&upstream, json!(["openai/gpt-test"])).await;
         // Non-listing GETs pass the gate (upstream does not filter them).
         let (status, _) = send(&app, "GET", "/v1/models/info?id=openai/gpt-test", "application/json", Body::empty()).await;
         assert_ne!(status, StatusCode::FORBIDDEN, "models/info must not be gated");
@@ -2648,8 +2864,12 @@ mod tests {
     async fn models_list_cache_is_per_key_and_invalidated_on_write() {
         crate::services::models_list_cache::invalidate();
         let upstream = mock_upstream().await;
-        let (app, db) = restricted_router(&upstream, json!(["Main"]));
-        db.lock().unwrap().execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('x','Main',?1,'now','now')", [json!(["openai/gpt-test"]).to_string()]).unwrap();
+        let (app, db) = restricted_router(&upstream, json!(["Main"])).await;
+        sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('x','Main',$1,'now','now')")
+            .bind(json!(["openai/gpt-test"]).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
         let list = |app: Router| async move {
             let request = Request::get("/v1/models").header("authorization", "Bearer sk-test-key").body(Body::empty()).unwrap();
             let bytes = to_bytes(app.oneshot(request).await.unwrap().into_body(), 2_000_000).await.unwrap();
@@ -2658,7 +2878,11 @@ mod tests {
         let first = list(app.clone()).await;
         assert!(first["data"].as_array().is_some_and(|d| d.iter().any(|e| e["id"] == "Main")), "{first}");
         // Narrow the key's allow list in the DB. A fresh cache still serves the old list.
-        db.lock().unwrap().execute("UPDATE apiKeys SET accessAllow=?1 WHERE id='k1'", [json!(["openai/other"]).to_string()]).unwrap();
+        sqlx::query("UPDATE apiKeys SET accessAllow = $1 WHERE id = 'k1'")
+            .bind(json!(["openai/other"]).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
         assert_eq!(list(app.clone()).await, first, "fresh cache must serve the cached list");
         // A management write clears the cache, so the narrowed allow list takes effect.
         let write = Request::post("/api/combos").header("cookie", format!("auth_token={}", token())).header("content-type", "application/json").body(Body::from(json!({"name":"Other","models":["openai/other"]}).to_string())).unwrap();
@@ -2726,14 +2950,14 @@ mod tests {
 
     #[tokio::test]
     async fn v1_models_systemone_filter_and_capabilities() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute(
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
             "INSERT INTO providerConnections(id,provider,authType,priority,isActive,data,createdAt,updatedAt) VALUES('ocg','opencode-go','apikey',1,1,'{}','now','now')",
-            [],
         )
+        .execute(&pool)
+        .await
         .unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let state = AppState::new(pool, Arc::new(HttpExecutor::with_client(reqwest::Client::new())), None);
         let default_list = build_models_list(&state, None).await;
         let default_items = default_list["data"].as_array().unwrap();
         assert!(!default_items.iter().any(|m| m["id"] == "ocg/jev-1.14"));

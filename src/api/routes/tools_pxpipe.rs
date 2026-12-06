@@ -54,8 +54,7 @@ async fn build_status_json(s: &AppState) -> Value {
     let rec = process_supervisor::global()
         .status(&s.db, PXPIPE_PROCESS_ID)
         .await;
-    let db = s.db.lock().unwrap();
-    let settings = crate::db::settings_get(&db).unwrap_or(Value::Null);
+    let settings = crate::db::settings_get(&s.db).await.unwrap_or(Value::Null);
     let installed = is_installed();
     let running = rec.status == "running";
     json!({
@@ -138,13 +137,11 @@ async fn install(State(s): State<AppState>) -> Response {
 
 async fn start(State(s): State<AppState>) -> Response {
     if !is_installed() {
-        let auto_install = {
-            let db = s.db.lock().unwrap();
-            crate::db::settings_get(&db)
-                .ok()
-                .and_then(|v| v["pxpipeAutoInstall"].as_bool())
-                .unwrap_or(false)
-        };
+        let auto_install = crate::db::settings_get(&s.db)
+            .await
+            .ok()
+            .and_then(|v| v["pxpipeAutoInstall"].as_bool())
+            .unwrap_or(false);
         if !auto_install {
             return (
                 StatusCode::CONFLICT,
@@ -220,8 +217,8 @@ async fn stats(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .min(500);
-    let db = s.db.lock().unwrap();
-    let mut stored = crate::db::kv_get(&db, "pxpipe", "stats")
+    let mut stored = crate::db::kv_get(&s.db, "pxpipe", "stats")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -249,8 +246,8 @@ async fn logs(
         .unwrap_or(100)
         .min(500);
     let install_log = std::fs::read_to_string(pxpipe_dir().join("install.log")).unwrap_or_default();
-    let db = s.db.lock().unwrap();
-    let events: Vec<Value> = crate::db::kv_get(&db, "pxpipe", "events")
+    let events: Vec<Value> = crate::db::kv_get(&s.db, "pxpipe", "events")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -273,22 +270,26 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
         // Upstream default is autoInstall=true; tests must never run npm.
-        crate::db::settings_put(&db, &json!({"pxpipeAutoInstall": false})).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        crate::db::settings_put(&db, &json!({"pxpipeAutoInstall": false}))
+            .await
+            .unwrap();
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn pxpipe_lifecycle_routes_work_without_501() {
-        let app = test_app();
+        let app = test_app().await;
 
         // start without install and autoInstall=false returns 409 NOT_INSTALLED
         let r = app
@@ -325,7 +326,7 @@ mod tests {
 
     #[tokio::test]
     async fn pxpipe_read_routes_return_defaults() {
-        let app = test_app();
+        let app = test_app().await;
         let r = app
             .clone()
             .oneshot(Request::get("/api/pxpipe/status").body(Body::empty()).unwrap())

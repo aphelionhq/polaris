@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::PgPool;
 
 use crate::translator::schema::defaults;
 
@@ -42,6 +42,34 @@ struct CacheState {
 }
 
 static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(|| Mutex::new(CacheState::default()));
+static POOL: OnceLock<PgPool> = OnceLock::new();
+
+pub async fn init(pool: PgPool) {
+    let _ = POOL.set(pool.clone());
+    let now = now_ms();
+    let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT key, value FROM kv WHERE scope = $1",
+    )
+    .bind(SCOPE)
+    .fetch_all(&pool)
+    .await
+    else {
+        return;
+    };
+    let Ok(mut state) = CACHE.lock() else {
+        return;
+    };
+    for (key, raw) in rows {
+        let Ok(entry) = serde_json::from_str::<SigEntry>(&raw) else {
+            continue;
+        };
+        if entry.signature.is_empty() || (entry.expires_at > 0 && entry.expires_at <= now) {
+            continue;
+        }
+        insert_memory(&mut state, key, entry.signature, entry.family, now);
+    }
+    prune_memory(&mut state, now);
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -119,23 +147,34 @@ pub fn save_thought_signature(call_id: &str, session_id: Option<&str>, model: Op
     let Some(sig) = sig.filter(|s| !is_placeholder_signature(s)) else {
         return;
     };
-    let Ok(path) = crate::db::data_file() else {
-        save_thought_signature_to_path(call_id, session_id, model, sig, None);
-        return;
-    };
-    save_thought_signature_to_path(call_id, session_id, model, sig, Some(&path));
-}
-
-pub(crate) fn save_thought_signature_to_path(
-    call_id: &str,
-    session_id: Option<&str>,
-    model: Option<&str>,
-    sig: &str,
-    db_path: Option<&Path>,
-) {
-    if call_id.is_empty() || is_placeholder_signature(sig) {
+    if call_id.is_empty() {
         return;
     }
+    let (now, family, keys, should_prune_db) = record_memory(call_id, session_id, model, sig);
+    let pool = POOL.get().cloned();
+    if let Some(pool) = pool
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let entry = SigEntry {
+            signature: sig.to_owned(),
+            family,
+            created_at: now,
+            expires_at: now.saturating_add(PERSISTED_TTL_MS),
+        };
+        handle.spawn(async move {
+            if let Ok(encoded) = serde_json::to_string(&entry) {
+                for key in &keys {
+                    let _ = crate::db::kv_set(&pool, SCOPE, key, &encoded).await;
+                }
+            }
+            if should_prune_db {
+                prune_persisted(&pool, now).await;
+            }
+        });
+    }
+}
+
+fn record_memory(call_id: &str, session_id: Option<&str>, model: Option<&str>, sig: &str) -> (i64, Option<String>, Vec<String>, bool) {
     let now = now_ms();
     let family = model.and_then(model_family);
     let keys = lookup_keys(call_id, session_id);
@@ -149,11 +188,21 @@ pub(crate) fn save_thought_signature_to_path(
     } else {
         false
     };
+    (now, family, keys, should_prune_db)
+}
 
-    let Some(path) = db_path else {
+pub(crate) async fn save_thought_signature_to_pool(
+    call_id: &str,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    sig: &str,
+    pool: Option<&PgPool>,
+) {
+    if call_id.is_empty() || is_placeholder_signature(sig) {
         return;
-    };
-    let Ok(conn) = crate::db::open(path) else {
+    }
+    let (now, family, keys, should_prune_db) = record_memory(call_id, session_id, model, sig);
+    let Some(pool) = pool else {
         return;
     };
     let entry = SigEntry {
@@ -164,24 +213,27 @@ pub(crate) fn save_thought_signature_to_path(
     };
     if let Ok(encoded) = serde_json::to_string(&entry) {
         for key in &keys {
-            let _ = crate::db::kv_set(&conn, SCOPE, key, &encoded);
+            let _ = crate::db::kv_set(pool, SCOPE, key, &encoded).await;
         }
     }
     if should_prune_db {
-        prune_persisted(&conn, now);
+        prune_persisted(pool, now).await;
     }
 }
 
-fn prune_persisted(conn: &rusqlite::Connection, now: i64) {
-    let Ok(mut stmt) = conn.prepare("SELECT key, value FROM kv WHERE scope = ?1") else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([SCOPE], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+async fn prune_persisted(pool: &PgPool, now: i64) {
+    let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT key, value FROM kv WHERE scope = $1",
+    )
+    .bind(SCOPE)
+    .fetch_all(pool)
+    .await
+    else {
         return;
     };
     let mut expired = Vec::new();
     let mut valid = Vec::new();
-    for row in rows.flatten() {
+    for row in rows {
         let Ok(entry) = serde_json::from_str::<SigEntry>(&row.1) else {
             expired.push(row.0);
             continue;
@@ -193,34 +245,31 @@ fn prune_persisted(conn: &rusqlite::Connection, now: i64) {
         }
     }
     for key in expired {
-        let _ = conn.execute("DELETE FROM kv WHERE scope = ?1 AND key = ?2", [SCOPE, &key]);
+        let _ = sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
+            .bind(SCOPE)
+            .bind(key)
+            .execute(pool)
+            .await;
     }
     if valid.len() > MAX_PERSISTED_SIGNATURES {
         valid.sort_by(|a, b| b.1.cmp(&a.1));
         for (key, _) in valid.into_iter().skip(MAX_PERSISTED_SIGNATURES) {
-            let _ = conn.execute("DELETE FROM kv WHERE scope = ?1 AND key = ?2", [SCOPE, &key]);
+            let _ = sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
+                .bind(SCOPE)
+                .bind(key)
+                .execute(pool)
+                .await;
         }
     }
 }
 
 pub fn get_thought_signature(call_id: &str, session_id: Option<&str>, model: Option<&str>) -> Option<String> {
-    let path = crate::db::data_file().ok();
-    get_thought_signature_from_path(call_id, session_id, model, path.as_deref())
-}
-
-pub(crate) fn get_thought_signature_from_path(
-    call_id: &str,
-    session_id: Option<&str>,
-    model: Option<&str>,
-    db_path: Option<&Path>,
-) -> Option<String> {
     if call_id.is_empty() {
         return None;
     }
     let now = now_ms();
     let target_family = model.and_then(model_family);
     let keys = lookup_keys(call_id, session_id);
-
     if let Ok(mut state) = CACHE.lock() {
         prune_memory(&mut state, now);
         for key in &keys {
@@ -232,18 +281,35 @@ pub(crate) fn get_thought_signature_from_path(
             }
         }
     }
+    None
+}
 
-    let path = db_path?;
-    let conn = crate::db::open(path).ok()?;
+pub(crate) async fn get_thought_signature_from_pool(
+    call_id: &str,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    pool: Option<&PgPool>,
+) -> Option<String> {
+    if let Some(hit) = get_thought_signature(call_id, session_id, model) {
+        return Some(hit);
+    }
+    let pool = pool?;
+    let now = now_ms();
+    let target_family = model.and_then(model_family);
+    let keys = lookup_keys(call_id, session_id);
     for key in &keys {
-        let Some(raw) = crate::db::kv_get(&conn, SCOPE, key).ok().flatten() else {
+        let Some(raw) = crate::db::kv_get(pool, SCOPE, key).await.ok().flatten() else {
             continue;
         };
         let Ok(entry) = serde_json::from_str::<SigEntry>(&raw) else {
             continue;
         };
         if entry.signature.is_empty() || (entry.expires_at > 0 && entry.expires_at <= now) {
-            let _ = conn.execute("DELETE FROM kv WHERE scope = ?1 AND key = ?2", [SCOPE, key]);
+            let _ = sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
+                .bind(SCOPE)
+                .bind(key)
+                .execute(pool)
+                .await;
             continue;
         }
         if !is_compatible(entry.family.as_deref(), target_family.as_deref()) {
@@ -292,21 +358,20 @@ pub fn record_signatures_from_response_json(payload: &Value, session_id: Option<
 mod tests {
     use super::*;
 
-    #[test]
-    fn family_check_and_sqlite_cold_restore() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let db_path = std::env::temp_dir().join(format!(
-            "polaris-sig-test-{}-{nanos}.sqlite",
-            std::process::id()
-        ));
-        {
-            let conn = crate::db::open(&db_path).unwrap();
-            crate::db::migrate(&conn).unwrap();
-        }
+    #[tokio::test]
+    async fn family_check_and_pg_cold_restore() {
+        let pool = crate::db::test_pool().await;
         let call_id = "cold-restore-call-1";
         let sig = "real-encrypted-signature-payload-abc123";
 
-        save_thought_signature_to_path(call_id, Some("sess-a"), Some("claude-opus-4-6-thinking"), sig, Some(&db_path));
+        save_thought_signature_to_pool(
+            call_id,
+            Some("sess-a"),
+            Some("claude-opus-4-6-thinking"),
+            sig,
+            Some(&pool),
+        )
+        .await;
         // Clear RAM to simulate process restart / cold lookup.
         if let Ok(mut state) = CACHE.lock() {
             state.entries.retain(|k, _| !k.contains(call_id));
@@ -314,15 +379,26 @@ mod tests {
 
         // Cross-family lookup must return None to avoid Gemini "Corrupted thought signature".
         assert_eq!(
-            get_thought_signature_from_path(call_id, Some("sess-a"), Some("gemini-3.1-pro"), Some(&db_path)),
+            get_thought_signature_from_pool(
+                call_id,
+                Some("sess-a"),
+                Some("gemini-3.1-pro"),
+                Some(&pool)
+            )
+            .await,
             None
         );
-        // Same family restores from SQLite.
+        // Same family restores from PostgreSQL.
         assert_eq!(
-            get_thought_signature_from_path(call_id, Some("sess-a"), Some("claude-sonnet-4-6"), Some(&db_path)),
+            get_thought_signature_from_pool(
+                call_id,
+                Some("sess-a"),
+                Some("claude-sonnet-4-6"),
+                Some(&pool)
+            )
+            .await,
             Some(sig.to_owned())
         );
-        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]

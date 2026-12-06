@@ -6,9 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 
 const DEFAULT_PRICING_JSON: &str = include_str!("../../providers/pricing.json");
 
@@ -44,23 +44,20 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn health(State(s): State<AppState>) -> Response {
-    let mut db_ok = false;
-    let mut total: i64 = 0;
-    let mut active: i64 = 0;
-
-    if let Ok(conn) = s.db.lock() {
-        db_ok = conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_ok();
-        if db_ok {
-            if let Ok((t, a)) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN isActive IS NULL OR isActive != 0 THEN 1 ELSE 0 END), 0) FROM providerConnections",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            ) {
-                total = t;
-                active = a;
-            }
-        }
-    }
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&s.db)
+        .await
+        .is_ok();
+    let (total, active): (i64, i64) = if db_ok {
+        sqlx::query_as(
+            "SELECT COUNT(*)::bigint, COALESCE(SUM(CASE WHEN isActive IS NULL OR isActive <> 0 THEN 1 ELSE 0 END), 0)::bigint FROM providerConnections",
+        )
+        .fetch_one(&s.db)
+        .await
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
 
     let snapshot = crate::services::provider_breaker::global().lock().map(|mut b| b.snapshot(crate::routing::classify::now_ms())).unwrap_or_default();
     let values = snapshot.as_object().into_iter().flat_map(|m| m.values());
@@ -82,6 +79,8 @@ async fn health(State(s): State<AppState>) -> Response {
         Json(json!({
             "ok": !degraded,
             "degraded": degraded,
+            "version": env!("CARGO_PKG_VERSION"),
+            "engine": "postgresql",
             "checks": {
                 "db": if db_ok { "ok" } else { "error" },
                 "connections": { "total": total, "active": active },
@@ -127,12 +126,13 @@ async fn tags() -> Response {
         .into_response()
 }
 
-fn load_user_pricing(conn: &rusqlite::Connection) -> rusqlite::Result<Map<String, Value>> {
-    let mut stmt = conn.prepare("SELECT key, value FROM kv WHERE scope = 'pricing'")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+async fn load_user_pricing(pool: &PgPool) -> sqlx::Result<Map<String, Value>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM kv WHERE scope = 'pricing'")
+            .fetch_all(pool)
+            .await?;
     let mut out = Map::new();
-    for row in rows {
-        let (provider, raw) = row?;
+    for (provider, raw) in rows {
         if let Ok(Value::Object(models)) = serde_json::from_str::<Value>(&raw) {
             out.insert(provider, Value::Object(models));
         }
@@ -140,10 +140,10 @@ fn load_user_pricing(conn: &rusqlite::Connection) -> rusqlite::Result<Map<String
     Ok(out)
 }
 
-fn build_merged_pricing(conn: &rusqlite::Connection) -> Result<Value, String> {
+async fn build_merged_pricing(pool: &PgPool) -> Result<Value, String> {
     let defaults: Map<String, Value> =
         serde_json::from_str(DEFAULT_PRICING_JSON).map_err(|e| e.to_string())?;
-    let user = load_user_pricing(conn).map_err(|e| e.to_string())?;
+    let user = load_user_pricing(pool).await.map_err(|e| e.to_string())?;
     let mut merged = Map::new();
 
     for (provider, def_models_val) in defaults {
@@ -176,10 +176,7 @@ fn build_merged_pricing(conn: &rusqlite::Connection) -> Result<Value, String> {
 }
 
 async fn get_pricing(State(s): State<AppState>) -> Response {
-    let Ok(conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch pricing");
-    };
-    match build_merged_pricing(&conn) {
+    match build_merged_pricing(&s.db).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch pricing"),
     }
@@ -231,19 +228,15 @@ async fn patch_pricing(State(s): State<AppState>, Json(body): Json<Value>) -> Re
         }
     }
 
-    let Ok(mut conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update pricing");
-    };
-    let tx_res = (|| -> rusqlite::Result<Map<String, Value>> {
-        let tx = conn.transaction()?;
+    let tx_res: sqlx::Result<Map<String, Value>> = async {
+        let mut tx = s.db.begin().await?;
         for (provider, models_val) in providers {
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE scope = 'pricing' AND key = ?1",
-                    params![provider],
-                    |r| r.get(0),
-                )
-                .ok();
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM kv WHERE scope = 'pricing' AND key = $1 FOR UPDATE",
+            )
+            .bind(provider)
+            .fetch_optional(&mut *tx)
+            .await?;
             let mut merged = existing
                 .and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok())
                 .unwrap_or_default();
@@ -253,15 +246,19 @@ async fn patch_pricing(State(s): State<AppState>, Json(body): Json<Value>) -> Re
                 }
             }
             let encoded = serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into());
-            tx.execute(
-                "INSERT INTO kv(scope, key, value) VALUES('pricing', ?1, ?2)
+            sqlx::query(
+                "INSERT INTO kv(scope, key, value) VALUES('pricing', $1, $2)
                  ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
-                params![provider, encoded],
-            )?;
+            )
+            .bind(provider)
+            .bind(&encoded)
+            .execute(&mut *tx)
+            .await?;
         }
-        tx.commit()?;
-        load_user_pricing(&conn)
-    })();
+        tx.commit().await?;
+        load_user_pricing(&s.db).await
+    }
+    .await;
 
     match tx_res {
         Ok(user) => Json(Value::Object(user)).into_response(),
@@ -279,55 +276,60 @@ async fn delete_pricing(
     State(s): State<AppState>,
     Query(q): Query<DeletePricingQuery>,
 ) -> Response {
-    let Ok(mut conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to reset pricing");
-    };
-    let tx_res = (|| -> rusqlite::Result<()> {
-        let tx = conn.transaction()?;
+    let tx_res: sqlx::Result<()> = async {
+        let mut tx = s.db.begin().await?;
         match (q.provider.as_deref(), q.model.as_deref()) {
             (Some(provider), Some(model)) => {
-                if let Ok(raw) = tx.query_row(
-                    "SELECT value FROM kv WHERE scope = 'pricing' AND key = ?1",
-                    params![provider],
-                    |r| r.get::<_, String>(0),
-                ) {
+                if let Some(raw) = sqlx::query_scalar::<_, String>(
+                    "SELECT value FROM kv WHERE scope = 'pricing' AND key = $1 FOR UPDATE",
+                )
+                .bind(provider)
+                .fetch_optional(&mut *tx)
+                .await?
+                {
                     let mut current = serde_json::from_str::<Map<String, Value>>(&raw)
                         .unwrap_or_default();
                     current.remove(model);
                     if current.is_empty() {
-                        tx.execute(
-                            "DELETE FROM kv WHERE scope = 'pricing' AND key = ?1",
-                            params![provider],
-                        )?;
+                        sqlx::query("DELETE FROM kv WHERE scope = 'pricing' AND key = $1")
+                            .bind(provider)
+                            .execute(&mut *tx)
+                            .await?;
                     } else {
                         let encoded =
                             serde_json::to_string(&current).unwrap_or_else(|_| "{}".into());
-                        tx.execute(
-                            "INSERT INTO kv(scope, key, value) VALUES('pricing', ?1, ?2)
+                        sqlx::query(
+                            "INSERT INTO kv(scope, key, value) VALUES('pricing', $1, $2)
                              ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
-                            params![provider, encoded],
-                        )?;
+                        )
+                        .bind(provider)
+                        .bind(&encoded)
+                        .execute(&mut *tx)
+                        .await?;
                     }
                 }
             }
             (Some(provider), None) => {
-                tx.execute(
-                    "DELETE FROM kv WHERE scope = 'pricing' AND key = ?1",
-                    params![provider],
-                )?;
+                sqlx::query("DELETE FROM kv WHERE scope = 'pricing' AND key = $1")
+                    .bind(provider)
+                    .execute(&mut *tx)
+                    .await?;
             }
             (None, _) => {
-                tx.execute("DELETE FROM kv WHERE scope = 'pricing'", [])?;
+                sqlx::query("DELETE FROM kv WHERE scope = 'pricing'")
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
-        tx.commit()?;
+        tx.commit().await?;
         Ok(())
-    })();
+    }
+    .await;
 
     if tx_res.is_err() {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to reset pricing");
     }
-    match build_merged_pricing(&conn) {
+    match build_merged_pricing(&s.db).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to reset pricing"),
     }
@@ -339,31 +341,35 @@ mod tests {
     use crate::api::routes::test_support::call;
     use axum::body::Body;
     use axum::http::{Method, Request};
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    fn mgmt_app() -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let db = Arc::new(Mutex::new(db));
-        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+    async fn mgmt_app() -> (Router, PgPool) {
+        let pool = crate::db::test_pool().await;
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = Router::new()
             .merge(public_routes())
             .merge(routes())
             .with_state(state);
-        (app, db)
+        (app, pool)
     }
 
     #[tokio::test]
     async fn health_and_tags_work() {
-        let (app, db) = mgmt_app();
-        db.lock().unwrap().execute(
+        let (app, pool) = mgmt_app().await;
+        sqlx::query(
             "INSERT INTO providerConnections(id,provider,authType,isActive,createdAt,updatedAt,data) VALUES('c1','openai','apikey',1,'2026-01-01','2026-01-01','{}'),('c2','claude','oauth',0,'2026-01-01','2026-01-01','{}')",
-            [],
-        ).unwrap();
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let (st, body) = call(app.clone(), Request::get("/api/health").body(Body::empty()).unwrap()).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["ok"], true);
+        assert_eq!(body["engine"], "postgresql");
         assert_eq!(body["checks"]["db"], "ok");
         assert_eq!(body["checks"]["connections"]["total"], 2);
         assert_eq!(body["checks"]["connections"]["active"], 1);
@@ -375,7 +381,7 @@ mod tests {
 
     #[tokio::test]
     async fn pricing_get_patch_delete_roundtrip() {
-        let (app, _) = mgmt_app();
+        let (app, _) = mgmt_app().await;
         let (st, body) = call(app.clone(), Request::get("/api/pricing").body(Body::empty()).unwrap()).await;
         assert_eq!(st, StatusCode::OK);
         assert!(body.get("openai").is_some() || body.get("anthropic").is_some() || body.is_object());

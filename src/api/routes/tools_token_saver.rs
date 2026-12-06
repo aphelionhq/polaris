@@ -46,15 +46,18 @@ fn is_valid_level(s: &str) -> bool {
     VALID_LEVELS.contains(&s)
 }
 
-fn read_brief_modes(conn: &rusqlite::Connection) -> anyhow::Result<Value> {
-    let global = kv_get(conn, SCOPE_BRIEF, "global")?
+async fn read_brief_modes(conn: &sqlx::PgPool) -> anyhow::Result<Value> {
+    let global = kv_get(conn, SCOPE_BRIEF, "global")
+        .await?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_str().filter(|l| is_valid_level(l)).map(str::to_owned));
-    let by_key = kv_get(conn, SCOPE_BRIEF, "byKey")?
+    let by_key = kv_get(conn, SCOPE_BRIEF, "byKey")
+        .await?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| json!({}));
-    let by_model = kv_get(conn, SCOPE_BRIEF, "byModel")?
+    let by_model = kv_get(conn, SCOPE_BRIEF, "byModel")
+        .await?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| json!({}));
@@ -65,13 +68,14 @@ fn read_brief_modes(conn: &rusqlite::Connection) -> anyhow::Result<Value> {
     }))
 }
 
-fn update_brief_map(
-    conn: &rusqlite::Connection,
+async fn update_brief_map(
+    conn: &sqlx::PgPool,
     kv_key: &str,
     entry_key: &str,
     level: Option<&Value>,
 ) -> Result<(), (StatusCode, String)> {
     let mut map: Map<String, Value> = kv_get(conn, SCOPE_BRIEF, kv_key)
+        .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
@@ -92,13 +96,13 @@ fn update_brief_map(
         }
     }
     kv_set(conn, SCOPE_BRIEF, kv_key, &Value::Object(map).to_string())
+        .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(())
 }
 
 async fn get_brief(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    match read_brief_modes(&db) {
+    match read_brief_modes(&s.db).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -111,13 +115,14 @@ async fn put_brief(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
     let Some(obj) = body.as_object() else {
         return err(StatusCode::BAD_REQUEST, "Provide global, keyId, or model");
     };
-    let db = s.db.lock().unwrap();
     if let Some(val) = obj.get("global") {
         let res = match val {
-            Value::Null => kv_set(&db, SCOPE_BRIEF, "global", "null")
+            Value::Null => kv_set(&s.db, SCOPE_BRIEF, "global", "null")
+                .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
             Value::String(l) if is_valid_level(l) => {
-                kv_set(&db, SCOPE_BRIEF, "global", &Value::String(l.clone()).to_string())
+                kv_set(&s.db, SCOPE_BRIEF, "global", &Value::String(l.clone()).to_string())
+                    .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
             }
             other => Err((
@@ -129,18 +134,18 @@ async fn put_brief(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             return err(st, &msg);
         }
     } else if let Some(key_id) = obj.get("keyId").and_then(|v| v.as_str()).filter(|k| !k.is_empty()) {
-        if let Err((st, msg)) = update_brief_map(&db, "byKey", key_id, obj.get("level")) {
+        if let Err((st, msg)) = update_brief_map(&s.db, "byKey", key_id, obj.get("level")).await {
             return err(st, &msg);
         }
     } else if let Some(model) = obj.get("model").and_then(|v| v.as_str()).filter(|m| !m.is_empty()) {
-        if let Err((st, msg)) = update_brief_map(&db, "byModel", model, obj.get("level")) {
+        if let Err((st, msg)) = update_brief_map(&s.db, "byModel", model, obj.get("level")).await {
             return err(st, &msg);
         }
     } else {
         return err(StatusCode::BAD_REQUEST, "Provide global, keyId, or model");
     }
 
-    match read_brief_modes(&db) {
+    match read_brief_modes(&s.db).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -153,24 +158,23 @@ async fn delete_brief(
     State(s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let db = s.db.lock().unwrap();
     if params.contains_key("global") {
-        if kv_set(&db, SCOPE_BRIEF, "global", "null").is_err() {
+        if kv_set(&s.db, SCOPE_BRIEF, "global", "null").await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete brief mode");
         }
     } else if let Some(key_id) = params.get("keyId").filter(|k| !k.is_empty()) {
-        if let Err((st, msg)) = update_brief_map(&db, "byKey", key_id, None) {
+        if let Err((st, msg)) = update_brief_map(&s.db, "byKey", key_id, None).await {
             return err(st, &msg);
         }
     } else if let Some(model) = params.get("model").filter(|m| !m.is_empty()) {
-        if let Err((st, msg)) = update_brief_map(&db, "byModel", model, None) {
+        if let Err((st, msg)) = update_brief_map(&s.db, "byModel", model, None).await {
             return err(st, &msg);
         }
     } else {
         return err(StatusCode::BAD_REQUEST, "Provide global, keyId, or model");
     }
 
-    match read_brief_modes(&db) {
+    match read_brief_modes(&s.db).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -207,7 +211,6 @@ async fn get_stats(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let db = s.read.get().unwrap();
     let mut out_days = Vec::with_capacity(days as usize);
     let mut total_requests: i64 = 0;
     let mut total_before: i64 = 0;
@@ -217,7 +220,8 @@ async fn get_stats(
 
     for i in (0..days).rev() {
         let key = utc_day_key(now_secs - i * 86_400);
-        let stored = kv_get(&db, SCOPE_STATS, &key)
+        let stored = kv_get(&s.db, SCOPE_STATS, &key)
+            .await
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -326,20 +330,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn brief_roundtrip_put_get_delete() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()
@@ -384,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn stats_returns_requested_days() {
-        let app = test_app();
+        let app = test_app().await;
         let r = app
             .oneshot(
                 Request::get("/api/token-saver/stats?days=7")
@@ -401,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bench_compresses_repeated_lines() {
-        let app = test_app();
+        let app = test_app().await;
         let line = "WARN repeated log line for testing token saver compression\n";
         let big = line.repeat(30);
         let r = app

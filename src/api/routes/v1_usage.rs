@@ -7,9 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 
 use crate::server::AppState;
 
@@ -54,34 +54,51 @@ fn header_key(h: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn scoped_usage(db: &Connection, key: &str, limit: i64, offset: i64) -> rusqlite::Result<Value> {
-    let (count, prompt, completion, cost): (i64, i64, i64, f64) = db.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(COALESCE(promptTokens,0)),0),
-                COALESCE(SUM(COALESCE(completionTokens,0)),0), COALESCE(SUM(COALESCE(cost,0)),0)
-         FROM usageHistory WHERE apiKey = ?1",
-        [key],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    let mut st = db.prepare(
+async fn scoped_usage(pool: &PgPool, key: &str, limit: i64, offset: i64) -> sqlx::Result<Value> {
+    let (count, prompt, completion, cost): (i64, i64, i64, f64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(COALESCE(promptTokens,0)),0)::bigint,
+                COALESCE(SUM(COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(cost,0)),0)::double precision
+         FROM usageHistory WHERE apiKey = $1",
+    )
+    .bind(key)
+    .fetch_one(pool)
+    .await?;
+    let raw_rows: Vec<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+        Option<String>,
+    )> = sqlx::query_as(
         "SELECT timestamp, provider, model, connectionId, endpoint,
                 promptTokens, completionTokens, cost, status
-         FROM usageHistory WHERE apiKey = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
-    )?;
-    let rows = st
-        .query_map(params![key, limit, offset], |r| {
-            Ok(json!({
-                "timestamp": r.get::<_, Option<String>>(0)?,
-                "provider": r.get::<_, Option<String>>(1)?,
-                "model": r.get::<_, Option<String>>(2)?,
-                "connectionId": r.get::<_, Option<String>>(3)?,
-                "endpoint": r.get::<_, Option<String>>(4)?,
-                "promptTokens": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                "completionTokens": r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                "cost": r.get::<_, Option<f64>>(7)?.unwrap_or(0.0),
-                "status": r.get::<_, Option<String>>(8)?,
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+         FROM usageHistory WHERE apiKey = $1 ORDER BY id DESC LIMIT $2 OFFSET $3",
+    )
+    .bind(key)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let rows: Vec<Value> = raw_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "timestamp": r.0,
+                "provider": r.1,
+                "model": r.2,
+                "connectionId": r.3,
+                "endpoint": r.4,
+                "promptTokens": r.5.unwrap_or(0),
+                "completionTokens": r.6.unwrap_or(0),
+                "cost": r.7.unwrap_or(0.0),
+                "status": r.8,
+            })
+        })
+        .collect();
     Ok(json!({
         "totals": {"count": count, "promptTokens": prompt, "completionTokens": completion, "cost": cost},
         "rows": rows,
@@ -99,24 +116,21 @@ async fn usage(
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"API key required"}))).into_response();
     };
     let (limit, offset) = clamp_page(&page);
-    let Ok(db) = s.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let name: Option<Option<String>> = db
-        .query_row(
-            "SELECT COALESCE(name,id) FROM apiKeys WHERE key=?1 AND isActive=1
-             AND (expiresAt IS NULL OR expiresAt > strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            [&key],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .map(Some);
+    let now_str = crate::db::now_iso();
+    let name: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT COALESCE(name, id) FROM apiKeys WHERE key = $1 AND isActive = 1
+         AND (expiresAt IS NULL OR expiresAt > $2)",
+    )
+    .bind(&key)
+    .bind(&now_str)
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten();
     let Some(Some(name)) = name else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"Invalid or expired API key"}))).into_response();
     };
-    match scoped_usage(&db, &key, limit, offset) {
+    match scoped_usage(&s.db, &key, limit, offset).await {
         Ok(mut page) => {
             page["key"] = json!(name);
             Json(page).into_response()
@@ -142,12 +156,15 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_rows_only_for_caller() {
-        let (router, db) = app();
-        {
-            let db = db.lock().unwrap();
-            db.execute("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens,cost,status,requestId) VALUES('2026-01-01T00:00:00.000Z','sk-test',3,4,0.5,'200','r1')", []).unwrap();
-            db.execute("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,requestId) VALUES('2026-01-02T00:00:00.000Z','other',9,'r2')", []).unwrap();
-        }
+        let (router, db) = app().await;
+        sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,completionTokens,cost,status,requestId) VALUES('2026-01-01T00:00:00.000Z','sk-test',3,4,0.5,'200','r1')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,requestId) VALUES('2026-01-02T00:00:00.000Z','other',9,'r2')")
+            .execute(&db)
+            .await
+            .unwrap();
         let (status, v) = call(
             router,
             Request::get("/v1/usage").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap(),
@@ -163,7 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unknown_key() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, _) = call(
             router,
             Request::get("/v1/usage").header("x-api-key", "nope").body(Body::empty()).unwrap(),

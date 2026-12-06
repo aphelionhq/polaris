@@ -1,7 +1,23 @@
 use crate::handlers::{BoxFuture, Executor, ExecutorBody, ExecutorRequest, ExecutorResponse};
 
 /// Bridges the chat pipeline to the upstream HTTP transport.
-pub struct HttpExecutor(pub reqwest::Client);
+pub struct HttpExecutor {
+    pub client: reqwest::Client,
+    pub db: Option<sqlx::PgPool>,
+}
+
+impl HttpExecutor {
+    pub fn new(client: reqwest::Client, db: sqlx::PgPool) -> Self {
+        Self {
+            client,
+            db: Some(db),
+        }
+    }
+
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client, db: None }
+    }
+}
 
 impl Executor for HttpExecutor {
     fn execute<'a>(
@@ -52,7 +68,7 @@ impl Executor for HttpExecutor {
             let available_account_count = req.credentials.available_account_count;
             let session_id = req.body.get("request").and_then(|r| r.get("sessionId")).and_then(|v| v.as_str()).map(str::to_owned);
             let mut response = crate::executors::execute(
-                proxy_client.as_ref().unwrap_or(&self.0),
+                proxy_client.as_ref().unwrap_or(&self.client),
                 crate::executors::ExecutorRequest {
                     provider: req.provider,
                     model: req.model,
@@ -426,8 +442,8 @@ impl Executor for HttpExecutor {
             if credentials.refresh_token.is_none() {
                 return Ok(None);
             }
-            let path = crate::db::data_file().map_err(|e| e.to_string())?;
-            let mut conn = crate::oauth::force_refresh(path, &credentials.connection_id)
+            let pool = self.db.as_ref().ok_or_else(|| "database unavailable".to_owned())?;
+            let mut conn = crate::oauth::force_refresh(pool, &credentials.connection_id)
                 .await
                 .map_err(|e| e.to_string())?;
             if conn.provider == "github" {
@@ -490,7 +506,7 @@ mod relay_tests {
             if body["stream"] == true { "data: hello\n\ndata: [DONE]\n\n" } else { "{\"ok\":true}" }
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let executor = HttpExecutor(reqwest::Client::new());
+        let executor = HttpExecutor::with_client(reqwest::Client::new());
         for stream in [false, true] {
             let response = executor.execute(ExecutorRequest {
                 provider: "openai-compatible-test".into(), model: "test".into(),
@@ -524,7 +540,7 @@ mod relay_tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let executor = HttpExecutor(reqwest::Client::new());
+        let executor = HttpExecutor::with_client(reqwest::Client::new());
         let response = executor
             .execute(ExecutorRequest {
                 provider: "antigravity".into(),

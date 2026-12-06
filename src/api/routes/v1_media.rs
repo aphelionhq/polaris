@@ -82,7 +82,7 @@ async fn forward_json_attempt(
     }
     req_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let req_body = body.map(|b| b.to_string().into_bytes());
-    match crate::ssrf::send_public(&state.executor.0, method, url, req_headers, req_body, trusted_origins, 5).await {
+    match crate::ssrf::send_public(&state.executor.client, method, url, req_headers, req_body, trusted_origins, 5).await {
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
@@ -246,13 +246,14 @@ async fn web_search(State(s): State<AppState>, headers: HeaderMap, Json(body): J
                         "searxng" | "tinyfish" => Some(0.0),
                         _ => None,
                     };
+                    let key_id = crate::server::api_key_id(s, headers).await;
                     crate::services::modality_usage::record_search_usage(
                         s,
                         provider,
                         Some(&creds.connection_id),
-                        crate::server::api_key_id(s, headers).as_deref(),
+                        key_id.as_deref(),
                         cost,
-                    );
+                    ).await;
                 }
                 outcome
             }
@@ -345,7 +346,7 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
                                 .await;
                         }
                     }
-                    match crate::ssrf::send_public(&s.executor.0, reqwest::Method::GET, target, HeaderMap::new(), None, &[], 5).await {
+                    match crate::ssrf::send_public(&s.executor.client, reqwest::Method::GET, target, HeaderMap::new(), None, &[], 5).await {
                         Ok(resp) => {
                             let status = resp.status().as_u16();
                             let ct = resp
@@ -379,7 +380,7 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         )
         .await;
     }
-    match crate::ssrf::send_public(&s.executor.0, reqwest::Method::GET, target, HeaderMap::new(), None, &[], 5).await {
+    match crate::ssrf::send_public(&s.executor.client, reqwest::Method::GET, target, HeaderMap::new(), None, &[], 5).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ct = resp
@@ -476,7 +477,7 @@ mod tests {
 
     #[tokio::test]
     async fn embeddings_records_reported_usage() {
-        let (app, db) = app();
+        let (app, db) = app().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -488,21 +489,26 @@ mod tests {
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
         });
         {
-            let conn = db.lock().unwrap();
             let data = json!({"apiKey":"test","providerSpecificData":{"baseUrl":format!("http://{addr}")}}).to_string();
-            conn.execute("INSERT INTO providerConnections(id,provider,authType,name,isActive,priority,data,createdAt,updatedAt) VALUES('embed-test','openai','apikey','test',1,1,?1,'now','now')", [data]).unwrap();
+            sqlx::query("INSERT INTO providerConnections(id,provider,authType,name,isActive,priority,data,createdAt,updatedAt) VALUES('embed-test','openai','apikey','test',1,1,$1,'now','now')")
+                .bind(data)
+                .execute(&db)
+                .await
+                .unwrap();
         }
         let (status, _) = call(app, Request::post("/v1/embeddings").header("content-type", "application/json").body(Body::from(r#"{"model":"openai/test","input":"hello"}"#)).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
-        let conn = db.lock().unwrap();
-        let (tokens, meta): (i64, String) = conn.query_row("SELECT promptTokens,meta FROM usageHistory WHERE connectionId='embed-test' AND endpoint='/v1/embeddings'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let (tokens, meta): (i64, String) = sqlx::query_as("SELECT promptTokens, meta FROM usageHistory WHERE connectionId='embed-test' AND endpoint='/v1/embeddings'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
         assert_eq!(tokens, 9);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap()["accrual"], "reported");
     }
 
     #[tokio::test]
     async fn v1_media_routes_validate_and_dispatch() {
-        let (app, db) = app();
+        let (app, db) = app().await;
 
         // /v1/embeddings missing input -> 400
         let (st, _) = call(
@@ -595,15 +601,16 @@ mod tests {
             axum::serve(listener, mock).await.unwrap();
         });
         {
-            let conn = db.lock().unwrap();
             let data = json!({
                 "apiKey": "sk-upstream",
                 "providerSpecificData": { "baseUrl": format!("http://{addr}") }
             });
-            conn.execute(
-                "INSERT INTO providerConnections(id, provider, authType, name, isActive, priority, createdAt, updatedAt, data) VALUES('c1','openai','apikey','mock',1,1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',?1)",
-                [data.to_string()],
+            sqlx::query(
+                "INSERT INTO providerConnections(id, provider, authType, name, isActive, priority, createdAt, updatedAt, data) VALUES('c1','openai','apikey','mock',1,1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',$1)",
             )
+            .bind(data.to_string())
+            .execute(&db)
+            .await
             .unwrap();
         }
         let (st, emb) = call(
@@ -657,24 +664,28 @@ mod tests {
         addr
     }
 
-    fn insert_conn(
-        db: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    async fn insert_conn(
+        db: &sqlx::PgPool,
         id: &str,
         provider: &str,
         priority: i64,
         api_key: &str,
         base_url: &str,
     ) {
-        let conn = db.lock().unwrap();
         let data = json!({
             "apiKey": api_key,
             "providerSpecificData": { "baseUrl": base_url }
         })
         .to_string();
-        conn.execute(
-            "INSERT INTO providerConnections(id,provider,authType,name,isActive,priority,data,createdAt,updatedAt) VALUES(?1,?2,'apikey',?1,1,?3,?4,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
-            rusqlite::params![id, provider, priority, data],
+        sqlx::query(
+            "INSERT INTO providerConnections(id,provider,authType,name,isActive,priority,data,createdAt,updatedAt) VALUES($1,$2,'apikey',$1,1,$3,$4,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
         )
+        .bind(id)
+        .bind(provider)
+        .bind(priority)
+        .bind(data)
+        .execute(db)
+        .await
         .unwrap();
     }
 
@@ -689,8 +700,8 @@ mod tests {
         .await;
         let base = format!("http://{addr}");
 
-        let (app1, db1) = app();
-        insert_conn(&db1, "emb-1", "openai", 1, "key-1", &base);
+        let (app1, db1) = app().await;
+        insert_conn(&db1, "emb-1", "openai", 1, "key-1", &base).await;
         let (st, _) = call(
             app1,
             Request::post("/v1/embeddings")
@@ -701,9 +712,9 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 
-        let (app2, db2) = app();
-        insert_conn(&db2, "emb-1", "openai", 1, "key-1", &base);
-        insert_conn(&db2, "emb-2", "openai", 2, "key-2", &base);
+        let (app2, db2) = app().await;
+        insert_conn(&db2, "emb-1", "openai", 1, "key-1", &base).await;
+        insert_conn(&db2, "emb-2", "openai", 2, "key-2", &base).await;
         let (st, body) = call(
             app2,
             Request::post("/v1/embeddings")
@@ -722,9 +733,9 @@ mod tests {
             json!({ "created": 1, "data": [{ "url": "https://img.example/ok.png" }] }),
         )
         .await;
-        let (app_img, db_img) = app();
-        insert_conn(&db_img, "img-1", "openai", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_img, "img-2", "openai", 2, "key-2", &format!("http://{addr}"));
+        let (app_img, db_img) = app().await;
+        insert_conn(&db_img, "img-1", "openai", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_img, "img-2", "openai", 2, "key-2", &format!("http://{addr}")).await;
         let (st, body) = call(
             app_img,
             Request::post("/v1/images/generations")
@@ -743,9 +754,9 @@ mod tests {
             json!({ "text": "hello from account 2" }),
         )
         .await;
-        let (app_stt, db_stt) = app();
-        insert_conn(&db_stt, "stt-1", "openai", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_stt, "stt-2", "openai", 2, "key-2", &format!("http://{addr}"));
+        let (app_stt, db_stt) = app().await;
+        insert_conn(&db_stt, "stt-1", "openai", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_stt, "stt-2", "openai", 2, "key-2", &format!("http://{addr}")).await;
         let boundary = "----testboundary";
         let multipart_body = format!(
             "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/whisper-1\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--{b}--\r\n",
@@ -769,9 +780,9 @@ mod tests {
             json!({ "ok": true }),
         )
         .await;
-        let (app_tts, db_tts) = app();
-        insert_conn(&db_tts, "tts-1", "openai", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_tts, "tts-2", "openai", 2, "key-2", &format!("http://{addr}"));
+        let (app_tts, db_tts) = app().await;
+        insert_conn(&db_tts, "tts-1", "openai", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_tts, "tts-2", "openai", 2, "key-2", &format!("http://{addr}")).await;
         let (st, _) = call(
             app_tts,
             Request::post("/v1/audio/speech")
@@ -789,9 +800,9 @@ mod tests {
             json!({ "id": "vid-2", "status": "queued" }),
         )
         .await;
-        let (app_vid, db_vid) = app();
-        insert_conn(&db_vid, "vid-1", "xai", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_vid, "vid-2", "xai", 2, "key-2", &format!("http://{addr}"));
+        let (app_vid, db_vid) = app().await;
+        insert_conn(&db_vid, "vid-1", "xai", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_vid, "vid-2", "xai", 2, "key-2", &format!("http://{addr}")).await;
         let (st, body) = call(
             app_vid,
             Request::post("/v1/videos/generations")
@@ -810,9 +821,9 @@ mod tests {
             json!({ "answers": ["ok2"] }),
         )
         .await;
-        let (app_sys, db_sys) = app();
-        insert_conn(&db_sys, "sys-1", "openai", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_sys, "sys-2", "openai", 2, "key-2", &format!("http://{addr}"));
+        let (app_sys, db_sys) = app().await;
+        insert_conn(&db_sys, "sys-1", "openai", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_sys, "sys-2", "openai", 2, "key-2", &format!("http://{addr}")).await;
         let (st, body) = call(
             app_sys,
             Request::post("/v1/systemone")
@@ -831,9 +842,9 @@ mod tests {
             json!({ "results": [{ "title": "search-ok-2" }] }),
         )
         .await;
-        let (app_srch, db_srch) = app();
-        insert_conn(&db_srch, "srch-1", "brave-search", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_srch, "srch-2", "brave-search", 2, "key-2", &format!("http://{addr}"));
+        let (app_srch, db_srch) = app().await;
+        insert_conn(&db_srch, "srch-1", "brave-search", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_srch, "srch-2", "brave-search", 2, "key-2", &format!("http://{addr}")).await;
         let (st, body) = call(
             app_srch,
             Request::post("/v1/search")
@@ -852,9 +863,9 @@ mod tests {
             json!({ "content": "fetch-ok-2" }),
         )
         .await;
-        let (app_fch, db_fch) = app();
-        insert_conn(&db_fch, "fch-1", "tavily", 1, "key-1", &format!("http://{addr}"));
-        insert_conn(&db_fch, "fch-2", "tavily", 2, "key-2", &format!("http://{addr}"));
+        let (app_fch, db_fch) = app().await;
+        insert_conn(&db_fch, "fch-1", "tavily", 1, "key-1", &format!("http://{addr}")).await;
+        insert_conn(&db_fch, "fch-2", "tavily", 2, "key-2", &format!("http://{addr}")).await;
         let (st, body) = call(
             app_fch,
             Request::post("/v1/web/fetch")
@@ -867,8 +878,8 @@ mod tests {
         assert_eq!(body["content"], "fetch-ok-2");
 
         // 9. Firecrawl v2 format validation rejects unsupported "text" locally
-        let (app_fc, db_fc) = app();
-        insert_conn(&db_fc, "fc-1", "firecrawl", 1, "fc-key", "http://127.0.0.1:1");
+        let (app_fc, db_fc) = app().await;
+        insert_conn(&db_fc, "fc-1", "firecrawl", 1, "fc-key", "http://127.0.0.1:1").await;
         let (st, _) = call(
             app_fc,
             Request::post("/v1/web/fetch")
@@ -899,8 +910,8 @@ mod tests {
             }));
         let mock_task = tokio::spawn(async move { axum::serve(search_listener, app_mock).await.unwrap() });
         let redir_task = tokio::spawn(async move { axum::serve(redir_listener, app_redir).await.unwrap() });
-        let (app_sx, db_sx) = app();
-        insert_conn(&db_sx, "sx-1", "searxng", 1, "sx-key", &format!("http://{search_addr}"));
+        let (app_sx, db_sx) = app().await;
+        insert_conn(&db_sx, "sx-1", "searxng", 1, "sx-key", &format!("http://{search_addr}")).await;
         let (st, body) = call(
             app_sx,
             Request::post("/v1/search")
@@ -912,8 +923,8 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["results"][0]["title"], "searx-ok");
 
-        let (app_rx, db_rx) = app();
-        insert_conn(&db_rx, "sx-2", "searxng", 1, "sx-key", &format!("http://{redir_addr}"));
+        let (app_rx, db_rx) = app().await;
+        insert_conn(&db_rx, "sx-2", "searxng", 1, "sx-key", &format!("http://{redir_addr}")).await;
         let (st_redir, redir_body) = call(
             app_rx,
             Request::post("/v1/search")

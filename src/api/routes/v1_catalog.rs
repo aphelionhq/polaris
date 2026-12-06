@@ -122,7 +122,7 @@ mod tests {
 
     #[tokio::test]
     async fn info_requires_id() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(router, Request::get("/v1/models/info").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"]["type"], "invalid_request_error");
@@ -130,7 +130,7 @@ mod tests {
 
     #[tokio::test]
     async fn info_unknown_is_404() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(router, Request::get("/v1/models/info?id=nope/none").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(v["error"]["type"], "not_found");
@@ -138,7 +138,7 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_list_has_models_key() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(router, Request::get("/v1beta/models").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(v["models"].as_array().is_some_and(|a| !a.is_empty()));

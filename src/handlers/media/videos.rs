@@ -238,17 +238,18 @@ async fn handle_video_inner(
                             let bytes = r.bytes().await.unwrap_or_default();
                             let data: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                             let name = data["name"].as_str().unwrap_or("");
+                            let key_id = crate::server::api_key_id(state, headers).await;
                             crate::services::modality_usage::record_modality_usage(
                                 state,
                                 provider,
                                 model,
                                 creds.as_ref().map(|c| c.connection_id.as_str()),
-                                crate::server::api_key_id(state, headers).as_deref(),
+                                key_id.as_deref(),
                                 "/v1/videos/generations",
                                 0,
                                 0,
                                 "request-only",
-                            );
+                            ).await;
                             let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(name.as_bytes());
                             AttemptOutcome::Success(
                                 (StatusCode::OK, Json(json!({ "id": id, "status": "queued" }))).into_response(),
@@ -325,17 +326,18 @@ async fn handle_video_inner(
                             };
                         }
                         if request_id.is_none() {
+                            let key_id = crate::server::api_key_id(state, headers).await;
                             crate::services::modality_usage::record_modality_usage(
                                 state,
                                 provider,
                                 model,
                                 creds.as_ref().map(|c| c.connection_id.as_str()),
-                                crate::server::api_key_id(state, headers).as_deref(),
+                                key_id.as_deref(),
                                 "/v1/videos/generations",
                                 0,
                                 0,
                                 "request-only",
-                            );
+                            ).await;
                         }
                         let mut h = HeaderMap::new();
                         h.insert("Content-Type", rct.parse().unwrap());

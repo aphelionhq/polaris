@@ -80,17 +80,7 @@ fn cline_tokens(v: &Value) -> Result<Value> {
         .context("Cline access token missing")?;
     let expires = data["expiresAt"]
         .as_str()
-        .and_then(|at| {
-            rusqlite::Connection::open_in_memory().ok().and_then(|db| {
-                db.query_row(
-                    "SELECT CAST((julianday(?1)-julianday('now'))*86400 AS INTEGER)",
-                    [at],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-            })
-        })
+        .and_then(|at| crate::db::seconds_until(at).map(|s| s.floor() as i64))
         .unwrap_or(3600);
     Ok(
         json!({"access_token":access,"refresh_token":data["refreshToken"],"expires_in":expires,"email":data["email"].as_str().or_else(||data["userInfo"]["email"].as_str()),"providerSpecificData":{"firstName":data["firstName"],"lastName":data["lastName"]}}),

@@ -10,8 +10,8 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use std::path::PathBuf;
 
 const MAX_BULK_IMPORT_ITEMS: usize = 50;
@@ -105,7 +105,6 @@ async fn codex_bulk_import(
             .into_response();
     }
 
-    let db = state.db.lock().unwrap();
     let mut results = Vec::with_capacity(accounts.len());
     let mut success = 0usize;
     let mut failed = 0usize;
@@ -156,7 +155,7 @@ async fn codex_bulk_import(
         let refresh = obj.get("refreshToken").and_then(Value::as_str);
         let expires_in = obj.get("expiresIn").and_then(Value::as_i64);
         match save_oauth_connection(
-            &db,
+            &state.db,
             "codex",
             "oauth",
             Some(access_token),
@@ -165,7 +164,9 @@ async fn codex_bulk_import(
             email.as_deref(),
             obj.get("displayName").and_then(Value::as_str),
             psd,
-        ) {
+        )
+        .await
+        {
             Ok(conn) => {
                 success += 1;
                 results.push(json!({ "index": i, "ok": true, "id": conn["id"], "email": conn["email"] }));
@@ -237,9 +238,8 @@ async fn codex_import_token(
         .or(email)
         .unwrap_or("ChatGPT Access Token");
 
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "codex",
         "access_token",
         Some(token),
@@ -248,7 +248,9 @@ async fn codex_import_token(
         email,
         Some(name),
         psd,
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({
             "success": true,
             "connection": {
@@ -269,6 +271,26 @@ async fn codex_import_token(
     }
 }
 
+async fn sqlite3_query_one(path: &std::path::Path, sql: &str) -> Option<String> {
+    let out = tokio::process::Command::new("sqlite3")
+        .arg("-readonly")
+        .arg(path)
+        .arg(sql)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok().and_then(|s| {
+        s.lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+    })
+}
+
 async fn cursor_auto_import() -> impl IntoResponse {
     let home = std::env::var("HOME").unwrap_or_default();
     let candidates = [
@@ -276,23 +298,17 @@ async fn cursor_auto_import() -> impl IntoResponse {
         PathBuf::from(&home).join(".config/Cursor/User/globalStorage/state.vscdb"),
     ];
     for p in candidates {
-        if p.exists()
-            && let Ok(db) = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        {
-            let access_token: Option<String> = db
-                .query_row(
-                    "SELECT value FROM itemTable WHERE key IN ('cursorAuth/accessToken','cursorAuth/token') LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            let machine_id: Option<String> = db
-                .query_row(
-                    "SELECT value FROM itemTable WHERE key IN ('storage.serviceMachineId','storage.machineId','telemetry.machineId') LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
+        if p.exists() {
+            let access_token = sqlite3_query_one(
+                &p,
+                "SELECT value FROM itemTable WHERE key IN ('cursorAuth/accessToken','cursorAuth/token') LIMIT 1",
+            )
+            .await;
+            let machine_id = sqlite3_query_one(
+                &p,
+                "SELECT value FROM itemTable WHERE key IN ('storage.serviceMachineId','storage.machineId','telemetry.machineId') LIMIT 1",
+            )
+            .await;
             if let (Some(at), Some(mid)) = (access_token, machine_id) {
                 return Json(json!({
                     "found": true,
@@ -335,9 +351,8 @@ async fn cursor_import_post(
     };
     let claims = decode_jwt_claims(access_token);
     let email = claims.get("email").and_then(Value::as_str);
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "cursor",
         "oauth",
         Some(access_token),
@@ -346,7 +361,9 @@ async fn cursor_import_post(
         email,
         None,
         json!({ "machineId": machine_id, "authMethod": "imported", "provider": "Imported" }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": { "id": conn["id"], "provider": "cursor", "email": email } })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -372,7 +389,7 @@ async fn gitlab_pat(
 
     let Ok(resp) = state
         .executor
-        .0
+        .client
         .get(format!("{base}/api/v4/user"))
         .header("Private-Token", token)
         .header("Accept", "application/json")
@@ -399,9 +416,8 @@ async fn gitlab_pat(
         .or_else(|| user.get("username"))
         .and_then(Value::as_str);
 
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "gitlab",
         "oauth",
         Some(token),
@@ -410,7 +426,9 @@ async fn gitlab_pat(
         email,
         display_name,
         json!({ "baseUrl": base, "authKind": "personal_access_token" }),
-    ) {
+    )
+    .await
+    {
         Ok(_) => Json(json!({ "success": true })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -433,7 +451,6 @@ async fn grok_cli_bulk_import(
         )
             .into_response();
     }
-    let db = state.db.lock().unwrap();
     let mut results = Vec::with_capacity(accounts.len());
     let mut success = 0usize;
     let mut failed = 0usize;
@@ -459,7 +476,7 @@ async fn grok_cli_bulk_import(
             .and_then(Value::as_str);
         let email = obj.get("email").and_then(Value::as_str);
         match save_oauth_connection(
-            &db,
+            &state.db,
             "grok-cli",
             "oauth",
             Some(at),
@@ -468,7 +485,9 @@ async fn grok_cli_bulk_import(
             email,
             obj.get("displayName").or_else(|| obj.get("name")).and_then(Value::as_str),
             json!({ "authMethod": "device_code" }),
-        ) {
+        )
+        .await
+        {
             Ok(conn) => {
                 success += 1;
                 results.push(json!({ "index": i, "ok": true, "id": conn["id"], "email": conn["email"] }));
@@ -502,7 +521,7 @@ async fn iflow_cookie(
     };
     let Ok(resp) = state
         .executor
-        .0
+        .client
         .get("https://platform.iflow.cn/api/openapi/apikey")
         .header("Cookie", &normalized)
         .send()
@@ -543,9 +562,8 @@ async fn kiro_api_key(
     let region = payload.get("region").and_then(Value::as_str).unwrap_or("us-east-1");
     let claims = decode_jwt_claims(api_key);
     let email = claims.get("email").and_then(Value::as_str);
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "kiro",
         "api_key",
         Some(api_key),
@@ -554,7 +572,9 @@ async fn kiro_api_key(
         email,
         None,
         json!({ "region": region, "authMethod": "api_key", "provider": "API Key" }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": { "id": conn["id"], "provider": "kiro", "email": email } })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -596,9 +616,8 @@ async fn kiro_import(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Refresh token is required" }))).into_response();
     };
     let region = payload.get("region").and_then(Value::as_str).unwrap_or("us-east-1");
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "kiro",
         "oauth",
         None,
@@ -607,7 +626,9 @@ async fn kiro_import(
         None,
         None,
         json!({ "region": region, "authMethod": "imported", "provider": "Imported" }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": { "id": conn["id"], "provider": "kiro", "email": Value::Null } })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -635,9 +656,8 @@ async fn kiro_import_cli_proxy(
     };
     let rt = raw.get("refresh_token").or_else(|| raw.get("refreshToken")).and_then(Value::as_str);
     let email = raw.get("email").and_then(Value::as_str);
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "kiro",
         "oauth",
         Some(at),
@@ -646,7 +666,9 @@ async fn kiro_import_cli_proxy(
         email,
         None,
         json!({ "authMethod": "external_idp" }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": { "id": conn["id"], "provider": "kiro", "email": email } })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -692,7 +714,7 @@ async fn kiro_social_exchange(
     }
     let Ok(resp) = state
         .executor
-        .0
+        .client
         .post("https://prod.us-east-1.auth.desktop.kiro.dev/oauth/token")
         .header("Content-Type", "application/json")
         .body(
@@ -719,9 +741,8 @@ async fn kiro_social_exchange(
         .unwrap_or_else(|| json!({}));
     let at = tok.get("accessToken").and_then(Value::as_str);
     let rt = tok.get("refreshToken").and_then(Value::as_str);
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "kiro",
         "oauth",
         at,
@@ -730,7 +751,9 @@ async fn kiro_social_exchange(
         None,
         None,
         json!({ "authMethod": provider }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": conn })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -757,9 +780,8 @@ async fn xiaomi_mimo_api_key(
         .get("baseUrl")
         .and_then(Value::as_str)
         .unwrap_or("https://api.xiaomimimo.com/v1");
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "xiaomi-mimo",
         if key.is_empty() { "session" } else { "api_key" },
         (!key.is_empty()).then_some(key),
@@ -768,7 +790,9 @@ async fn xiaomi_mimo_api_key(
         email.as_deref(),
         None,
         json!({ "uid": uid, "baseUrl": base_url, "mimoPassToken": pass }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": conn })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -826,7 +850,7 @@ async fn zed_import(
     }
     let Ok(resp) = state
         .executor
-        .0
+        .client
         .get("https://cloud.zed.dev/client/users/me")
         .header("Authorization", format!("{user_id} {access_token}"))
         .send()
@@ -845,9 +869,8 @@ async fn zed_import(
         .unwrap_or_else(|| json!({}));
     let email = user.get("email").and_then(Value::as_str);
     let display_name = user.get("name").and_then(Value::as_str);
-    let db = state.db.lock().unwrap();
     match save_oauth_connection(
-        &db,
+        &state.db,
         "zed",
         "oauth",
         Some(access_token),
@@ -856,7 +879,9 @@ async fn zed_import(
         email,
         display_name,
         json!({ "authMethod": "imported", "userId": user_id }),
-    ) {
+    )
+    .await
+    {
         Ok(conn) => Json(json!({ "success": true, "connection": conn })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -867,20 +892,22 @@ mod tests {
     use super::*;
     use crate::api::executor::HttpExecutor;
     use axum::{body::Body, body::to_bytes, http::Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> (Router, Arc<Mutex<Connection>>) {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&conn).unwrap();
-        let db = Arc::new(Mutex::new(conn));
-        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> (Router, PgPool) {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db.clone(),
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         (router().with_state(state), db)
     }
 
     #[tokio::test]
     async fn bulk_imports_and_token_imports_persist_connections() {
-        let (app, db) = test_app();
+        let (app, db) = test_app().await;
         let res = app
             .clone()
             .oneshot(
@@ -932,17 +959,16 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
-        let count: i64 = db
-            .lock()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM providerConnections", [], |r| r.get(0))
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM providerConnections")
+            .fetch_one(&db)
+            .await
             .unwrap();
         assert_eq!(count, 3);
     }
 
     #[tokio::test]
     async fn kiro_social_authorize_and_cursor_import_validate() {
-        let (app, _db) = test_app();
+        let (app, _db) = test_app().await;
         let res = app
             .clone()
             .oneshot(

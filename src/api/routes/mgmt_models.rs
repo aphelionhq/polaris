@@ -6,8 +6,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -52,13 +52,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/models/test", axum::routing::post(models_test))
 }
 async fn references(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to fetch combo references",
-        );
-    };
-    let c = match combo(&db, &id) {
+    let c = match combo(&s.db, &id).await {
         Ok(Some(c)) => c,
         Ok(None) => return err(StatusCode::NOT_FOUND, "Combo not found"),
         Err(_) => {
@@ -69,17 +63,13 @@ async fn references(State(s): State<AppState>, Path(id): Path<String>) -> Respon
         }
     };
     let name = c["name"].as_str().unwrap_or("");
-    let result = (|| -> rusqlite::Result<(Vec<Value>, Vec<String>)> {
-        let mut st = db.prepare("SELECT name,accessAllow FROM apiKeys WHERE accessRestricted=1")?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-            ))
-        })?;
+    let result: sqlx::Result<(Vec<Value>, Vec<String>)> = async {
+        let key_rows: Vec<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT name, accessAllow FROM apiKeys WHERE accessRestricted = 1")
+                .fetch_all(&s.db)
+                .await?;
         let mut keys = Vec::new();
-        for row in rows {
-            let (n, raw) = row?;
+        for (n, raw) in key_rows {
             if raw
                 .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
                 .is_some_and(|a| a.iter().any(|x| x == name))
@@ -87,17 +77,19 @@ async fn references(State(s): State<AppState>, Path(id): Path<String>) -> Respon
                 keys.push(json!(n));
             }
         }
-        let mut st = db.prepare("SELECT key,value FROM kv WHERE scope='modelAliases'")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let alias_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM kv WHERE scope = 'modelAliases'")
+                .fetch_all(&s.db)
+                .await?;
         let mut aliases = Vec::new();
-        for row in rows {
-            let (k, v) = row?;
+        for (k, v) in alias_rows {
             if serde_json::from_str::<String>(&v).ok().as_deref() == Some(name) {
-                aliases.push(k)
+                aliases.push(k);
             }
         }
         Ok((keys, aliases))
-    })();
+    }
+    .await;
     match result {
         Ok((keys, aliases)) => {
             Json(json!({"name":name,"references":{"keys":keys,"aliases":aliases}})).into_response()
@@ -113,22 +105,18 @@ async fn disabled_list(
     State(s): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to fetch disabled models",
-        );
-    };
-    let result = (|| -> rusqlite::Result<serde_json::Map<String, Value>> {
-        let mut st = db.prepare("SELECT key,value FROM kv WHERE scope='disabledModels'")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let result: sqlx::Result<serde_json::Map<String, Value>> = async {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM kv WHERE scope = 'disabledModels'")
+                .fetch_all(&s.db)
+                .await?;
         let mut map = serde_json::Map::new();
-        for row in rows {
-            let (k, v) = row?;
+        for (k, v) in rows {
             map.insert(k, serde_json::from_str(&v).unwrap_or(json!([])));
         }
         Ok(map)
-    })();
+    }
+    .await;
     match result {
         Ok(map) => {
             if let Some(provider) = q.get("providerAlias").filter(|v| !v.is_empty()) {
@@ -150,20 +138,7 @@ async fn disabled_add(State(s): State<AppState>, Json(body): Json<Value>) -> Res
     ) else {
         return err(StatusCode::BAD_REQUEST, "providerAlias and ids[] required");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to disable models",
-        );
-    };
-    let old: Result<Option<String>, _> = db
-        .query_row(
-            "SELECT value FROM kv WHERE scope='disabledModels' AND key=?1",
-            [provider],
-            |r| r.get(0),
-        )
-        .optional();
-    let Ok(old) = old else {
+    let Ok(old) = crate::db::kv_get(&s.db, "disabledModels", provider).await else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to disable models",
@@ -177,7 +152,7 @@ async fn disabled_add(State(s): State<AppState>, Json(body): Json<Value>) -> Res
             list.push(id.clone());
         }
     }
-    match crate::db::kv_set(&db, "disabledModels", provider, &json!(list).to_string()) {
+    match crate::db::kv_set(&s.db, "disabledModels", provider, &json!(list).to_string()).await {
         Ok(()) => Json(json!({"success":true})).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -192,48 +167,54 @@ async fn disabled_delete(
     let Some(provider) = q.get("providerAlias").filter(|s| !s.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "providerAlias required");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to enable models");
-    };
-    let result = (|| -> anyhow::Result<()> {
+    let result: anyhow::Result<()> = async {
         if let Some(id) = q.get("id").filter(|s| !s.is_empty()) {
-            let old: Option<String> = db
-                .query_row(
-                    "SELECT value FROM kv WHERE scope='disabledModels' AND key=?1",
-                    [provider],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let old = crate::db::kv_get(&s.db, "disabledModels", provider).await?;
             let mut list: Vec<Value> = old
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             list.retain(|v| v.as_str() != Some(id));
             if !list.is_empty() {
-                crate::db::kv_set(&db, "disabledModels", provider, &json!(list).to_string())?;
+                crate::db::kv_set(&s.db, "disabledModels", provider, &json!(list).to_string())
+                    .await?;
                 return Ok(());
             }
         }
-        db.execute(
-            "DELETE FROM kv WHERE scope='disabledModels' AND key=?1",
-            [provider],
-        )?;
+        sqlx::query("DELETE FROM kv WHERE scope = 'disabledModels' AND key = $1")
+            .bind(provider)
+            .execute(&s.db)
+            .await?;
         Ok(())
-    })();
+    }
+    .await;
     match result {
         Ok(()) => Json(json!({"success":true})).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to enable models"),
     }
 }
-fn combo(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    db.query_row("SELECT id,name,kind,models,createdAt,updatedAt FROM combos WHERE id=?1",[id],|r|{let raw:String=r.get(3)?;Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,Option<String>>(2)?,"models":serde_json::from_str::<Value>(&raw).unwrap_or(json!([])),"createdAt":r.get::<_,String>(4)?,"updatedAt":r.get::<_,String>(5)?}))}).optional()
+async fn combo(db: &PgPool, id: &str) -> sqlx::Result<Option<Value>> {
+    let row: Option<(String, String, Option<String>, String, String, String)> = sqlx::query_as(
+        "SELECT id, name, kind, models, createdAt, updatedAt FROM combos WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(id, name, kind, raw, created_at, updated_at)| {
+        json!({
+            "id": id,
+            "name": name,
+            "kind": kind,
+            "models": serde_json::from_str::<Value>(&raw).unwrap_or(json!([])),
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        })
+    }))
 }
-fn normalize_members(db: &rusqlite::Connection, models: &Value) -> Value {
-    let nodes = (|| -> rusqlite::Result<Vec<(String, String)>> {
-        let mut stmt = db.prepare("SELECT id,data FROM providerNodes")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        rows.collect()
-    })()
-    .unwrap_or_default();
+async fn normalize_members(db: &PgPool, models: &Value) -> Value {
+    let nodes: Vec<(String, String)> = sqlx::query_as("SELECT id, data FROM providerNodes")
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
     let mut models = models.clone();
     if let Some(members) = models.as_array_mut() {
         for member in members {
@@ -307,28 +288,27 @@ fn validate(v: &Value, create: bool) -> Option<&'static str> {
     None
 }
 async fn list_combos(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch combos");
-    };
-    let result = (|| -> rusqlite::Result<Vec<Value>> {
-        let mut st = db.prepare(
-            "SELECT id,name,kind,models,createdAt,updatedAt FROM combos ORDER BY createdAt",
-        )?;
-        let rows = st.query_map([], |r| {
-            let raw: String = r.get(3)?;
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "kind": r.get::<_, Option<String>>(2)?,
-                "models": serde_json::from_str::<Value>(&raw).unwrap_or(json!([])),
-                "createdAt": r.get::<_, String>(4)?,
-                "updatedAt": r.get::<_, String>(5)?,
-            }))
-        })?;
-        rows.collect()
-    })();
-    match result {
-        Ok(combos) => Json(json!({ "combos": combos })).into_response(),
+    let rows: sqlx::Result<Vec<(String, String, Option<String>, String, String, String)>> =
+        sqlx::query_as("SELECT id, name, kind, models, createdAt, updatedAt FROM combos ORDER BY createdAt")
+            .fetch_all(&s.db)
+            .await;
+    match rows {
+        Ok(rows) => {
+            let combos: Vec<Value> = rows
+                .into_iter()
+                .map(|(id, name, kind, raw, created_at, updated_at)| {
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "kind": kind,
+                        "models": serde_json::from_str::<Value>(&raw).unwrap_or(json!([])),
+                        "createdAt": created_at,
+                        "updatedAt": updated_at,
+                    })
+                })
+                .collect();
+            Json(json!({ "combos": combos })).into_response()
+        }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch combos"),
     }
 }
@@ -336,44 +316,48 @@ async fn create(State(s): State<AppState>, Json(body): Json<Value>) -> Response 
     if let Some(e) = validate(&body, true) {
         return err(StatusCode::BAD_REQUEST, e);
     }
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
     let name = body["name"].as_str().unwrap();
-    let collision = db
-        .query_row(
-            "SELECT 1 FROM kv WHERE scope IN ('modelAliases','injectVariants') AND key=?1",
-            [name],
-            |_| Ok(()),
-        )
-        .optional();
-    if matches!(collision, Ok(Some(()))) {
+    let collision: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM kv WHERE scope IN ('modelAliases','injectVariants') AND key = $1",
+    )
+    .bind(name)
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten();
+    if collision.is_some() {
         return err(
             StatusCode::CONFLICT,
             "Combo name is already used by a model alias or variant",
         );
     }
     let id = crate::server::uuid_like();
-    let models = normalize_members(&db, &body["models"]);
-    let r=db.execute("INSERT INTO combos(id,name,kind,models,createdAt,updatedAt) VALUES(?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,name,body["kind"].as_str(),models.to_string()]);
+    let models = normalize_members(&s.db, &body["models"]).await;
+    let now = crate::db::now_iso();
+    let r = sqlx::query(
+        "INSERT INTO combos(id, name, kind, models, createdAt, updatedAt) VALUES($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(body["kind"].as_str())
+    .bind(models.to_string())
+    .bind(&now)
+    .execute(&s.db)
+    .await;
     if let Err(e) = r {
-        return if matches!(e,rusqlite::Error::SqliteFailure(ref x,_) if x.code==rusqlite::ErrorCode::ConstraintViolation)
-        {
+        return if crate::db::is_unique_violation(&e) {
             err(StatusCode::BAD_REQUEST, "Combo name already exists")
         } else {
             err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create combo")
         };
     }
-    match combo(&db, &id) {
+    match combo(&s.db, &id).await {
         Ok(Some(v)) => (StatusCode::CREATED, Json(v)).into_response(),
         _ => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create combo"),
     }
 }
 async fn get_combo(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    match combo(&db, &id) {
+    match combo(&s.db, &id).await {
         Ok(Some(v)) => Json(v).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "Combo not found"),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch combo"),
@@ -387,24 +371,19 @@ async fn update(
     if let Some(e) = validate(&body, false) {
         return err(StatusCode::BAD_REQUEST, e);
     }
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let Ok(Some(mut v)) = combo(&db, &id) else {
+    let Ok(Some(mut v)) = combo(&s.db, &id).await else {
         return err(StatusCode::NOT_FOUND, "Combo not found");
     };
     if let Some(name) = body["name"].as_str() {
-        if db
-            .query_row(
-                "SELECT 1 FROM kv WHERE scope IN ('modelAliases','injectVariants') AND key=?1",
-                [name],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        let collision: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM kv WHERE scope IN ('modelAliases','injectVariants') AND key = $1",
+        )
+        .bind(name)
+        .fetch_optional(&s.db)
+        .await
+        .ok()
+        .flatten();
+        if collision.is_some() {
             return err(
                 StatusCode::CONFLICT,
                 "Combo name is already used by a model alias or variant",
@@ -417,36 +396,44 @@ async fn update(
         }
     }
     if body.get("models").is_some() {
-        v["models"] = normalize_members(&db, &v["models"]);
+        v["models"] = normalize_members(&s.db, &v["models"]).await;
     }
-    match db.execute("UPDATE combos SET name=?1,kind=?2,models=?3,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?4",params![v["name"].as_str(),v["kind"].as_str(),v["models"].to_string(),id]){Ok(_)=>match combo(&db,&id){Ok(Some(v))=>Json(v).into_response(),_=>err(StatusCode::INTERNAL_SERVER_ERROR,"Failed to update combo")},Err(rusqlite::Error::SqliteFailure(x,_)) if x.code==rusqlite::ErrorCode::ConstraintViolation=>err(StatusCode::BAD_REQUEST,"Combo name already exists"),Err(_)=>err(StatusCode::INTERNAL_SERVER_ERROR,"Failed to update combo")}
+    let now = crate::db::now_iso();
+    match sqlx::query(
+        "UPDATE combos SET name = $1, kind = $2, models = $3, updatedAt = $4 WHERE id = $5",
+    )
+    .bind(v["name"].as_str())
+    .bind(v["kind"].as_str())
+    .bind(v["models"].to_string())
+    .bind(&now)
+    .bind(&id)
+    .execute(&s.db)
+    .await
+    {
+        Ok(_) => match combo(&s.db, &id).await {
+            Ok(Some(v)) => Json(v).into_response(),
+            _ => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update combo"),
+        },
+        Err(ref e) if crate::db::is_unique_violation(e) => {
+            err(StatusCode::BAD_REQUEST, "Combo name already exists")
+        }
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update combo"),
+    }
 }
 async fn delete(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    match db.execute("DELETE FROM combos WHERE id=?1", [id]) {
-        Ok(0) => err(StatusCode::NOT_FOUND, "Combo not found"),
+    match sqlx::query("DELETE FROM combos WHERE id = $1")
+        .bind(&id)
+        .execute(&s.db)
+        .await
+    {
+        Ok(res) if res.rows_affected() == 0 => err(StatusCode::NOT_FOUND, "Combo not found"),
         Ok(_) => Json(json!({"success":true})).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete combo"),
     }
 }
 async fn alias_list(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let result = (|| -> rusqlite::Result<Value> {
-        let mut st = db.prepare("SELECT key,value FROM kv WHERE scope='modelAliases'")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut map = serde_json::Map::new();
-        for row in rows {
-            let (k, v) = row?;
-            map.insert(k, serde_json::from_str(&v).unwrap_or(Value::Null));
-        }
-        Ok(Value::Object(map))
-    })();
-    match result {
-        Ok(v) => Json(json!({"aliases":v})).into_response(),
+    match read_kv_map(&s.db, "modelAliases").await {
+        Ok(map) => Json(json!({"aliases": Value::Object(map)})).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch aliases"),
     }
 }
@@ -457,10 +444,7 @@ async fn alias_put(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
     ) else {
         return err(StatusCode::BAD_REQUEST, "Model and alias required");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    match crate::db::kv_set(&db, "modelAliases", alias, &json!(model).to_string()) {
+    match crate::db::kv_set(&s.db, "modelAliases", alias, &json!(model).to_string()).await {
         Ok(()) => Json(json!({"success":true,"model":model,"alias":alias})).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update alias"),
     }
@@ -472,13 +456,11 @@ async fn alias_delete(
     let Some(alias) = q.get("alias").filter(|s| !s.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "Alias required");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    match db.execute(
-        "DELETE FROM kv WHERE scope='modelAliases' AND key=?1",
-        [alias],
-    ) {
+    match sqlx::query("DELETE FROM kv WHERE scope = 'modelAliases' AND key = $1")
+        .bind(alias)
+        .execute(&s.db)
+        .await
+    {
         Ok(_) => Json(json!({"success":true})).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete alias"),
     }
@@ -511,24 +493,27 @@ fn sanitize_caps_override(val: &Value) -> Option<Map<String, Value>> {
     Some(clean)
 }
 
-fn read_custom_models(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Value>> {
-    let mut st = db.prepare("SELECT value FROM kv WHERE scope='customModels'")?;
-    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+async fn read_custom_models(db: &PgPool) -> sqlx::Result<Vec<Value>> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT value FROM kv WHERE scope = 'customModels'")
+        .fetch_all(db)
+        .await?;
     let mut out = Vec::new();
-    for row in rows {
-        if let Ok(v) = serde_json::from_str::<Value>(&row?) {
+    for (raw,) in rows {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             out.push(v);
         }
     }
     Ok(out)
 }
 
-fn read_kv_map(db: &rusqlite::Connection, scope: &str) -> rusqlite::Result<Map<String, Value>> {
-    let mut st = db.prepare("SELECT key,value FROM kv WHERE scope=?1")?;
-    let rows = st.query_map([scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+async fn read_kv_map(db: &PgPool, scope: &str) -> sqlx::Result<Map<String, Value>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM kv WHERE scope = $1")
+            .bind(scope)
+            .fetch_all(db)
+            .await?;
     let mut map = Map::new();
-    for row in rows {
-        let (k, v) = row?;
+    for (k, v) in rows {
         map.insert(k, serde_json::from_str(&v).unwrap_or(Value::Null));
     }
     Ok(map)
@@ -566,37 +551,34 @@ fn model_caps(provider: &str, m: &crate::providers::Model) -> Value {
 }
 
 async fn models_list(State(s): State<AppState>) -> Response {
-    let (aliases, disabled, custom_rows, node_prefixes) = {
-        let Ok(db) = s.read.get() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-        };
-        let Ok(aliases) = read_kv_map(&db, "modelAliases") else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-        };
-        let Ok(disabled) = read_kv_map(&db, "disabledModels") else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-        };
-        let Ok(custom_rows) = read_custom_models(&db) else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-        };
-        let node_prefixes: HashMap<String, String> = (|| -> rusqlite::Result<_> {
-            let mut stmt = db.prepare("SELECT id,data FROM providerNodes WHERE type IN ('openai-compatible','anthropic-compatible','custom-embedding') ORDER BY CASE type WHEN 'openai-compatible' THEN 0 WHEN 'anthropic-compatible' THEN 1 ELSE 2 END,createdAt,id")?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-            let mut prefixes = HashMap::new();
-            let mut seen = HashSet::new();
-            for row in rows {
-                let (id, raw) = row?;
-                let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue };
-                if let Some(prefix) = data["prefix"].as_str().filter(|s| !s.is_empty() && !s.contains('/'))
-                    && crate::providers::lookup(prefix).is_none() && seen.insert(prefix.to_owned())
-                {
-                    prefixes.insert(id, prefix.to_owned());
-                }
-            }
-            Ok(prefixes)
-        })().unwrap_or_default();
-        (aliases, disabled, custom_rows, node_prefixes)
+    let Ok(aliases) = read_kv_map(&s.db, "modelAliases").await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
     };
+    let Ok(disabled) = read_kv_map(&s.db, "disabledModels").await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+    };
+    let Ok(custom_rows) = read_custom_models(&s.db).await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+    };
+    let node_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, data FROM providerNodes WHERE type IN ('openai-compatible','anthropic-compatible','custom-embedding') ORDER BY CASE type WHEN 'openai-compatible' THEN 0 WHEN 'anthropic-compatible' THEN 1 ELSE 2 END, createdAt, id",
+    )
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    let mut node_prefixes = HashMap::new();
+    let mut seen = HashSet::new();
+    for (id, raw) in node_rows {
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(prefix) = data["prefix"].as_str().filter(|s| !s.is_empty() && !s.contains('/'))
+            && crate::providers::lookup(prefix).is_none()
+            && seen.insert(prefix.to_owned())
+        {
+            node_prefixes.insert(id, prefix.to_owned());
+        }
+    }
 
     let mut models: Vec<Value> = Vec::new();
     let mut index_by_routed: HashMap<String, usize> = HashMap::new();
@@ -703,10 +685,7 @@ async fn models_put(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
     ) else {
         return err(StatusCode::BAD_REQUEST, "Model and alias required");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update alias");
-    };
-    let Ok(aliases) = read_kv_map(&db, "modelAliases") else {
+    let Ok(aliases) = read_kv_map(&s.db, "modelAliases").await else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update alias");
     };
     if aliases
@@ -715,20 +694,14 @@ async fn models_put(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
     {
         return err(StatusCode::BAD_REQUEST, "Alias already in use");
     }
-    match crate::db::kv_set(&db, "modelAliases", model, &json!(alias).to_string()) {
+    match crate::db::kv_set(&s.db, "modelAliases", model, &json!(alias).to_string()).await {
         Ok(()) => Json(json!({ "success": true, "model": model, "alias": alias })).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update alias"),
     }
 }
 
 async fn custom_list(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to fetch custom models",
-        );
-    };
-    match read_custom_models(&db) {
+    match read_custom_models(&s.db).await {
         Ok(models) => Json(json!({ "models": models })).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -768,13 +741,7 @@ async fn custom_post(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
         entry["transport"] = json!(tr);
     }
     let key = format!("{provider_alias}|{model_type}|{id}");
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to add custom model",
-        );
-    };
-    match crate::db::kv_set(&db, "customModels", &key, &entry.to_string()) {
+    match crate::db::kv_set(&s.db, "customModels", &key, &entry.to_string()).await {
         Ok(()) => Json(json!({ "success": true, "added": entry })).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -808,19 +775,8 @@ async fn custom_patch(State(s): State<AppState>, Json(body): Json<Value>) -> Res
         .filter(|s| !s.is_empty())
         .unwrap_or("llm");
     let key = format!("{provider_alias}|{model_type}|{id}");
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to update custom model",
-        );
-    };
-    let existing: Option<Value> = db
-        .query_row(
-            "SELECT value FROM kv WHERE scope='customModels' AND key=?1",
-            [&key],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
+    let existing: Option<Value> = crate::db::kv_get(&s.db, "customModels", &key)
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok());
@@ -837,7 +793,7 @@ async fn custom_patch(State(s): State<AppState>, Json(body): Json<Value>) -> Res
     if let Some(ov) = clean_override {
         entry["capsOverride"] = Value::Object(ov);
     }
-    match crate::db::kv_set(&db, "customModels", &key, &entry.to_string()) {
+    match crate::db::kv_set(&s.db, "customModels", &key, &entry.to_string()).await {
         Ok(()) => Json(json!({ "success": true, "added": entry })).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -862,16 +818,11 @@ async fn custom_delete(
         .filter(|s| !s.is_empty())
         .unwrap_or("llm");
     let key = format!("{provider_alias}|{model_type}|{id}");
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to delete custom model",
-        );
-    };
-    match db.execute(
-        "DELETE FROM kv WHERE scope='customModels' AND key=?1",
-        [&key],
-    ) {
+    match sqlx::query("DELETE FROM kv WHERE scope = 'customModels' AND key = $1")
+        .bind(&key)
+        .execute(&s.db)
+        .await
+    {
         Ok(_) => Json(json!({ "success": true })).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -881,26 +832,13 @@ async fn custom_delete(
 }
 
 async fn availability_get(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to fetch model availability",
-        );
-    };
-    let result = (|| -> rusqlite::Result<Vec<Value>> {
-        let mut st = db.prepare("SELECT id,provider,name,email,data FROM providerConnections")?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
+    let result: sqlx::Result<Vec<Value>> = async {
+        let rows: Vec<(String, String, Option<String>, Option<String>, String)> =
+            sqlx::query_as("SELECT id, provider, name, email, data FROM providerConnections")
+                .fetch_all(&s.db)
+                .await?;
         let mut models = Vec::new();
-        for row in rows {
-            let (id, provider, name, email, raw) = row?;
+        for (id, provider, name, email, raw) in rows {
             let data: Value = crate::crypto::parse_data(&raw).unwrap_or(json!({}));
             let conn_name = name
                 .filter(|s| !s.is_empty())
@@ -916,14 +854,7 @@ async fn availability_get(State(s): State<AppState>) -> Response {
                     let Some(until) = v.as_str().filter(|s| !s.is_empty()) else {
                         continue;
                     };
-                    let active = db
-                        .query_row(
-                            "SELECT datetime(?1) > datetime('now')",
-                            [until],
-                            |r| r.get::<_, bool>(0),
-                        )
-                        .unwrap_or(false);
-                    if active {
+                    if crate::db::is_future(until) {
                         lock_count += 1;
                         models.push(json!({
                             "provider": provider,
@@ -949,7 +880,8 @@ async fn availability_get(State(s): State<AppState>) -> Response {
             }
         }
         Ok(models)
-    })();
+    }
+    .await;
     match result {
         Ok(models) => {
             let count = models.len();
@@ -974,17 +906,13 @@ async fn availability_post(State(s): State<AppState>, Json(body): Json<Value>) -
         return err(StatusCode::BAD_REQUEST, "Invalid request");
     }
     let lock_key = format!("modelLock_{model}");
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to clear cooldown");
-    };
-    let result = (|| -> rusqlite::Result<()> {
-        let mut st = db.prepare("SELECT id,data FROM providerConnections WHERE provider=?1")?;
-        let rows = st
-            .query_map([provider], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(st);
+    let result: sqlx::Result<()> = async {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, data FROM providerConnections WHERE provider = $1")
+                .bind(provider)
+                .fetch_all(&s.db)
+                .await?;
+        let now = crate::db::now_iso();
         for (id, raw) in rows {
             let mut data: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
             let Some(obj) = data.as_object_mut() else {
@@ -1000,13 +928,16 @@ async fn availability_post(State(s): State<AppState>, Json(body): Json<Value>) -
                 obj.insert("lastErrorAt".into(), Value::Null);
                 obj.insert("backoffLevel".into(), json!(0));
             }
-            db.execute(
-                "UPDATE providerConnections SET data=?1,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2",
-                params![data.to_string(), id],
-            )?;
+            sqlx::query("UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3")
+                .bind(data.to_string())
+                .bind(&now)
+                .bind(&id)
+                .execute(&s.db)
+                .await?;
         }
         Ok(())
-    })();
+    }
+    .await;
     match result {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to clear cooldown"),
@@ -1273,16 +1204,13 @@ async fn models_test(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
     let Some(model) = body["model"].as_str().filter(|s| !s.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "Model required");
     };
-    let key: Option<String> = s.db.lock().ok().and_then(|db| {
-        db.query_row(
-            "SELECT key FROM apiKeys WHERE isActive=1 ORDER BY COALESCE(accessRestricted,0), createdAt LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-    });
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT key FROM apiKeys WHERE isActive = 1 ORDER BY COALESCE(accessRestricted, 0), createdAt LIMIT 1",
+    )
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten();
     let port = crate::config::port();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -1336,15 +1264,22 @@ mod tests {
         body::{Body, to_bytes},
         http::Request,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn combos_normalize_and_list() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES('node1','openai-compatible','Node',?1,'now','now')", [json!({"prefix":"custom"}).to_string()]).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+        let db = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES('node1','openai-compatible','Node',$1,'now','now')")
+            .bind(json!({"prefix":"custom"}).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = AppState::new(
+            db,
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = routes().with_state(state);
         let request = Request::post("/api/combos")
             .header("content-type", "application/json")
@@ -1434,12 +1369,19 @@ mod tests {
 
     #[tokio::test]
     async fn custom_node_catalog_keeps_storage_id_and_publishes_prefix() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES('node1','openai-compatible','Node',?1,'now','now')", [r#"{"prefix":"office"}"#]).unwrap();
-        crate::db::kv_set(&db, "customModels", "node1/example", r#"{"providerAlias":"node1","id":"example","capsOverride":{"contextWindow":8192}}"#).unwrap();
-        crate::db::kv_set(&db, "modelAliases", "node1/example", r#""office-fast""#).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+        let db = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES('node1','openai-compatible','Node',$1,'now','now')")
+            .bind(r#"{"prefix":"office"}"#)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::db::kv_set(&db, "customModels", "node1/example", r#"{"providerAlias":"node1","id":"example","capsOverride":{"contextWindow":8192}}"#).await.unwrap();
+        crate::db::kv_set(&db, "modelAliases", "node1/example", r#""office-fast""#).await.unwrap();
+        let state = AppState::new(
+            db,
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let response = routes().with_state(state).oneshot(Request::get("/api/models").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024).await.unwrap()).unwrap();
@@ -1453,19 +1395,23 @@ mod tests {
 
     #[tokio::test]
     async fn models_catalog_custom_alias_disabled_availability_sync_and_test() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute(
-            "INSERT INTO providerConnections(id,provider,authType,name,data,isActive,priority,createdAt,updatedAt) VALUES('c1','openai','apikey','Conn1',?1,1,1,'now','now')",
-            [json!({
-                "testStatus": "unavailable",
-                "lastError": "rate limit",
-                "modelLock_gpt-4o": "2099-01-01T00:00:00.000Z"
-            })
-            .to_string()],
+        let db = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT INTO providerConnections(id,provider,authType,name,data,isActive,priority,createdAt,updatedAt) VALUES('c1','openai','apikey','Conn1',$1,1,1,'now','now')",
         )
+        .bind(json!({
+            "testStatus": "unavailable",
+            "lastError": "rate limit",
+            "modelLock_gpt-4o": "2099-01-01T00:00:00.000Z"
+        }).to_string())
+        .execute(&db)
+        .await
         .unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+        let state = AppState::new(
+            db,
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = routes().with_state(state);
 
         // /api/models/alias GET, PUT, DELETE

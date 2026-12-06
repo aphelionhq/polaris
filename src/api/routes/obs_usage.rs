@@ -9,10 +9,11 @@ use axum::{
     },
     routing::{get, post},
 };
+use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use futures_core::Stream;
-use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::{PgPool, QueryBuilder};
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -62,10 +63,10 @@ fn mask_api_key(raw: &str) -> String {
     format!("{}***{}", &raw[..8], &raw[raw.len() - 4..])
 }
 
-fn is_observability_enabled(db: &Connection) -> bool {
-    let raw: Option<String> = db
-        .query_row("SELECT data FROM settings WHERE id = 1", [], |r| r.get(0))
-        .optional()
+async fn is_observability_enabled(db: &PgPool) -> bool {
+    let raw: Option<String> = sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+        .fetch_optional(db)
+        .await
         .ok()
         .flatten();
     if let Some(s) = raw
@@ -82,63 +83,20 @@ fn is_observability_enabled(db: &Connection) -> bool {
 }
 
 fn period_bounds(
-    db: &Connection,
     period: &str,
     start: Option<&str>,
     end: Option<&str>,
 ) -> Option<(Option<String>, Option<String>)> {
     match period {
         "all" => Some((None, None)),
-        "today" => {
-            let s: String = db
-                .query_row(
-                    "SELECT strftime('%Y-%m-%dT00:00:00.000Z','now','localtime')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            Some((Some(s), None))
-        }
-        "24h" => {
-            let s: String = db
-                .query_row(
-                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            Some((Some(s), None))
-        }
-        "7d" => {
-            let s: String = db
-                .query_row(
-                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            Some((Some(s), None))
-        }
-        "30d" => {
-            let s: String = db
-                .query_row(
-                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            Some((Some(s), None))
-        }
-        "60d" => {
-            let s: String = db
-                .query_row(
-                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 days')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            Some((Some(s), None))
-        }
+        "today" => Some((
+            Some(format!("{}T00:00:00.000Z", crate::db::local_date_offset_days(0))),
+            None,
+        )),
+        "24h" => Some((Some(crate::db::iso_offset_days(-1)), None)),
+        "7d" => Some((Some(crate::db::iso_offset_days(-7)), None)),
+        "30d" => Some((Some(crate::db::iso_offset_days(-30)), None)),
+        "60d" => Some((Some(crate::db::iso_offset_days(-60)), None)),
         "custom" => {
             let st = start?;
             let en = end?;
@@ -152,7 +110,6 @@ fn period_bounds(
 }
 
 fn stats_bounds(
-    db: &Connection,
     period: &str,
     start: Option<&str>,
     end: Option<&str>,
@@ -160,50 +117,38 @@ fn stats_bounds(
     match period {
         "7d" | "30d" | "60d" => {
             let days = match period { "7d" => 7, "30d" => 30, _ => 60 };
-            let cutoff = db.query_row("SELECT date('now','localtime',?1)",
-                [format!("-{} days", days - 1)], |r| r.get(0)).ok()?;
+            let cutoff = crate::db::local_date_offset_days(-(days - 1));
             Some((Some(cutoff), None))
         }
         "custom" => Some((Some(start?.to_owned()), Some(end?.to_owned()))),
-        "today" => {
-            let cutoff = db.query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','localtime','start of day','utc')",
-                [], |r| r.get(0)).ok()?;
-            Some((Some(cutoff), None))
-        }
-        _ => period_bounds(db, period, start, end),
+        "today" => Some((Some(crate::db::local_day_start_utc_iso()), None)),
+        _ => period_bounds(period, start, end),
     }
 }
 
 #[cfg(test)]
-fn build_usage_stats_old(db: &Connection, start: Option<&str>, end: Option<&str>) -> Value {
-    let mut conds = Vec::new();
-    let mut sql_params: Vec<String> = Vec::new();
+async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&str>) -> Value {
+    let mut qb: QueryBuilder<'_, sqlx::Postgres> = QueryBuilder::new(
+        "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory",
+    );
+    let mut sep = " WHERE ";
     if let Some(s) = start {
-        conds.push("timestamp >= ?".to_string());
-        sql_params.push(s.to_string());
+        qb.push(sep).push("timestamp >= ").push_bind(s);
+        sep = " AND ";
     }
     if let Some(e) = end {
-        conds.push("timestamp <= ?".to_string());
-        sql_params.push(e.to_string());
+        qb.push(sep).push("timestamp <= ").push_bind(e);
     }
-    let where_clause = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
 
     let mut conn_map: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT id, name, email FROM providerConnections")
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })
+    if let Ok(rows) =
+        sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT id, name, email FROM providerConnections",
+        )
+        .fetch_all(db)
+        .await
     {
-        for (id, name, email) in rows.flatten() {
+        for (id, name, email) in rows {
             if let Some(n) = name.or(email) {
                 conn_map.insert(id, n);
             }
@@ -211,23 +156,22 @@ fn build_usage_stats_old(db: &Connection, start: Option<&str>, end: Option<&str>
     }
 
     let mut node_map: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT id, name FROM providerNodes WHERE name IS NOT NULL")
-        && let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, name FROM providerNodes WHERE name IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await
     {
-        for (id, name) in rows.flatten() {
-            node_map.insert(id, name);
-        }
+        node_map.extend(rows);
     }
 
     let mut key_map: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT key, name FROM apiKeys WHERE name IS NOT NULL")
-        && let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    if let Ok(rows) =
+        sqlx::query_as::<_, (String, String)>("SELECT key, name FROM apiKeys WHERE name IS NOT NULL")
+            .fetch_all(db)
+            .await
     {
-        for (k, name) in rows.flatten() {
-            key_map.insert(k, name);
-        }
+        key_map.extend(rows);
     }
 
     let mut total_requests: i64 = 0;
@@ -241,138 +185,133 @@ fn build_usage_stats_old(db: &Connection, start: Option<&str>, end: Option<&str>
     let mut by_api_key: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut by_endpoint: serde_json::Map<String, Value> = serde_json::Map::new();
 
-    let sql = format!(
-        "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory {where_clause}"
-    );
-    if let Ok(mut stmt) = db.prepare(&sql) {
-        let params_refs: Vec<&dyn rusqlite::ToSql> = sql_params
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-        if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                r.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
-                r.get::<_, Option<String>>(9)?,
-            ))
-        }) {
-            for (ts, prov_opt, model_opt, conn_id, api_key, endpoint_opt, pt, ct, cost, tk_str) in
-                rows.flatten()
-            {
-                let tk: Value = tk_str
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or(Value::Null);
-                let cached = tk
-                    .get("cached_tokens")
-                    .or_else(|| tk.get("cache_read_input_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
+    if let Ok(rows) = qb
+        .build_query_as::<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<f64>,
+            Option<String>,
+        )>()
+        .fetch_all(db)
+        .await
+    {
+        for (ts, prov_opt, model_opt, conn_id, api_key, endpoint_opt, pt_opt, ct_opt, cost_opt, tk_str) in rows
+        {
+            let pt = pt_opt.unwrap_or(0);
+            let ct = ct_opt.unwrap_or(0);
+            let cost = cost_opt.unwrap_or(0.0);
+            let tk: Value = tk_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let cached = tk
+                .get("cached_tokens")
+                .or_else(|| tk.get("cache_read_input_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
 
-                total_requests += 1;
-                total_prompt += pt;
-                total_completion += ct;
-                total_cached += cached;
-                total_cost += cost;
+            total_requests += 1;
+            total_prompt += pt;
+            total_completion += ct;
+            total_cached += cached;
+            total_cost += cost;
 
-                let prov = prov_opt.unwrap_or_else(|| "unknown".to_string());
-                let prov_disp = node_map.get(&prov).cloned().unwrap_or_else(|| prov.clone());
-                let model = model_opt.unwrap_or_else(|| "unknown".to_string());
+            let prov = prov_opt.unwrap_or_else(|| "unknown".to_string());
+            let prov_disp = node_map.get(&prov).cloned().unwrap_or_else(|| prov.clone());
+            let model = model_opt.unwrap_or_else(|| "unknown".to_string());
 
-                let p_entry = by_provider.entry(prov.clone()).or_insert_with(|| {
-                    json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0})
+            let p_entry = by_provider.entry(prov.clone()).or_insert_with(|| {
+                json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0})
+            });
+            p_entry["requests"] = json!(p_entry["requests"].as_i64().unwrap_or(0) + 1);
+            p_entry["promptTokens"] = json!(p_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+            p_entry["completionTokens"] =
+                json!(p_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
+            p_entry["cachedTokens"] =
+                json!(p_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+            p_entry["cost"] = json!(p_entry["cost"].as_f64().unwrap_or(0.0) + cost);
+
+            let m_key = format!("{model} ({prov})");
+            let m_entry = by_model.entry(m_key).or_insert_with(|| {
+                json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"lastUsed":ts})
+            });
+            m_entry["requests"] = json!(m_entry["requests"].as_i64().unwrap_or(0) + 1);
+            m_entry["promptTokens"] = json!(m_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+            m_entry["completionTokens"] =
+                json!(m_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
+            m_entry["cachedTokens"] =
+                json!(m_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+            m_entry["cost"] = json!(m_entry["cost"].as_f64().unwrap_or(0.0) + cost);
+
+            if let Some(cid) = conn_id {
+                let acc_name = conn_map
+                    .get(&cid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Account {cid}..."));
+                let a_key = format!("{model} ({prov} - {acc_name})");
+                let a_entry = by_account.entry(a_key).or_insert_with(|| {
+                    json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"connectionId":cid,"accountName":acc_name,"lastUsed":ts})
                 });
-                p_entry["requests"] = json!(p_entry["requests"].as_i64().unwrap_or(0) + 1);
-                p_entry["promptTokens"] = json!(p_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
-                p_entry["completionTokens"] =
-                    json!(p_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-                p_entry["cachedTokens"] =
-                    json!(p_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
-                p_entry["cost"] = json!(p_entry["cost"].as_f64().unwrap_or(0.0) + cost);
-
-                let m_key = format!("{model} ({prov})");
-                let m_entry = by_model.entry(m_key).or_insert_with(|| {
-                    json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"lastUsed":ts})
-                });
-                m_entry["requests"] = json!(m_entry["requests"].as_i64().unwrap_or(0) + 1);
-                m_entry["promptTokens"] = json!(m_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
-                m_entry["completionTokens"] =
-                    json!(m_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-                m_entry["cachedTokens"] =
-                    json!(m_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
-                m_entry["cost"] = json!(m_entry["cost"].as_f64().unwrap_or(0.0) + cost);
-
-                if let Some(cid) = conn_id {
-                    let acc_name = conn_map
-                        .get(&cid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("Account {cid}..."));
-                    let a_key = format!("{model} ({prov} - {acc_name})");
-                    let a_entry = by_account.entry(a_key).or_insert_with(|| {
-                        json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"connectionId":cid,"accountName":acc_name,"lastUsed":ts})
-                    });
-                    a_entry["requests"] = json!(a_entry["requests"].as_i64().unwrap_or(0) + 1);
-                    a_entry["promptTokens"] =
-                        json!(a_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
-                    a_entry["completionTokens"] =
-                        json!(a_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-                    a_entry["cachedTokens"] =
-                        json!(a_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
-                    a_entry["cost"] = json!(a_entry["cost"].as_f64().unwrap_or(0.0) + cost);
-                }
-
-                let (ak_bucket, ak_masked, key_name, ak_key_id) = match api_key.as_deref() {
-                    Some(k) if !k.trim().is_empty() => {
-                        let k = k.trim();
-                        let masked = mask_api_key(k);
-                        let name = key_map.get(k).cloned().unwrap_or_else(|| masked.clone());
-                        (
-                            format!("{masked}|{model}|{prov}"),
-                            Value::String(masked.clone()),
-                            name,
-                            masked,
-                        )
-                    }
-                    _ => (
-                        format!("local-no-key|{model}|{prov}"),
-                        Value::Null,
-                        "Local (No API Key)".to_string(),
-                        "local-no-key".to_string(),
-                    ),
-                };
-                let ak_entry = by_api_key.entry(ak_bucket).or_insert_with(|| {
-                    json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"apiKeyMasked":ak_masked,"keyName":key_name,"apiKeyKey":ak_key_id,"lastUsed":ts})
-                });
-                ak_entry["requests"] = json!(ak_entry["requests"].as_i64().unwrap_or(0) + 1);
-                ak_entry["promptTokens"] =
-                    json!(ak_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
-                ak_entry["completionTokens"] =
-                    json!(ak_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-                ak_entry["cachedTokens"] =
-                    json!(ak_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
-                ak_entry["cost"] = json!(ak_entry["cost"].as_f64().unwrap_or(0.0) + cost);
-
-                let ep = endpoint_opt.unwrap_or_else(|| "Unknown".to_string());
-                let ep_key = format!("{ep}|{model}|{prov}");
-                let ep_entry = by_endpoint.entry(ep_key).or_insert_with(|| {
-                    json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"endpoint":ep,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"lastUsed":ts})
-                });
-                ep_entry["requests"] = json!(ep_entry["requests"].as_i64().unwrap_or(0) + 1);
-                ep_entry["promptTokens"] =
-                    json!(ep_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
-                ep_entry["completionTokens"] =
-                    json!(ep_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-                ep_entry["cachedTokens"] =
-                    json!(ep_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
-                ep_entry["cost"] = json!(ep_entry["cost"].as_f64().unwrap_or(0.0) + cost);
+                a_entry["requests"] = json!(a_entry["requests"].as_i64().unwrap_or(0) + 1);
+                a_entry["promptTokens"] =
+                    json!(a_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+                a_entry["completionTokens"] =
+                    json!(a_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
+                a_entry["cachedTokens"] =
+                    json!(a_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+                a_entry["cost"] = json!(a_entry["cost"].as_f64().unwrap_or(0.0) + cost);
             }
+
+            let (ak_bucket, ak_masked, key_name, ak_key_id) = match api_key.as_deref() {
+                Some(k) if !k.trim().is_empty() => {
+                    let k = k.trim();
+                    let masked = mask_api_key(k);
+                    let name = key_map.get(k).cloned().unwrap_or_else(|| masked.clone());
+                    (
+                        format!("{masked}|{model}|{prov}"),
+                        Value::String(masked.clone()),
+                        name,
+                        masked,
+                    )
+                }
+                _ => (
+                    format!("local-no-key|{model}|{prov}"),
+                    Value::Null,
+                    "Local (No API Key)".to_string(),
+                    "local-no-key".to_string(),
+                ),
+            };
+            let ak_entry = by_api_key.entry(ak_bucket).or_insert_with(|| {
+                json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"apiKeyMasked":ak_masked,"keyName":key_name,"apiKeyKey":ak_key_id,"lastUsed":ts})
+            });
+            ak_entry["requests"] = json!(ak_entry["requests"].as_i64().unwrap_or(0) + 1);
+            ak_entry["promptTokens"] =
+                json!(ak_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+            ak_entry["completionTokens"] =
+                json!(ak_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
+            ak_entry["cachedTokens"] =
+                json!(ak_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+            ak_entry["cost"] = json!(ak_entry["cost"].as_f64().unwrap_or(0.0) + cost);
+
+            let ep = endpoint_opt.unwrap_or_else(|| "Unknown".to_string());
+            let ep_key = format!("{ep}|{model}|{prov}");
+            let ep_entry = by_endpoint.entry(ep_key).or_insert_with(|| {
+                json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"endpoint":ep,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"lastUsed":ts})
+            });
+            ep_entry["requests"] = json!(ep_entry["requests"].as_i64().unwrap_or(0) + 1);
+            ep_entry["promptTokens"] =
+                json!(ep_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+            ep_entry["completionTokens"] =
+                json!(ep_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
+            ep_entry["cachedTokens"] =
+                json!(ep_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+            ep_entry["cost"] = json!(ep_entry["cost"].as_f64().unwrap_or(0.0) + cost);
         }
     }
 
@@ -389,7 +328,7 @@ fn build_usage_stats_old(db: &Connection, start: Option<&str>, end: Option<&str>
         "byApiKey": by_api_key,
         "byEndpoint": by_endpoint,
         "activeRequests": active,
-        "recentRequests": recent_requests(db),
+        "recentRequests": recent_requests(db).await,
         "errorProvider": error_provider,
         "pending": pending
     })
@@ -434,8 +373,7 @@ async fn usage_stats(
             );
         }
     }
-    let db = state.read.get().unwrap();
-    let Some((start, end)) = stats_bounds(&db, period, q.start.as_deref(), q.end.as_deref())
+    let Some((start, end)) = stats_bounds(period, q.start.as_deref(), q.end.as_deref())
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -444,10 +382,15 @@ async fn usage_stats(
     };
     // Rolling windows share a three-second boundary, matching the aggregate cache TTL.
     let start = if period == "24h" {
-        db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', (unixepoch('now') / 3) * 3, 'unixepoch', '-1 day')",
-            [], |r| r.get::<_, String>(0)).ok().or(start)
-    } else { start };
-    let stats = build_usage_stats(&db, period, start.as_deref(), end.as_deref());
+        let now_s = Utc::now().timestamp();
+        let snapped = (now_s / 3) * 3 - 86_400;
+        DateTime::<Utc>::from_timestamp(snapped, 0)
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+            .or(start)
+    } else {
+        start
+    };
+    let stats = build_usage_stats(&state.db, period, start.as_deref(), end.as_deref()).await;
     (StatusCode::OK, Json(stats))
 }
 
@@ -464,7 +407,6 @@ async fn usage_chart(
             Json(json!({ "error": "Invalid period" })),
         );
     }
-    let db = state.read.get().unwrap();
     if matches!(period, "today" | "24h") {
         let mut buckets: Vec<Value> = (0..24)
             .map(|h| {
@@ -478,25 +420,26 @@ async fn usage_chart(
                 })
             })
             .collect();
-        let since = if period == "today" {
-            "SELECT strftime('%Y-%m-%dT00:00:00.000Z','now')"
+        let cutoff = if period == "today" {
+            Utc::now().format("%Y-%m-%dT00:00:00.000Z").to_string()
         } else {
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')"
+            crate::db::iso_offset_days(-1)
         };
-        let cutoff: String = db.query_row(since, [], |r| r.get(0)).unwrap_or_default();
-        if let Ok(mut stmt) = db.prepare(
-            "SELECT CAST(strftime('%H', timestamp) AS INTEGER), promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?1",
-        ) && let Ok(rows) = stmt.query_map([&cutoff], |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?.unwrap_or(0) as usize,
-                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
-                r.get::<_, Option<String>>(4)?,
-            ))
-        }) {
-            for (hr, pt, ct, cost, tk_str) in rows.flatten() {
+        if let Ok(rows) = sqlx::query_as::<_, (String, Option<i64>, Option<i64>, Option<f64>, Option<String>)>(
+            "SELECT timestamp, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= $1",
+        )
+        .bind(&cutoff)
+        .fetch_all(&state.db)
+        .await
+        {
+            for (ts, pt_opt, ct_opt, cost_opt, tk_str) in rows {
+                let Some(hr) = crate::db::parse_timestamp(&ts).map(|dt| dt.hour() as usize) else {
+                    continue;
+                };
                 if hr < 24 {
+                    let pt = pt_opt.unwrap_or(0);
+                    let ct = ct_opt.unwrap_or(0);
+                    let cost = cost_opt.unwrap_or(0.0);
                     let cached = tk_str
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -525,11 +468,12 @@ async fn usage_chart(
         _ => 30,
     };
     let mut day_map: HashMap<String, Value> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT dateKey, data FROM usageDaily ORDER BY dateKey ASC")
-        && let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    if let Ok(rows) =
+        sqlx::query_as::<_, (String, String)>("SELECT dateKey, data FROM usageDaily ORDER BY dateKey ASC")
+            .fetch_all(&state.db)
+            .await
     {
-        for (dk, ds) in rows.flatten() {
+        for (dk, ds) in rows {
             if let Ok(v) = serde_json::from_str::<Value>(&ds) {
                 day_map.insert(dk, v);
             }
@@ -537,13 +481,7 @@ async fn usage_chart(
     }
     let mut out = Vec::new();
     for offset in (0..days).rev() {
-        let dk: String = db
-            .query_row(
-                "SELECT date('now', 'localtime', printf('-%d days', ?1))",
-                [offset],
-                |r| r.get(0),
-            )
-            .unwrap_or_default();
+        let dk = crate::db::local_date_offset_days(-offset);
         let d = day_map.get(&dk).unwrap_or(&Value::Null);
         let pt = stats::daily::count(&d["promptTokens"]);
         let ct = stats::daily::count(&d["completionTokens"]);
@@ -565,22 +503,23 @@ async fn usage_chart(
 // ---- /api/usage/providers ----
 
 async fn usage_providers(State(state): State<AppState>) -> impl IntoResponse {
-    let db = state.read.get().unwrap();
     let mut node_map: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT id, name FROM providerNodes WHERE name IS NOT NULL")
-        && let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, name FROM providerNodes WHERE name IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
     {
-        for (id, name) in rows.flatten() {
-            node_map.insert(id, name);
-        }
+        node_map.extend(rows);
     }
     let mut providers = Vec::new();
-    if let Ok(mut stmt) =
-        db.prepare("SELECT DISTINCT provider FROM requestDetails WHERE provider IS NOT NULL ORDER BY provider ASC")
-        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    if let Ok(rows) = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT provider FROM requestDetails WHERE provider IS NOT NULL ORDER BY provider ASC",
+    )
+    .fetch_all(&state.db)
+    .await
     {
-        for id in rows.flatten() {
+        for id in rows {
             let name = node_map.get(&id).cloned().unwrap_or_else(|| id.clone());
             providers.push(json!({ "id": id, "name": name }));
         }
@@ -597,6 +536,26 @@ struct ByKeyQuery {
     period: Option<String>,
     start: Option<String>,
     end: Option<String>,
+}
+
+fn push_usage_key_filters<'a>(
+    qb: &mut QueryBuilder<'a, sqlx::Postgres>,
+    raw_key: Option<&'a str>,
+    start: Option<&'a str>,
+    end: Option<&'a str>,
+) {
+    let mut sep = " WHERE ";
+    if let Some(rk) = raw_key {
+        qb.push(sep).push("apiKey = ").push_bind(rk);
+        sep = " AND ";
+    }
+    if let Some(s) = start {
+        qb.push(sep).push("timestamp >= ").push_bind(s);
+        sep = " AND ";
+    }
+    if let Some(e) = end {
+        qb.push(sep).push("timestamp <= ").push_bind(e);
+    }
 }
 
 async fn usage_by_key(
@@ -623,19 +582,16 @@ async fn usage_by_key(
             );
         }
     }
-    let db = state.read.get().unwrap();
     let mut key_obj = Value::Null;
     let mut raw_key: Option<String> = None;
     if let Some(kid) = q.key_id.as_deref() {
-        let row: Option<(String, Option<String>, String)> = db
-            .query_row(
-                "SELECT id, name, key FROM apiKeys WHERE id = ?1",
-                [kid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
+        let row: Option<(String, Option<String>, String)> =
+            sqlx::query_as("SELECT id, name, key FROM apiKeys WHERE id = $1")
+                .bind(kid)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
         let Some((id, name, raw)) = row else {
             return no_store_json(StatusCode::NOT_FOUND, json!({ "error": "Unknown keyId" }));
         };
@@ -647,94 +603,63 @@ async fn usage_by_key(
         raw_key = Some(raw);
     }
 
-    let (start, end) =
-        period_bounds(&db, period, q.start.as_deref(), q.end.as_deref()).unwrap_or((None, None));
-    let mut conds = Vec::new();
-    let mut params_vec: Vec<String> = Vec::new();
-    if let Some(rk) = raw_key {
-        conds.push("apiKey = ?".to_string());
-        params_vec.push(rk);
-    }
-    if let Some(s) = &start {
-        conds.push("timestamp >= ?".to_string());
-        params_vec.push(s.clone());
-    }
-    if let Some(e) = &end {
-        conds.push("timestamp <= ?".to_string());
-        params_vec.push(e.clone());
-    }
-    let where_clause = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
-    let p_refs: Vec<&dyn rusqlite::ToSql> = params_vec
-        .iter()
-        .map(|s| s as &dyn rusqlite::ToSql)
-        .collect();
+    let (start, end) = period_bounds(period, q.start.as_deref(), q.end.as_deref()).unwrap_or((None, None));
+    let rk = raw_key.as_deref();
+    let s_ref = start.as_deref();
+    let e_ref = end.as_deref();
 
-    let totals = db
-        .query_row(
-            &format!(
-                "SELECT COUNT(*), COALESCE(SUM(COALESCE(promptTokens,0)),0), COALESCE(SUM(COALESCE(completionTokens,0)),0), COALESCE(SUM(COALESCE(cost,0)),0) FROM usageHistory {where_clause}"
-            ),
-            p_refs.as_slice(),
-            |r| {
-                Ok(json!({
-                    "requests": r.get::<_, i64>(0)?,
-                    "promptTokens": r.get::<_, i64>(1)?,
-                    "completionTokens": r.get::<_, i64>(2)?,
-                    "cost": r.get::<_, f64>(3)?,
-                }))
-            },
-        )
+    let mut qb_tot = QueryBuilder::new(
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(COALESCE(promptTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(cost,0)),0)::double precision FROM usageHistory",
+    );
+    push_usage_key_filters(&mut qb_tot, rk, s_ref, e_ref);
+    let totals = qb_tot
+        .build_query_as::<(i64, i64, i64, f64)>()
+        .fetch_one(&state.db)
+        .await
+        .map(|(r, p, c, cost)| json!({"requests": r, "promptTokens": p, "completionTokens": c, "cost": cost}))
         .unwrap_or_else(|_| json!({"requests":0,"promptTokens":0,"completionTokens":0,"cost":0.0}));
 
-    let mut by_model = Vec::new();
-    if let Ok(mut stmt) = db.prepare(&format!(
-        "SELECT provider, model, COUNT(*) AS requests, COALESCE(SUM(COALESCE(promptTokens,0)),0), COALESCE(SUM(COALESCE(completionTokens,0)),0), COALESCE(SUM(COALESCE(cost,0)),0) FROM usageHistory {where_clause} GROUP BY provider, model ORDER BY requests DESC"
-    )) && let Ok(rows) = stmt.query_map(p_refs.as_slice(), |r| {
-        Ok(json!({
-            "provider": r.get::<_, Option<String>>(0)?,
-            "model": r.get::<_, Option<String>>(1)?,
-            "requests": r.get::<_, i64>(2)?,
-            "promptTokens": r.get::<_, i64>(3)?,
-            "completionTokens": r.get::<_, i64>(4)?,
-            "cost": r.get::<_, f64>(5)?,
-        }))
-    }) {
-        by_model = rows.flatten().collect();
-    }
+    let mut qb_model = QueryBuilder::new(
+        "SELECT provider, model, COUNT(*)::bigint AS requests, COALESCE(SUM(COALESCE(promptTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(cost,0)),0)::double precision FROM usageHistory",
+    );
+    push_usage_key_filters(&mut qb_model, rk, s_ref, e_ref);
+    qb_model.push(" GROUP BY provider, model ORDER BY requests DESC");
+    let by_model: Vec<Value> = qb_model
+        .build_query_as::<(Option<String>, Option<String>, i64, i64, i64, f64)>()
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(p, m, r, pt, ct, cost)| json!({"provider":p,"model":m,"requests":r,"promptTokens":pt,"completionTokens":ct,"cost":cost}))
+        .collect();
 
-    let mut by_provider = Vec::new();
-    if let Ok(mut stmt) = db.prepare(&format!(
-        "SELECT provider, COUNT(*) AS requests, COALESCE(SUM(COALESCE(promptTokens,0)),0), COALESCE(SUM(COALESCE(completionTokens,0)),0), COALESCE(SUM(COALESCE(cost,0)),0) FROM usageHistory {where_clause} GROUP BY provider ORDER BY requests DESC"
-    )) && let Ok(rows) = stmt.query_map(p_refs.as_slice(), |r| {
-        Ok(json!({
-            "provider": r.get::<_, Option<String>>(0)?,
-            "requests": r.get::<_, i64>(1)?,
-            "promptTokens": r.get::<_, i64>(2)?,
-            "completionTokens": r.get::<_, i64>(3)?,
-            "cost": r.get::<_, f64>(4)?,
-        }))
-    }) {
-        by_provider = rows.flatten().collect();
-    }
+    let mut qb_prov = QueryBuilder::new(
+        "SELECT provider, COUNT(*)::bigint AS requests, COALESCE(SUM(COALESCE(promptTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(cost,0)),0)::double precision FROM usageHistory",
+    );
+    push_usage_key_filters(&mut qb_prov, rk, s_ref, e_ref);
+    qb_prov.push(" GROUP BY provider ORDER BY requests DESC");
+    let by_provider: Vec<Value> = qb_prov
+        .build_query_as::<(Option<String>, i64, i64, i64, f64)>()
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(p, r, pt, ct, cost)| json!({"provider":p,"requests":r,"promptTokens":pt,"completionTokens":ct,"cost":cost}))
+        .collect();
 
-    let mut by_endpoint = Vec::new();
-    if let Ok(mut stmt) = db.prepare(&format!(
-        "SELECT endpoint, COUNT(*) AS requests, COALESCE(SUM(COALESCE(promptTokens,0)),0), COALESCE(SUM(COALESCE(completionTokens,0)),0), COALESCE(SUM(COALESCE(cost,0)),0) FROM usageHistory {where_clause} GROUP BY endpoint ORDER BY requests DESC"
-    )) && let Ok(rows) = stmt.query_map(p_refs.as_slice(), |r| {
-        Ok(json!({
-            "endpoint": r.get::<_, Option<String>>(0)?,
-            "requests": r.get::<_, i64>(1)?,
-            "promptTokens": r.get::<_, i64>(2)?,
-            "completionTokens": r.get::<_, i64>(3)?,
-            "cost": r.get::<_, f64>(4)?,
-        }))
-    }) {
-        by_endpoint = rows.flatten().collect();
-    }
+    let mut qb_ep = QueryBuilder::new(
+        "SELECT endpoint, COUNT(*)::bigint AS requests, COALESCE(SUM(COALESCE(promptTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(cost,0)),0)::double precision FROM usageHistory",
+    );
+    push_usage_key_filters(&mut qb_ep, rk, s_ref, e_ref);
+    qb_ep.push(" GROUP BY endpoint ORDER BY requests DESC");
+    let by_endpoint: Vec<Value> = qb_ep
+        .build_query_as::<(Option<String>, i64, i64, i64, f64)>()
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(ep, r, pt, ct, cost)| json!({"endpoint":ep,"requests":r,"promptTokens":pt,"completionTokens":ct,"cost":cost}))
+        .collect();
 
     let mut out = json!({
         "period": period,
@@ -760,34 +685,16 @@ async fn usage_latency(
     Query(q): Query<PeriodQuery>,
 ) -> impl IntoResponse {
     let period = q.period.as_deref().unwrap_or("7d");
-    let db = state.read.get().unwrap();
     let since: Option<String> = match period {
-        "24h" => db
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')",
-                [],
-                |r| r.get(0),
-            )
-            .ok(),
-        "7d" => db
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
-                [],
-                |r| r.get(0),
-            )
-            .ok(),
-        "30d" => db
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')",
-                [],
-                |r| r.get(0),
-            )
-            .ok(),
+        "24h" => Some(crate::db::iso_offset_days(-1)),
+        "7d" => Some(crate::db::iso_offset_days(-7)),
+        "30d" => Some(crate::db::iso_offset_days(-30)),
         _ => None,
     };
-    let stats = crate::services::latency_stats::get_latency_stats(&db, since.as_deref(), 5000)
+    let stats = crate::services::latency_stats::get_latency_stats(&state.db, since.as_deref(), 5000)
+        .await
         .unwrap_or_else(|_| crate::services::latency_stats::compute_latency_stats(&[]));
-    let obs = is_observability_enabled(&db);
+    let obs = is_observability_enabled(&state.db).await;
     no_store_json(
         StatusCode::OK,
         json!({
@@ -804,38 +711,27 @@ async fn usage_latency(
 // ---- /api/usage/logs ----
 
 async fn usage_logs(State(state): State<AppState>) -> impl IntoResponse {
-    let db = state.read.get().unwrap();
     let mut conn_map: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT id, name, email FROM providerConnections")
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })
+    if let Ok(rows) = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT id, name, email FROM providerConnections",
+    )
+    .fetch_all(&state.db)
+    .await
     {
-        for (id, name, email) in rows.flatten() {
+        for (id, name, email) in rows {
             if let Some(n) = name.or(email) {
                 conn_map.insert(id, n);
             }
         }
     }
     let mut logs = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
+    if let Ok(rows) = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<String>)>(
         "SELECT timestamp, provider, model, connectionId, promptTokens, completionTokens, status FROM usageHistory ORDER BY id DESC LIMIT 200",
-    ) && let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-            r.get::<_, Option<i64>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-        ))
-    }) {
-        for (ts, p, m, cid, pt, ct, status) in rows.flatten() {
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        for (ts, p, m, cid, pt, ct, status) in rows {
             let p_s = p.as_deref().unwrap_or("-");
             let m_s = m.as_deref().unwrap_or("-");
             let acc = cid
@@ -867,6 +763,46 @@ struct RequestDetailsQuery {
     end_date: Option<String>,
 }
 
+fn push_details_filters<'a>(
+    qb: &mut QueryBuilder<'a, sqlx::Postgres>,
+    provider: Option<&'a str>,
+    model_pat: Option<&'a str>,
+    request_id: Option<&'a str>,
+    connection_id: Option<&'a str>,
+    status: Option<&'a str>,
+    start_date: Option<&'a str>,
+    end_date: Option<&'a str>,
+) {
+    let mut sep = " WHERE ";
+    if let Some(v) = provider {
+        qb.push(sep).push("provider = ").push_bind(v);
+        sep = " AND ";
+    }
+    if let Some(pat) = model_pat {
+        qb.push(sep).push("model LIKE ").push_bind(pat).push(" ESCAPE '\\'");
+        sep = " AND ";
+    }
+    if let Some(v) = request_id {
+        qb.push(sep).push("id = ").push_bind(v);
+        sep = " AND ";
+    }
+    if let Some(v) = connection_id {
+        qb.push(sep).push("connectionId = ").push_bind(v);
+        sep = " AND ";
+    }
+    if let Some(v) = status {
+        qb.push(sep).push("status = ").push_bind(v);
+        sep = " AND ";
+    }
+    if let Some(v) = start_date {
+        qb.push(sep).push("timestamp >= ").push_bind(v);
+        sep = " AND ";
+    }
+    if let Some(v) = end_date {
+        qb.push(sep).push("timestamp <= ").push_bind(v);
+    }
+}
+
 async fn usage_request_details(
     State(state): State<AppState>,
     Query(q): Query<RequestDetailsQuery>,
@@ -894,57 +830,32 @@ async fn usage_request_details(
         );
     }
 
-    let db = state.read.get().unwrap();
-    let mut conds: Vec<String> = Vec::new();
-    let mut params_vec: Vec<SqlValue> = Vec::new();
-    if let Some(v) = q.provider.filter(|s| !s.is_empty()) {
-        conds.push("provider = ?".to_string());
-        params_vec.push(SqlValue::Text(v));
-    }
-    if let Some(v) = q.model.filter(|s| !s.is_empty()) {
-        let escaped = v
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        conds.push("model LIKE ? ESCAPE '\\'".to_string());
-        params_vec.push(SqlValue::Text(format!("%{escaped}%")));
-    }
-    if let Some(v) = q.request_id.filter(|s| !s.is_empty()) {
-        conds.push("id = ?".to_string());
-        params_vec.push(SqlValue::Text(v));
-    }
-    if let Some(v) = q.connection_id.filter(|s| !s.is_empty()) {
-        conds.push("connectionId = ?".to_string());
-        params_vec.push(SqlValue::Text(v));
-    }
-    if let Some(v) = q.status.filter(|s| !s.is_empty()) {
-        conds.push("status = ?".to_string());
-        params_vec.push(SqlValue::Text(v));
-    }
-    if let Some(v) = q.start_date.filter(|s| !s.is_empty()) {
-        conds.push("timestamp >= ?".to_string());
-        params_vec.push(SqlValue::Text(v));
-    }
-    if let Some(v) = q.end_date.filter(|s| !s.is_empty()) {
-        conds.push("timestamp <= ?".to_string());
-        params_vec.push(SqlValue::Text(v));
-    }
+    let prov = q.provider.filter(|s| !s.is_empty());
+    let model_pat = q.model.filter(|s| !s.is_empty()).map(|v| {
+        let escaped = v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{escaped}%")
+    });
+    let req_id = q.request_id.filter(|s| !s.is_empty());
+    let conn_id = q.connection_id.filter(|s| !s.is_empty());
+    let st = q.status.filter(|s| !s.is_empty());
+    let sd = q.start_date.filter(|s| !s.is_empty());
+    let ed = q.end_date.filter(|s| !s.is_empty());
 
-    let where_clause = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
-    let p_refs: Vec<&dyn rusqlite::ToSql> = params_vec
-        .iter()
-        .map(|v| v as &dyn rusqlite::ToSql)
-        .collect();
-    let total_items: i64 = db
-        .query_row(
-            &format!("SELECT COUNT(*) FROM requestDetails {where_clause}"),
-            p_refs.as_slice(),
-            |r| r.get(0),
-        )
+    let mut qb_cnt = QueryBuilder::new("SELECT COUNT(*)::bigint FROM requestDetails");
+    push_details_filters(
+        &mut qb_cnt,
+        prov.as_deref(),
+        model_pat.as_deref(),
+        req_id.as_deref(),
+        conn_id.as_deref(),
+        st.as_deref(),
+        sd.as_deref(),
+        ed.as_deref(),
+    );
+    let total_items: i64 = qb_cnt
+        .build_query_scalar()
+        .fetch_one(&state.db)
+        .await
         .unwrap_or(0);
 
     let total_pages = if total_items == 0 {
@@ -953,20 +864,31 @@ async fn usage_request_details(
         (total_items + page_size - 1) / page_size
     };
     let offset = (page - 1) * page_size;
-    let mut query_params = params_vec.clone();
-    query_params.push(SqlValue::Integer(page_size));
-    query_params.push(SqlValue::Integer(offset));
-    let qp_refs: Vec<&dyn rusqlite::ToSql> = query_params
-        .iter()
-        .map(|v| v as &dyn rusqlite::ToSql)
-        .collect();
+
+    let mut qb_rows = QueryBuilder::new("SELECT data, timestamp, status FROM requestDetails");
+    push_details_filters(
+        &mut qb_rows,
+        prov.as_deref(),
+        model_pat.as_deref(),
+        req_id.as_deref(),
+        conn_id.as_deref(),
+        st.as_deref(),
+        sd.as_deref(),
+        ed.as_deref(),
+    );
+    qb_rows
+        .push(" ORDER BY timestamp DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind(offset);
 
     let mut details = Vec::new();
-    if let Ok(mut stmt) = db.prepare(&format!(
-        "SELECT data, timestamp, status FROM requestDetails {where_clause} ORDER BY timestamp DESC LIMIT ? OFFSET ?"
-    )) && let Ok(rows) = stmt.query_map(qp_refs.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+    if let Ok(rows) = qb_rows
+        .build_query_as::<(String, String, Option<String>)>()
+        .fetch_all(&state.db)
+        .await
     {
-        for (ds, timestamp, status) in rows.flatten() {
+        for (ds, timestamp, status) in rows {
             if let Ok(mut obj) = serde_json::from_str::<Value>(&ds) {
                 if let Some(map) = obj.as_object_mut() {
                     map.entry("timestamp").or_insert_with(|| json!(timestamp));
@@ -981,7 +903,7 @@ async fn usage_request_details(
             }
         }
     }
-    let obs = is_observability_enabled(&db);
+    let obs = is_observability_enabled(&state.db).await;
     (
         StatusCode::OK,
         Json(json!({
@@ -1003,13 +925,18 @@ async fn usage_request_details(
 
 /// Upstream getActiveRequests recentRequests: newest 20 completed requests, deduped per minute
 /// on (model, provider, prompt, completion). Status "200" maps to "ok" like the ring writes it.
-fn recent_requests(db: &Connection) -> Value {
+async fn recent_requests(db: &PgPool) -> Value {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let Ok(mut st) = db.prepare("SELECT timestamp, COALESCE(model,''), COALESCE(provider,''), COALESCE(promptTokens,0), COALESCE(completionTokens,0), COALESCE(status,''), meta FROM usageHistory ORDER BY timestamp DESC LIMIT 200") else { return json!([]) };
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?)));
-    let Ok(rows) = rows else { return json!([]) };
-    for (ts, model, provider, pt, ct, status, meta) in rows.flatten() {
+    let Ok(rows) = sqlx::query_as::<_, (String, String, String, i64, i64, String, Option<String>)>(
+        "SELECT timestamp, COALESCE(model,''), COALESCE(provider,''), COALESCE(promptTokens,0)::bigint, COALESCE(completionTokens,0)::bigint, COALESCE(status,''), meta FROM usageHistory ORDER BY timestamp DESC LIMIT 200",
+    )
+    .fetch_all(db)
+    .await
+    else {
+        return json!([]);
+    };
+    for (ts, model, provider, pt, ct, status, meta) in rows {
         let minute: String = ts.chars().take(16).collect();
         if !seen.insert(format!("{model}|{provider}|{pt}|{ct}|{minute}")) { continue; }
         let latency = meta.and_then(|m| serde_json::from_str::<Value>(&m).ok()).and_then(|m| m["latencyMs"].as_f64()).map(|v| json!(v)).unwrap_or(Value::Null);
@@ -1021,41 +948,41 @@ fn recent_requests(db: &Connection) -> Value {
 }
 
 async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
-    // Upstream pushes on every pending/usage change; we push the live fields every second instead.
-    struct Ticker {
-        state: AppState,
-        interval: tokio::time::Interval,
-        first: bool,
-    }
-    impl Stream for Ticker {
+    struct ReceiverStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);
+    impl Stream for ReceiverStream {
         type Item = Result<Event, Infallible>;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            if !self.first && self.interval.poll_tick(cx).is_pending() {
-                return Poll::Pending;
-            }
-            let full = self.first;
-            self.first = false;
-            let data = {
-                let db = self.state.read.get().unwrap_or_else(|e| e.into_inner());
-                if full {
-                    build_usage_stats(&db, "all", None, None)
-                } else {
-                    let mut names: HashMap<String, String> = HashMap::new();
-                    if let Ok(mut st) = db.prepare("SELECT id, COALESCE(NULLIF(email,''), name, id) FROM providerConnections") {
-                        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                            names.extend(rows.flatten());
-                        }
-                    }
-                    let (active, pending, err) = crate::services::pending::snapshot(&names);
-                    json!({"activeRequests": active, "recentRequests": recent_requests(&db), "errorProvider": err, "pending": pending})
-                }
-            };
-            Poll::Ready(Some(Ok(Event::default().data(data.to_string()))))
+            self.0.poll_recv(cx)
         }
     }
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    Sse::new(Ticker { state, interval, first: true }).keep_alive(
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut first = true;
+        loop {
+            interval.tick().await;
+            let data = if first {
+                first = false;
+                build_usage_stats(&state.db, "all", None, None).await
+            } else {
+                let names: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+                    "SELECT id, COALESCE(NULLIF(email,''), name, id) FROM providerConnections",
+                )
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+                let (active, pending, err) = crate::services::pending::snapshot(&names);
+                json!({"activeRequests": active, "recentRequests": recent_requests(&state.db).await, "errorProvider": err, "pending": pending})
+            };
+            if tx.send(Ok(Event::default().data(data.to_string()))).await.is_err() {
+                break;
+            }
+        }
+    });
+    Sse::new(ReceiverStream(rx)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(25))
             .text("ping"),
@@ -1064,19 +991,19 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
 
 // ---- /api/usage/{connectionId} ----
 
-fn load_conn(db: &Connection, id: &str) -> Option<(String, String, i64, Value)> {
-    db.query_row(
-        "SELECT provider, authType, COALESCE(isActive, 1), data FROM providerConnections WHERE id = ?1",
-        [id],
-        |r| {
-            let ds: String = r.get(3)?;
-            let data: Value = crate::crypto::parse_data(&ds).unwrap_or(json!({}));
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, data))
-        },
+async fn load_conn(db: &PgPool, id: &str) -> Option<(String, String, i64, Value)> {
+    sqlx::query_as::<_, (String, String, i64, String)>(
+        "SELECT provider, authType, COALESCE(isActive, 1)::bigint, data FROM providerConnections WHERE id = $1",
     )
-    .optional()
+    .bind(id)
+    .fetch_optional(db)
+    .await
     .ok()
     .flatten()
+    .map(|(p, at, active, ds)| {
+        let data: Value = crate::crypto::parse_data(&ds).unwrap_or(json!({}));
+        (p, at, active, data)
+    })
 }
 
 fn reset_client(data: &Value) -> Result<reqwest::Client, String> {
@@ -1119,37 +1046,32 @@ async fn usage_connection(
     Path(connection_id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let (conn, proxy) = {
-        let db = state.db.lock().unwrap();
-        let conn = load_conn(&db, &connection_id);
-        let psd = conn
-            .as_ref()
-            .map(|c| &c.3["providerSpecificData"])
-            .unwrap_or(&Value::Null);
-        let pool_id = psd["proxyPoolId"].as_str().unwrap_or("");
-        let pool = if pool_id.is_empty() || pool_id == "__none__" {
-            Ok(None)
-        } else {
-            db.query_row(
-                "SELECT data, isActive FROM proxyPools WHERE id = ?1",
-                [pool_id],
-                |r| {
-                    let raw: String = r.get(0)?;
-                    let active: i64 = r.get(1)?;
+    let conn = load_conn(&state.db, &connection_id).await;
+    let psd = conn
+        .as_ref()
+        .map(|c| &c.3["providerSpecificData"])
+        .unwrap_or(&Value::Null);
+    let pool_id = psd["proxyPoolId"].as_str().unwrap_or("");
+    let pool = if pool_id.is_empty() || pool_id == "__none__" {
+        Ok(None)
+    } else {
+        sqlx::query_as::<_, (String, i64)>("SELECT data, isActive FROM proxyPools WHERE id = $1")
+            .bind(pool_id)
+            .fetch_optional(&state.db)
+            .await
+            .map(|opt| {
+                opt.map(|(raw, active)| {
                     let mut value: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
                     value["isActive"] = json!(active != 0);
-                    Ok(value)
-                },
-            )
-            .optional()
+                    value
+                })
+            })
             .map_err(|_| ())
-        };
-        let proxy = crate::services::connection_proxy::resolve_connection_proxy_config(
-            psd,
-            pool.as_ref().map(|p| p.as_ref()).map_err(|_| ()),
-        );
-        (conn, proxy)
     };
+    let proxy = crate::services::connection_proxy::resolve_connection_proxy_config(
+        psd,
+        pool.as_ref().map(|p| p.as_ref()).map_err(|_| ()),
+    );
     let Some((provider, auth_type, is_active, data)) = conn else {
         return (
             StatusCode::NOT_FOUND,
@@ -1203,10 +1125,7 @@ async fn claude_reset(
     body: axum::body::Bytes,
 ) -> Response {
     let body: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let conn = {
-        let db = state.db.lock().unwrap();
-        load_conn(&db, &connection_id)
-    };
+    let conn = load_conn(&state.db, &connection_id).await;
     let Some((provider, auth_type, is_active, data)) = conn else {
         return (
             StatusCode::NOT_FOUND,
@@ -1270,8 +1189,8 @@ async fn claude_reset(
     }
 }
 
-fn validate_codex_conn(db: &Connection, connection_id: &str) -> Result<Value, Response> {
-    let Some((provider, auth_type, is_active, data)) = load_conn(db, connection_id) else {
+async fn validate_codex_conn(db: &PgPool, connection_id: &str) -> Result<Value, Response> {
+    let Some((provider, auth_type, is_active, data)) = load_conn(db, connection_id).await else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Connection not found" })),
@@ -1308,12 +1227,9 @@ async fn codex_reset_credits_get(
     State(state): State<AppState>,
     Path(connection_id): Path<String>,
 ) -> Response {
-    let data = {
-        let db = state.db.lock().unwrap();
-        match validate_codex_conn(&db, &connection_id) {
-            Ok(d) => d,
-            Err(r) => return r,
-        }
+    let data = match validate_codex_conn(&state.db, &connection_id).await {
+        Ok(d) => d,
+        Err(r) => return r,
     };
     let token = data
         .get("accessToken")
@@ -1347,12 +1263,9 @@ async fn codex_reset_credits_post(
     State(state): State<AppState>,
     Path(connection_id): Path<String>,
 ) -> Response {
-    let data = {
-        let db = state.db.lock().unwrap();
-        match validate_codex_conn(&db, &connection_id) {
-            Ok(d) => d,
-            Err(r) => return r,
-        }
+    let data = match validate_codex_conn(&state.db, &connection_id).await {
+        Ok(d) => d,
+        Err(r) => return r,
     };
     let token = data
         .get("accessToken")
@@ -1377,9 +1290,7 @@ async fn codex_reset_credits_post(
     };
     match crate::services::usage::codex::consume_reset_credit(&client,"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume",token,&id).await {
         Ok(result) if result["ok"] == true => {
-            if let Ok(db) = state.db.lock()
-                && let Err(e) = crate::services::codex_quota_recovery::clear_connection_model_locks(&db, &connection_id)
-            {
+            if let Err(e) = crate::services::codex_quota_recovery::clear_connection_model_locks(&state.db, &connection_id).await {
                 tracing::warn!("Codex reset credits: failed to clear local locks: {e}");
             }
             Json(json!({"code":result["code"],"reset":true,"windows_reset":result["windowsReset"],"redeemRequestId":id,"credit":result["raw"]["credit"]})).into_response()
@@ -1395,38 +1306,38 @@ mod tests {
     use super::*;
     use crate::api::executor::HttpExecutor;
     use axum::{body::{Body, to_bytes}, http::Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> (Router, Arc<Mutex<Connection>>) {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&conn).unwrap();
-        let db = Arc::new(Mutex::new(conn));
-        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
-        (router().with_state(state), db)
+    async fn test_app() -> (Router, PgPool) {
+        let pool = crate::db::test_pool().await;
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
+        (router().with_state(state), pool)
     }
 
     #[tokio::test]
     async fn usage_stats_and_chart_validate_period() {
-        let (app, db) = test_app();
-        {
-            let conn = db.lock().unwrap();
-            crate::db::usage_record(
-                &conn,
-                &crate::db::UsageRow {
-                    provider: "openai".into(),
-                    model: "gpt-4o".into(),
-                    prompt_tokens: 10,
-                    completion_tokens: 5,
-                    status: 200,
-                    request_id: "r1".into(),
-                    ..Default::default()
-                },
-                &crate::services::pricing::TokenCounts { prompt_tokens: 10, completion_tokens: 5, ..Default::default() },
-                None,
-            )
-            .unwrap();
-        }
+        let (app, db) = test_app().await;
+        crate::db::usage_record(
+            &db,
+            &crate::db::UsageRow {
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                status: 200,
+                request_id: "r1".into(),
+                ..Default::default()
+            },
+            &crate::services::pricing::TokenCounts { prompt_tokens: 10, completion_tokens: 5, ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
         let res = app
             .clone()
             .oneshot(
@@ -1476,15 +1387,11 @@ mod tests {
 
     #[tokio::test]
     async fn usage_by_key_masks_secret_and_rejects_unknown_id() {
-        let (app, db) = test_app();
-        {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO apiKeys(id,key,name,createdAt) VALUES('k1','sk-super-secret-value-1234','dev','now')",
-                [],
-            )
+        let (app, db) = test_app().await;
+        sqlx::query("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('k1','sk-super-secret-value-1234','dev','now')")
+            .execute(&db)
+            .await
             .unwrap();
-        }
         let res = app
             .clone()
             .oneshot(
@@ -1512,15 +1419,14 @@ mod tests {
 
     #[tokio::test]
     async fn usage_request_details_redacts_payloads() {
-        let (app, db) = test_app();
-        {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO requestDetails(id,timestamp,provider,model,status,data) VALUES('d1','2026-01-01T00:00:00Z','openai','gpt-4o','200',?1)",
-                [r#"{"id":"d1","provider":"openai","latency":{"total":120,"ttft":40},"request":{"secret":"prompt"}}"#],
-            )
-            .unwrap();
-        }
+        let (app, db) = test_app().await;
+        sqlx::query(
+            "INSERT INTO requestDetails(id,timestamp,provider,model,status,data) VALUES('d1','2026-01-01T00:00:00Z','openai','gpt-4o','200',$1)",
+        )
+        .bind(r#"{"id":"d1","provider":"openai","latency":{"total":120,"ttft":40},"request":{"secret":"prompt"}}"#)
+        .execute(&db)
+        .await
+        .unwrap();
         let res = app
             .clone()
             .oneshot(
@@ -1564,15 +1470,13 @@ mod tests {
 
     #[tokio::test]
     async fn usage_logs_stream_and_connection_guards() {
-        let (app, db) = test_app();
-        {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('c-off','codex','oauth',0,'{}','now','now')",
-                [],
-            )
-            .unwrap();
-        }
+        let (app, db) = test_app().await;
+        sqlx::query(
+            "INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('c-off','codex','oauth',0,'{}','now','now')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
         let res = app
             .clone()
             .oneshot(Request::get("/api/usage/logs").body(Body::empty()).unwrap())
@@ -1629,8 +1533,12 @@ mod tests {
 
     #[tokio::test]
     async fn provider_usage_route_dispatches_real_handler() {
-        let (app, db) = test_app();
-        db.lock().unwrap().execute("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('orca','orcarouter','apikey',1,?1,'now','now')", [r#"{"apiKey":"example"}"#]).unwrap();
+        let (app, db) = test_app().await;
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('orca','orcarouter','apikey',1,$1,'now','now')")
+            .bind(r#"{"apiKey":"example"}"#)
+            .execute(&db)
+            .await
+            .unwrap();
         let response = app
             .oneshot(
                 Request::get("/api/usage/orca?force=1")

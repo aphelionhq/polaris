@@ -102,8 +102,9 @@ pub fn router() -> Router<AppState> {
     r
 }
 
-fn read_tool_status(db: &rusqlite::Connection, tool_id: &str) -> Value {
+async fn read_tool_status(db: &sqlx::PgPool, tool_id: &str) -> Value {
     let stored = crate::db::kv_get(db, "cli_tool", tool_id)
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
@@ -122,8 +123,7 @@ async fn devin_get(State(s): State<AppState>) -> Response {
 }
 
 async fn tool_get(State(s): State<AppState>, tool_id: &'static str) -> Response {
-    let db = s.db.lock().unwrap();
-    Json(read_tool_status(&db, tool_id)).into_response()
+    Json(read_tool_status(&s.db, tool_id).await).into_response()
 }
 
 async fn tool_post(
@@ -131,8 +131,7 @@ async fn tool_post(
     tool_id: &'static str,
     Json(body): Json<Value>,
 ) -> Response {
-    let db = s.db.lock().unwrap();
-    let _ = crate::db::kv_set(&db, "cli_tool", tool_id, &body.to_string());
+    let _ = crate::db::kv_set(&s.db, "cli_tool", tool_id, &body.to_string()).await;
     Json(json!({ "success": true, "settings": body })).into_response()
 }
 
@@ -141,8 +140,8 @@ async fn tool_patch(
     tool_id: &'static str,
     Json(body): Json<Value>,
 ) -> Response {
-    let db = s.db.lock().unwrap();
-    let mut existing = crate::db::kv_get(&db, "cli_tool", tool_id)
+    let mut existing = crate::db::kv_get(&s.db, "cli_tool", tool_id)
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -152,21 +151,19 @@ async fn tool_patch(
             dst.insert(k.clone(), v.clone());
         }
     }
-    let _ = crate::db::kv_set(&db, "cli_tool", tool_id, &existing.to_string());
+    let _ = crate::db::kv_set(&s.db, "cli_tool", tool_id, &existing.to_string()).await;
     Json(json!({ "success": true, "settings": existing })).into_response()
 }
 
 async fn tool_delete(State(s): State<AppState>, tool_id: &'static str) -> Response {
-    let db = s.db.lock().unwrap();
-    let _ = crate::db::kv_set(&db, "cli_tool", tool_id, "{}");
+    let _ = crate::db::kv_set(&s.db, "cli_tool", tool_id, "{}").await;
     Json(json!({ "success": true })).into_response()
 }
 
 async fn all_statuses(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
     let mut out = Map::new();
     for tool_id in ALL_STATUS_TOOLS {
-        out.insert((*tool_id).to_owned(), read_tool_status(&db, tool_id));
+        out.insert((*tool_id).to_owned(), read_tool_status(&s.db, tool_id).await);
     }
     Json(Value::Object(out)).into_response()
 }
@@ -456,8 +453,9 @@ async fn is_admin() -> bool {
     )
 }
 
-fn read_mitm_router_base_url(db: &rusqlite::Connection) -> String {
+async fn read_mitm_router_base_url(db: &sqlx::PgPool) -> String {
     crate::db::kv_get(db, "settings", "data")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -466,14 +464,15 @@ fn read_mitm_router_base_url(db: &rusqlite::Connection) -> String {
         .unwrap_or_else(|| "http://localhost:20128".to_owned())
 }
 
-fn save_mitm_router_base_url(db: &rusqlite::Connection, url: &str) {
+async fn save_mitm_router_base_url(db: &sqlx::PgPool, url: &str) {
     let mut map: Map<String, Value> = crate::db::kv_get(db, "settings", "data")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     map.insert("mitmRouterBaseUrl".into(), Value::String(url.to_owned()));
-    let _ = crate::db::kv_set(db, "settings", "data", &Value::Object(map).to_string());
+    let _ = crate::db::kv_set(db, "settings", "data", &Value::Object(map).to_string()).await;
 }
 
 fn validate_mitm_router_url(raw: &str) -> Result<String, ()> {
@@ -510,10 +509,7 @@ async fn mitm_status(State(s): State<AppState>) -> Response {
         .await;
     let cert_trusted = check_cert_trusted().await;
     let admin = is_admin().await;
-    let base_url = {
-        let db = s.db.lock().unwrap();
-        read_mitm_router_base_url(&db)
-    };
+    let base_url = read_mitm_router_base_url(&s.db).await;
     Json(json!({
         "running": rec.status == "running",
         "pid": rec.pid,
@@ -555,8 +551,7 @@ async fn mitm_start(State(s): State<AppState>, body: Option<Json<Value>>) -> Res
             )
                 .into_response();
         };
-        let db = s.db.lock().unwrap();
-        save_mitm_router_base_url(&db, &normalized);
+        save_mitm_router_base_url(&s.db, &normalized).await;
     }
 
     if let Err(e) = generate_root_ca().await {
@@ -678,8 +673,8 @@ async fn mitm_alias_get(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let tool = params.get("tool").map(String::as_str).unwrap_or("default");
-    let db = s.db.lock().unwrap();
-    let aliases = crate::db::kv_get(&db, "mitm_alias", tool)
+    let aliases = crate::db::kv_get(&s.db, "mitm_alias", tool)
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -719,22 +714,20 @@ async fn mitm_alias_put(State(s): State<AppState>, Json(body): Json<Value>) -> R
             filtered.insert(alias.clone(), Value::String(m.to_owned()));
         }
     }
-    {
-        let db = s.db.lock().unwrap();
-        let _ = crate::db::kv_set(
-            &db,
-            "mitm_alias",
-            tool,
-            &Value::Object(filtered.clone()).to_string(),
-        );
-    }
+    let _ = crate::db::kv_set(
+        &s.db,
+        "mitm_alias",
+        tool,
+        &Value::Object(filtered.clone()).to_string(),
+    )
+    .await;
     write_alias_for_tool(tool, &filtered);
     Json(json!({ "success": true, "aliases": filtered })).into_response()
 }
 
 async fn codex_profiles_get(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let profiles: Value = crate::db::kv_get(&db, "cli_tool", "codex_profiles")
+    let profiles: Value = crate::db::kv_get(&s.db, "cli_tool", "codex_profiles")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -755,8 +748,8 @@ async fn codex_profiles_post(State(s): State<AppState>, Json(body): Json<Value>)
         )
             .into_response();
     }
-    let db = s.db.lock().unwrap();
-    let mut profiles: Vec<Value> = crate::db::kv_get(&db, "cli_tool", "codex_profiles")
+    let mut profiles: Vec<Value> = crate::db::kv_get(&s.db, "cli_tool", "codex_profiles")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -764,11 +757,12 @@ async fn codex_profiles_post(State(s): State<AppState>, Json(body): Json<Value>)
     profiles.retain(|p| p["name"].as_str() != Some(&name));
     profiles.push(json!({ "name": name, "model": body["model"], "config": body["config"] }));
     let _ = crate::db::kv_set(
-        &db,
+        &s.db,
         "cli_tool",
         "codex_profiles",
         &Value::Array(profiles.clone()).to_string(),
-    );
+    )
+    .await;
     Json(json!({ "success": true, "profiles": profiles })).into_response()
 }
 
@@ -783,25 +777,26 @@ async fn codex_profiles_delete(
         )
             .into_response();
     };
-    let db = s.db.lock().unwrap();
-    let mut profiles: Vec<Value> = crate::db::kv_get(&db, "cli_tool", "codex_profiles")
+    let mut profiles: Vec<Value> = crate::db::kv_get(&s.db, "cli_tool", "codex_profiles")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     profiles.retain(|p| p["name"].as_str() != Some(name.as_str()));
     let _ = crate::db::kv_set(
-        &db,
+        &s.db,
         "cli_tool",
         "codex_profiles",
         &Value::Array(profiles).to_string(),
-    );
+    )
+    .await;
     Json(json!({ "success": true })).into_response()
 }
 
 async fn hermes_profiles_get(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let profiles: Value = crate::db::kv_get(&db, "cli_tool", "hermes_profiles")
+    let profiles: Value = crate::db::kv_get(&s.db, "cli_tool", "hermes_profiles")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -812,7 +807,7 @@ async fn hermes_profiles_get(State(s): State<AppState>) -> Response {
 async fn cowork_mcp_registry(State(s): State<AppState>) -> Response {
     let res = s
         .executor
-        .0
+        .client
         .get("https://registry.modelcontextprotocol.io/v0/servers?limit=50")
         .timeout(std::time::Duration::from_secs(5))
         .send()
@@ -863,7 +858,7 @@ async fn cowork_mcp_tools(
 
     let init_res = match s
         .executor
-        .0
+        .client
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
@@ -907,7 +902,7 @@ async fn cowork_mcp_tools(
 
     let mut list_req = s
         .executor
-        .0
+        .client
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
@@ -949,20 +944,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn all_statuses_and_tool_settings_persist() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()
@@ -994,7 +991,7 @@ mod tests {
 
     #[tokio::test]
     async fn codex_profiles_and_mitm_lifecycle() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()

@@ -115,7 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_json_is_400() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(
             router,
             Request::post("/v1/messages/count_tokens")
@@ -129,7 +129,7 @@ mod tests {
 
     #[tokio::test]
     async fn returns_input_tokens() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(
             router,
             Request::post("/v1/messages/count_tokens")

@@ -8,7 +8,6 @@ use axum::{
     },
     routing::{get, post},
 };
-use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, convert::Infallible};
 
@@ -39,8 +38,8 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn get_console_logs(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let logs: Vec<Value> = crate::db::kv_get(&db, "translator", "console_logs")
+    let logs: Vec<Value> = crate::db::kv_get(&s.db, "translator", "console_logs")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -49,8 +48,7 @@ async fn get_console_logs(State(s): State<AppState>) -> Response {
 }
 
 async fn clear_console_logs(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    match crate::db::kv_set(&db, "translator", "console_logs", "[]") {
+    match crate::db::kv_set(&s.db, "translator", "console_logs", "[]").await {
         Ok(()) => Json(json!({ "success": true })).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to clear console logs" }))).into_response(),
     }
@@ -72,14 +70,12 @@ impl futures_core::Stream for SseLogsStream {
 }
 
 async fn stream_logs(State(s): State<AppState>) -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
-    let logs: Vec<Value> = {
-        let db = s.db.lock().unwrap();
-        crate::db::kv_get(&db, "translator", "console_logs")
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    };
+    let logs: Vec<Value> = crate::db::kv_get(&s.db, "translator", "console_logs")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
     let init_evt = if logs.is_empty() {
         Event::default().comment("ping")
     } else {
@@ -106,8 +102,8 @@ async fn load_file(
         )
             .into_response();
     }
-    let db = s.db.lock().unwrap();
-    match crate::db::kv_get(&db, "translator_file", file)
+    match crate::db::kv_get(&s.db, "translator_file", file)
+        .await
         .ok()
         .flatten()
     {
@@ -181,8 +177,7 @@ async fn save_file(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         Some(s) => scrub_auth_material(s),
         None => scrub_auth_material(&content_val.to_string()),
     };
-    let db = s.db.lock().unwrap();
-    let _ = crate::db::kv_set(&db, "translator_file", file, &raw);
+    let _ = crate::db::kv_set(&s.db, "translator_file", file, &raw).await;
     Json(json!({ "success": true })).into_response()
 }
 
@@ -213,17 +208,15 @@ fn target_format_for(provider: &str) -> &'static str {
     }
 }
 
-fn has_active_connection(state: &AppState, provider: &str) -> Option<Value> {
-    let db = state.db.lock().unwrap();
-    let data_str: Option<String> = db
-        .query_row(
-            "SELECT data FROM providerConnections WHERE provider=?1 AND isActive=1 ORDER BY priority ASC LIMIT 1",
-            [provider],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
+async fn has_active_connection(state: &AppState, provider: &str) -> Option<Value> {
+    let data_str: Option<String> = sqlx::query_scalar(
+        "SELECT data FROM providerConnections WHERE provider = $1 AND isActive = 1 ORDER BY priority ASC LIMIT 1",
+    )
+    .bind(provider)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
     data_str.and_then(|s| crate::crypto::parse_data(&s))
 }
 
@@ -285,7 +278,7 @@ async fn translate(State(s): State<AppState>, Json(req): Json<Value>) -> Respons
                 )
                     .into_response();
             }
-            if has_active_connection(&s, provider).is_none() {
+            if has_active_connection(&s, provider).await.is_none() {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
@@ -338,7 +331,7 @@ async fn send_request(State(s): State<AppState>, Json(req): Json<Value>) -> Resp
         )
             .into_response();
     }
-    let Some(conn) = has_active_connection(&s, provider) else {
+    let Some(conn) = has_active_connection(&s, provider).await else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -366,7 +359,7 @@ async fn send_request(State(s): State<AppState>, Json(req): Json<Value>) -> Resp
 
     let res = match s
         .executor
-        .0
+        .client
         .post(url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
@@ -413,20 +406,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn save_and_load_scrubs_auth_and_rejects_invalid_file() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()
@@ -476,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn translate_step1_and_console_logs_work() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()

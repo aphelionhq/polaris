@@ -5,7 +5,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -44,17 +43,15 @@ async fn res_json(res: reqwest::Response) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn get_active_api_key(state: &AppState, provider: &str) -> Option<String> {
-    let db = state.db.lock().unwrap();
-    let data_str: Option<String> = db
-        .query_row(
-            "SELECT data FROM providerConnections WHERE provider=?1 AND isActive=1 ORDER BY priority ASC LIMIT 1",
-            [provider],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
+async fn get_active_api_key(state: &AppState, provider: &str) -> Option<String> {
+    let data_str: Option<String> = sqlx::query_scalar(
+        "SELECT data FROM providerConnections WHERE provider = $1 AND isActive = 1 ORDER BY priority ASC LIMIT 1",
+    )
+    .bind(provider)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
     data_str
         .and_then(|s| crate::crypto::parse_data(&s))
         .and_then(|v| v["apiKey"].as_str().map(str::to_owned))
@@ -182,7 +179,7 @@ async fn tts_voices(
             };
             let res = match s
                 .executor
-                .0
+                .client
                 .get("https://api.elevenlabs.io/v1/voices")
                 .header("xi-api-key", key)
                 .send()
@@ -232,7 +229,7 @@ async fn tts_voices(
         }
         "edge-tts" => {
             let url = "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-            let res = match s.executor.0.get(url).send().await {
+            let res = match s.executor.client.get(url).send().await {
                 Ok(r) => r,
                 Err(e) => return err(StatusCode::BAD_GATEWAY, &e.to_string()),
             };
@@ -295,13 +292,13 @@ async fn deepgram_voices(
     State(s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(api_key) = get_active_api_key(&s, "deepgram") else {
+    let Some(api_key) = get_active_api_key(&s, "deepgram").await else {
         return err(StatusCode::BAD_REQUEST, "No Deepgram connection found");
     };
     let lang_filter = params.get("lang").map(String::as_str);
     let res = match s
         .executor
-        .0
+        .client
         .get("https://api.deepgram.com/v1/models")
         .header("Authorization", format!("Token {api_key}"))
         .send()
@@ -377,13 +374,13 @@ async fn elevenlabs_voices(
     State(s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(api_key) = get_active_api_key(&s, "elevenlabs") else {
+    let Some(api_key) = get_active_api_key(&s, "elevenlabs").await else {
         return err(StatusCode::BAD_REQUEST, "No ElevenLabs connection found");
     };
     let lang_filter = params.get("lang").map(String::as_str);
     let res = match s
         .executor
-        .0
+        .client
         .get("https://api.elevenlabs.io/v1/voices")
         .header("xi-api-key", api_key)
         .send()
@@ -437,13 +434,13 @@ async fn inworld_voices(
     State(s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(api_key) = get_active_api_key(&s, "inworld") else {
+    let Some(api_key) = get_active_api_key(&s, "inworld").await else {
         return err(StatusCode::BAD_REQUEST, "No Inworld connection found");
     };
     let lang_filter = params.get("lang").map(String::as_str);
     let res = match s
         .executor
-        .0
+        .client
         .get("https://api.inworld.ai/tts/v1/voices")
         .header("Authorization", format!("Basic {api_key}"))
         .send()
@@ -506,7 +503,7 @@ async fn minimax_voices(
         .unwrap_or("all");
     let lang_filter = params.get("lang").map(String::as_str);
 
-    let Some(api_key) = get_active_api_key(&s, provider) else {
+    let Some(api_key) = get_active_api_key(&s, provider).await else {
         return err(
             StatusCode::BAD_REQUEST,
             &format!("No {provider} connection found"),
@@ -519,7 +516,7 @@ async fn minimax_voices(
     };
     let res = match s
         .executor
-        .0
+        .client
         .post(endpoint)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", "application/json")
@@ -612,20 +609,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn tts_voices_rejects_unknown_and_lists_local_device() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()
@@ -659,7 +658,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_tts_voices_return_400_without_connection() {
-        let app = test_app();
+        let app = test_app().await;
         for path in [
             "/api/media-providers/tts/deepgram/voices",
             "/api/media-providers/tts/elevenlabs/voices",

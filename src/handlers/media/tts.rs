@@ -555,17 +555,18 @@ pub async fn audio_speech(State(state): State<AppState>, request_headers: Header
                 .await
                 {
                     Ok(audio) => {
+                        let key_id = crate::server::api_key_id(state, request_headers).await;
                         crate::services::modality_usage::record_modality_usage(
                             state,
                             provider,
                             model,
                             creds.as_ref().map(|c| c.connection_id.as_str()),
-                            crate::server::api_key_id(state, request_headers).as_deref(),
+                            key_id.as_deref(),
                             "/v1/audio/speech",
                             crate::services::modality_usage::estimate_tokens_from_text(input),
                             0,
                             "estimated",
-                        );
+                        ).await;
                         if response_format == "json" {
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.bytes);
                             return AttemptOutcome::Success(

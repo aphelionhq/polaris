@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 
 pub const PROBE_TTL_MS: i64 = 60_000;
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -19,19 +19,17 @@ fn now_ms() -> i64 {
 }
 
 /// Remove all stored `modelLock_*` deadlines and restore `testStatus = "active"` on a connection.
-pub fn clear_connection_model_locks(db: &Connection, connection_id: &str) -> rusqlite::Result<bool> {
-    let raw: String = match db.query_row(
-        "SELECT data FROM providerConnections WHERE id=?1",
-        [connection_id],
-        |r| r.get(0),
-    ) {
-        Ok(r) => r,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
-        Err(e) => return Err(e),
+pub async fn clear_connection_model_locks(pool: &PgPool, connection_id: &str) -> sqlx::Result<bool> {
+    let Some(raw) = sqlx::query_scalar::<_, String>(
+        "SELECT data FROM providerConnections WHERE id = $1",
+    )
+    .bind(connection_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(false);
     };
-    let mut data: Value = serde_json::from_str(&raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
+    let mut data: Value = serde_json::from_str(&raw).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     if let Some(obj) = data.as_object_mut() {
         obj.retain(|k, _| !k.starts_with("modelLock_"));
         obj.insert("testStatus".into(), json!("active"));
@@ -42,10 +40,13 @@ pub fn clear_connection_model_locks(db: &Connection, connection_id: &str) -> rus
     }
     let mut stored = data;
     crate::crypto::encrypt_fields(&mut stored);
-    let updated = db.execute(
-        "UPDATE providerConnections SET data=?1 WHERE id=?2 AND data=?3",
-        rusqlite::params![stored.to_string(), connection_id, raw],
-    )?;
+    let updated = sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2 AND data = $3")
+        .bind(stored.to_string())
+        .bind(connection_id)
+        .bind(raw)
+        .execute(pool)
+        .await?
+        .rows_affected();
     Ok(updated == 1)
 }
 
@@ -60,7 +61,7 @@ fn claim_probe_slot(map: &mut HashMap<String, i64>, id: &str, now: i64) -> bool 
     true
 }
 
-fn is_codex_429_model_locked(db: &Connection, data: &Value, model: &str) -> bool {
+fn is_codex_429_model_locked(data: &Value, model: &str) -> bool {
     let is_429 = data.get("errorCode").and_then(Value::as_u64) == Some(429);
     if !is_429 {
         return false;
@@ -69,14 +70,7 @@ fn is_codex_429_model_locked(db: &Connection, data: &Value, model: &str) -> bool
     keys.iter().any(|k| {
         data.get(k)
             .and_then(Value::as_str)
-            .is_some_and(|expiry| {
-                db.query_row("SELECT julianday(?1) > julianday('now')", [expiry], |r| {
-                    r.get::<_, Option<bool>>(0)
-                })
-                .ok()
-                .flatten()
-                    == Some(true)
-            })
+            .is_some_and(crate::db::is_future)
     })
 }
 
@@ -92,13 +86,12 @@ async fn probe_connection_url(
     };
     if data["refreshToken"].is_string()
         && (data["expiresAt"].is_string() || data["tokenExpiresAt"].is_string())
-        && let Ok(path) = crate::db::data_file()
     {
         let conn = crate::oauth::Connection {
             id: connection_id.to_owned(),
             provider: "codex".to_owned(),
             data: data.clone(),
-            db_path: path,
+            db: state.db.clone(),
         };
         if let Ok(refreshed) = crate::oauth::refresh_if_needed(conn).await {
             data = refreshed.data;
@@ -113,10 +106,7 @@ async fn probe_connection_url(
     if usage.get("limitReached") != Some(&Value::Bool(false)) {
         return false;
     }
-    let Ok(db) = state.db.lock() else {
-        return false;
-    };
-    match clear_connection_model_locks(&db, connection_id) {
+    match clear_connection_model_locks(&state.db, connection_id).await {
         Ok(true) => {
             tracing::info!(
                 "codex | upstream usage reset detected, cleared locks for {}",
@@ -138,25 +128,20 @@ pub async fn recover_codex_rate_limit_locks(
     if provider != "codex" {
         return false;
     }
-    let locked: Vec<(String, String)> = {
-        let Ok(db) = state.db.lock() else {
-            return false;
-        };
-        let Ok(mut st) = db.prepare(
-            "SELECT id, data FROM providerConnections WHERE provider='codex' AND isActive=1 ORDER BY priority ASC",
-        ) else {
-            return false;
-        };
-        let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
-            return false;
-        };
-        rows.flatten()
-            .filter(|(_, raw)| {
-                crate::crypto::parse_data(raw)
-                    .is_some_and(|d| is_codex_429_model_locked(&db, &d, model))
-            })
-            .collect()
+    let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, data FROM providerConnections WHERE provider = 'codex' AND isActive = 1 ORDER BY priority ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    else {
+        return false;
     };
+    let locked: Vec<(String, String)> = rows
+        .into_iter()
+        .filter(|(_, raw)| {
+            crate::crypto::parse_data(raw).is_some_and(|d| is_codex_429_model_locked(&d, model))
+        })
+        .collect();
     if locked.is_empty() {
         return false;
     }
@@ -186,10 +171,9 @@ pub async fn recover_codex_rate_limit_locks(
 mod tests {
     use super::*;
 
-    #[test]
-    fn clear_connection_model_locks_removes_all_locks_and_activates() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+    #[tokio::test]
+    async fn clear_connection_model_locks_removes_all_locks_and_activates() {
+        let pool = crate::db::test_pool().await;
         let raw = json!({
             "accessToken": "tok-keep",
             "testStatus": "unavailable",
@@ -200,16 +184,22 @@ mod tests {
             "modelLock___all": "2099-01-01T00:00:00Z"
         })
         .to_string();
-        db.execute(
-            "INSERT INTO providerConnections (id, provider, authType, name, isActive, createdAt, updatedAt, data, priority) VALUES (?1, 'codex', 'oauth', 'c1', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?2, 1)",
-            rusqlite::params!["conn-clear-1", raw],
+        sqlx::query(
+            "INSERT INTO providerConnections (id, provider, authType, name, isActive, createdAt, updatedAt, data, priority) VALUES ($1, 'codex', 'oauth', 'c1', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', $2, 1)",
         )
+        .bind("conn-clear-1")
+        .bind(&raw)
+        .execute(&pool)
+        .await
         .unwrap();
 
-        assert!(clear_connection_model_locks(&db, "conn-clear-1").unwrap());
-        let after: String = db
-            .query_row("SELECT data FROM providerConnections WHERE id='conn-clear-1'", [], |r| r.get(0))
-            .unwrap();
+        assert!(clear_connection_model_locks(&pool, "conn-clear-1").await.unwrap());
+        let after: String = sqlx::query_scalar(
+            "SELECT data FROM providerConnections WHERE id = 'conn-clear-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let parsed: Value = serde_json::from_str(&after).unwrap();
         assert_eq!(parsed["testStatus"], "active");
         assert_eq!(parsed["accessToken"], "tok-keep");

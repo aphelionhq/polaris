@@ -26,19 +26,17 @@ pub fn router() -> Router<AppState> {
         .route("/api/tunnel/tailscale-install", post(tailscale_install))
 }
 
-fn load_kv_json(s: &AppState, key: &str) -> Value {
-    let db = s.db.lock().unwrap();
-    crate::db::kv_get(&db, KV_SCOPE, key)
+async fn load_kv_json(s: &AppState, key: &str) -> Value {
+    crate::db::kv_get(&s.db, KV_SCOPE, key)
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or_else(|| json!({}))
 }
 
-fn save_kv_json(s: &AppState, key: &str, val: &Value) {
-    if let Ok(db) = s.db.lock() {
-        let _ = crate::db::kv_set(&db, KV_SCOPE, key, &val.to_string());
-    }
+async fn save_kv_json(s: &AppState, key: &str, val: &Value) {
+    let _ = crate::db::kv_set(&s.db, KV_SCOPE, key, &val.to_string()).await;
 }
 
 async fn enable(State(s): State<AppState>) -> Response {
@@ -58,7 +56,7 @@ async fn enable(State(s): State<AppState>) -> Response {
         .await
     {
         Ok(rec) => {
-            save_kv_json(&s, "cloudflare", &json!({ "enabled": true, "pid": rec.pid }));
+            save_kv_json(&s, "cloudflare", &json!({ "enabled": true, "pid": rec.pid })).await;
             Json(json!({
                 "success": true,
                 "enabled": true,
@@ -87,7 +85,7 @@ async fn disable(State(s): State<AppState>) -> Response {
         .ok()
         .flatten()
         .is_some();
-    save_kv_json(&s, "cloudflare", &json!({ "enabled": false }));
+    save_kv_json(&s, "cloudflare", &json!({ "enabled": false })).await;
     Json(json!({ "success": true, "enabled": false, "stopped": stopped })).into_response()
 }
 
@@ -118,7 +116,7 @@ async fn tailscale_enable(State(s): State<AppState>) -> Response {
     );
     match ProcessSupervisor::run_once(cmd, None, None, Duration::from_secs(15)).await {
         Ok(o) if o.status.success() => {
-            save_kv_json(&s, "tailscale", &json!({ "enabled": true, "running": true }));
+            save_kv_json(&s, "tailscale", &json!({ "enabled": true, "running": true })).await;
             Json(json!({ "success": true, "running": true })).into_response()
         }
         Ok(o) => {
@@ -149,7 +147,7 @@ async fn tailscale_disable(State(s): State<AppState>) -> Response {
     );
     match ProcessSupervisor::run_once(cmd, None, None, Duration::from_secs(15)).await {
         Ok(o) if o.status.success() => {
-            save_kv_json(&s, "tailscale", &json!({ "enabled": false, "running": false }));
+            save_kv_json(&s, "tailscale", &json!({ "enabled": false, "running": false })).await;
             Json(json!({ "success": true, "running": false })).into_response()
         }
         Ok(o) => {
@@ -242,8 +240,8 @@ async fn status(State(s): State<AppState>) -> Response {
     let rec = process_supervisor::global()
         .status(&s.db, TUNNEL_PROCESS_ID)
         .await;
-    let cf = load_kv_json(&s, "cloudflare");
-    let ts = load_kv_json(&s, "tailscale");
+    let cf = load_kv_json(&s, "cloudflare").await;
+    let ts = load_kv_json(&s, "tailscale").await;
     let running = rec.status == "running";
     let enabled = cf["enabled"].as_bool().unwrap_or(false) || running;
     Json(json!({
@@ -263,20 +261,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::to_bytes;
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn tunnel_routes_work_without_501() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()

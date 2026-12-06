@@ -5,8 +5,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -82,7 +82,7 @@ fn is_valid_id_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn insert_deployed_pool(
+async fn insert_deployed_pool(
     s: &AppState,
     name: &str,
     deploy_url: &str,
@@ -97,18 +97,22 @@ fn insert_deployed_pool(
         "strictProxy": false,
         "type": pool_type,
     });
-    let db = s.db.lock().unwrap();
-    if let Err(e) = db.execute(
-        "INSERT INTO proxyPools (id, isActive, testStatus, data, createdAt, updatedAt) VALUES (?1, 1, NULL, ?2, ?3, ?3)",
-        rusqlite::params![id, data.to_string(), now],
-    ) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO proxyPools (id, isActive, testStatus, data, createdAt, updatedAt) VALUES ($1, 1, NULL, $2, $3, $3)",
+    )
+    .bind(&id)
+    .bind(data.to_string())
+    .bind(&now)
+    .execute(&s.db)
+    .await
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response();
     }
-    let pool = load_pool_by_id(&db, &id).unwrap_or(data);
+    let pool = load_pool_by_id(&s.db, &id).await.unwrap_or(data);
     (
         StatusCode::CREATED,
         Json(json!({ "proxyPool": pool, "deployUrl": deploy_url })),
@@ -186,7 +190,7 @@ async fn cloudflare_deploy(
 
     let upload_res = match s
         .executor
-        .0
+        .client
         .put(&worker_url)
         .bearer_auth(api_token)
         .header(
@@ -217,7 +221,7 @@ async fn cloudflare_deploy(
     }
 
     let _ = json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::POST,
         &format!("{worker_url}/subdomain"),
         api_token,
@@ -228,7 +232,7 @@ async fn cloudflare_deploy(
 
     let sub_res = s
         .executor
-        .0
+        .client
         .get(format!(
             "https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/subdomain"
         ))
@@ -253,7 +257,7 @@ async fn cloudflare_deploy(
         )
             .into_response();
     };
-    insert_deployed_pool(&s, &project_name, &deploy_url, "cloudflare")
+    insert_deployed_pool(&s, &project_name, &deploy_url, "cloudflare").await
 }
 
 const DENO_RELAY_CODE: &str = r#"Deno.serve(async (request) => {
@@ -308,7 +312,7 @@ async fn deno_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> Re
     let deno_api = "https://api.deno.com/v2";
 
     let create_res = match json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::POST,
         &format!("{deno_api}/apps"),
         deno_token,
@@ -360,7 +364,7 @@ async fn deno_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> Re
     };
 
     let deploy_res = match json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::POST,
         &format!("{deno_api}/apps/{app_id}/deploy"),
         deno_token,
@@ -391,7 +395,7 @@ async fn deno_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> Re
         let text = deploy_res.text().await.unwrap_or_default();
         let _ = s
             .executor
-            .0
+            .client
             .delete(format!("{deno_api}/apps/{app_id}"))
             .bearer_auth(deno_token)
             .send()
@@ -414,7 +418,7 @@ async fn deno_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> Re
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let Ok(r) = s
                 .executor
-                .0
+                .client
                 .get(format!("{deno_api}/revisions/{rev_id}"))
                 .bearer_auth(deno_token)
                 .send()
@@ -439,7 +443,7 @@ async fn deno_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> Re
 
     let clean_org = org_domain.trim_end_matches(".deno.net");
     let deploy_url = format!("https://{project_name}.{clean_org}.deno.net");
-    insert_deployed_pool(&s, &project_name, &deploy_url, "deno")
+    insert_deployed_pool(&s, &project_name, &deploy_url, "deno").await
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -575,7 +579,7 @@ async fn netlify_deploy(State(s): State<AppState>, body: Option<Json<Value>>) ->
     let api = "https://api.netlify.com/api/v1";
 
     let site_res = match json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::POST,
         &format!("{api}/sites"),
         token,
@@ -624,7 +628,7 @@ async fn netlify_deploy(State(s): State<AppState>, body: Option<Json<Value>>) ->
     let sha256 = hex_lower(ring::digest::digest(&ring::digest::SHA256, &zip).as_ref());
 
     let deploy_res = match json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::POST,
         &format!("{api}/sites/{site_id}/deploys"),
         token,
@@ -674,7 +678,7 @@ async fn netlify_deploy(State(s): State<AppState>, body: Option<Json<Value>>) ->
     if req_files.contains(sha1.as_str())
         && let Ok(r) = s
             .executor
-            .0
+            .client
             .put(format!("{api}/deploys/{deploy_id}/files/index.html"))
             .bearer_auth(token)
             .header("content-type", "application/octet-stream")
@@ -700,7 +704,7 @@ async fn netlify_deploy(State(s): State<AppState>, body: Option<Json<Value>>) ->
     if req_fns.contains(sha256.as_str())
         && let Ok(r) = s
             .executor
-            .0
+            .client
             .put(format!(
                 "{api}/deploys/{deploy_id}/functions/relay?runtime=js"
             ))
@@ -722,7 +726,7 @@ async fn netlify_deploy(State(s): State<AppState>, body: Option<Json<Value>>) ->
     for _ in 0..30 {
         let Ok(r) = s
             .executor
-            .0
+            .client
             .get(format!("{api}/deploys/{deploy_id}"))
             .bearer_auth(token)
             .send()
@@ -745,7 +749,7 @@ async fn netlify_deploy(State(s): State<AppState>, body: Option<Json<Value>>) ->
     }
 
     let relay_url = format!("{}/.netlify/functions/relay", site_url.trim_end_matches('/'));
-    insert_deployed_pool(&s, &site_name, &relay_url, "netlify")
+    insert_deployed_pool(&s, &site_name, &relay_url, "netlify").await
 }
 
 const VERCEL_RELAY_FUNCTION_CODE: &str = r#"export const config = { runtime: "edge" };
@@ -787,7 +791,7 @@ async fn vercel_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> 
     let api = "https://api.vercel.com";
 
     let deploy_res = match json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::POST,
         &format!("{api}/v13/deployments"),
         token,
@@ -829,7 +833,7 @@ async fn vercel_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> 
     let project_id = deployment["projectId"].as_str().unwrap_or(&project_name);
 
     let _ = json_req(
-        &s.executor.0,
+        &s.executor.client,
         reqwest::Method::PATCH,
         &format!("{api}/v9/projects/{project_id}"),
         token,
@@ -843,7 +847,7 @@ async fn vercel_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> 
         for _ in 0..40 {
             let Ok(r) = s
                 .executor
-                .0
+                .client
                 .get(format!("{api}/v13/deployments/{dep_id}"))
                 .bearer_auth(token)
                 .send()
@@ -883,7 +887,7 @@ async fn vercel_deploy(State(s): State<AppState>, body: Option<Json<Value>>) -> 
     } else {
         format!("https://{u}")
     };
-    insert_deployed_pool(&s, &project_name, &deploy_url, "vercel")
+    insert_deployed_pool(&s, &project_name, &deploy_url, "vercel").await
 }
 
 fn now_iso() -> String {
@@ -924,60 +928,43 @@ fn row_to_pool(
     Value::Object(obj)
 }
 
-fn load_all_pools(db: &rusqlite::Connection) -> Vec<Value> {
-    let Ok(mut stmt) = db.prepare(
+async fn load_all_pools(db: &PgPool) -> Vec<Value> {
+    let Ok(rows) = sqlx::query_as::<_, (String, i64, Option<String>, String, String, String)>(
         "SELECT id, isActive, testStatus, data, createdAt, updatedAt FROM proxyPools ORDER BY createdAt DESC",
-    ) else {
+    )
+    .fetch_all(db)
+    .await
+    else {
         return vec![];
     };
-    stmt.query_map([], |r| {
-        Ok(row_to_pool(
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-        ))
-    })
-    .ok()
-    .into_iter()
-    .flatten()
-    .filter_map(Result::ok)
-    .collect()
+    rows.into_iter()
+        .map(|(id, is_active, test_status, data, created_at, updated_at)| {
+            row_to_pool(id, is_active, test_status, data, created_at, updated_at)
+        })
+        .collect()
 }
 
-fn load_pool_by_id(db: &rusqlite::Connection, id: &str) -> Option<Value> {
-    db.query_row(
-        "SELECT id, isActive, testStatus, data, createdAt, updatedAt FROM proxyPools WHERE id=?1",
-        [id],
-        |r| {
-            Ok(row_to_pool(
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        },
+async fn load_pool_by_id(db: &PgPool, id: &str) -> Option<Value> {
+    let row = sqlx::query_as::<_, (String, i64, Option<String>, String, String, String)>(
+        "SELECT id, isActive, testStatus, data, createdAt, updatedAt FROM proxyPools WHERE id = $1",
     )
-    .optional()
+    .bind(id)
+    .fetch_optional(db)
+    .await
     .ok()
-    .flatten()
+    .flatten()?;
+    Some(row_to_pool(row.0, row.1, row.2, row.3, row.4, row.5))
 }
 
-fn usage_map(db: &rusqlite::Connection) -> HashMap<String, usize> {
+async fn usage_map(db: &PgPool) -> HashMap<String, usize> {
     let mut map = HashMap::new();
-    let Ok(mut stmt) = db.prepare("SELECT data FROM providerConnections") else {
+    let Ok(rows) = sqlx::query_scalar::<_, String>("SELECT data FROM providerConnections")
+        .fetch_all(db)
+        .await
+    else {
         return map;
     };
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .ok()
-        .into_iter()
-        .flatten();
-    for raw in rows.flatten() {
+    for raw in rows {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(pp_id) = v["providerSpecificData"]["proxyPoolId"].as_str() {
                 if !pp_id.is_empty() {
@@ -1016,8 +1003,8 @@ async fn list_pools(
         .filter(|n| matches!(n, 10 | 20 | 50))
         .unwrap_or(50);
 
-    let db = s.db.lock().unwrap();
-    let mut pools: Vec<Value> = load_all_pools(&db)
+    let mut pools: Vec<Value> = load_all_pools(&s.db)
+        .await
         .into_iter()
         .filter(|p| {
             if let Some(active) = is_active_filter {
@@ -1045,7 +1032,7 @@ async fn list_pools(
     }
 
     let umap = if include_usage {
-        Some(usage_map(&db))
+        Some(usage_map(&s.db).await)
     } else {
         None
     };
@@ -1132,24 +1119,28 @@ async fn create_pool(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
         "strictProxy": strict_proxy,
         "type": pool_type,
     });
-    let db = s.db.lock().unwrap();
-    if let Err(e) = db.execute(
-        "INSERT INTO proxyPools (id, isActive, testStatus, data, createdAt, updatedAt) VALUES (?1, ?2, NULL, ?3, ?4, ?4)",
-        rusqlite::params![id, if is_active { 1 } else { 0 }, data.to_string(), now],
-    ) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO proxyPools (id, isActive, testStatus, data, createdAt, updatedAt) VALUES ($1, $2, NULL, $3, $4, $4)",
+    )
+    .bind(&id)
+    .bind(if is_active { 1i64 } else { 0i64 })
+    .bind(data.to_string())
+    .bind(&now)
+    .execute(&s.db)
+    .await
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response();
     }
-    let pool = load_pool_by_id(&db, &id).unwrap_or(data);
+    let pool = load_pool_by_id(&s.db, &id).await.unwrap_or(data);
     (StatusCode::CREATED, Json(json!({ "proxyPool": pool }))).into_response()
 }
 
 async fn get_pool(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let db = s.db.lock().unwrap();
-    match load_pool_by_id(&db, &id) {
+    match load_pool_by_id(&s.db, &id).await {
         Some(pool) => Json(json!({ "proxyPool": pool })).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -1164,8 +1155,7 @@ async fn update_pool(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let db = s.db.lock().unwrap();
-    let Some(mut existing) = load_pool_by_id(&db, &id) else {
+    let Some(mut existing) = load_pool_by_id(&s.db, &id).await else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Proxy pool not found" })),
@@ -1223,29 +1213,26 @@ async fn update_pool(
         data_obj.remove(k);
     }
 
-    let _ = db.execute(
-        "UPDATE proxyPools SET isActive=?1, data=?2, updatedAt=?3 WHERE id=?4",
-        rusqlite::params![
-            if is_active { 1 } else { 0 },
-            Value::Object(data_obj).to_string(),
-            now,
-            id
-        ],
-    );
-    let updated = load_pool_by_id(&db, &id).unwrap_or(existing);
+    let _ = sqlx::query("UPDATE proxyPools SET isActive = $1, data = $2, updatedAt = $3 WHERE id = $4")
+        .bind(if is_active { 1i64 } else { 0i64 })
+        .bind(Value::Object(data_obj).to_string())
+        .bind(&now)
+        .bind(&id)
+        .execute(&s.db)
+        .await;
+    let updated = load_pool_by_id(&s.db, &id).await.unwrap_or(existing);
     Json(json!({ "proxyPool": updated })).into_response()
 }
 
 async fn delete_pool(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let db = s.db.lock().unwrap();
-    if load_pool_by_id(&db, &id).is_none() {
+    if load_pool_by_id(&s.db, &id).await.is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Proxy pool not found" })),
         )
             .into_response();
     }
-    let bound = usage_map(&db).get(&id).copied().unwrap_or(0);
+    let bound = usage_map(&s.db).await.get(&id).copied().unwrap_or(0);
     if bound > 0 {
         return (
             StatusCode::CONFLICT,
@@ -1256,7 +1243,10 @@ async fn delete_pool(State(s): State<AppState>, Path(id): Path<String>) -> Respo
         )
             .into_response();
     }
-    let _ = db.execute("DELETE FROM proxyPools WHERE id=?1", [&id]);
+    let _ = sqlx::query("DELETE FROM proxyPools WHERE id = $1")
+        .bind(&id)
+        .execute(&s.db)
+        .await;
     Json(json!({ "success": true })).into_response()
 }
 
@@ -1283,10 +1273,7 @@ async fn probe_url(client: &reqwest::Client, url: &str) -> (bool, u16, Option<St
 }
 
 async fn test_pool(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let pool = {
-        let db = s.db.lock().unwrap();
-        load_pool_by_id(&db, &id)
-    };
+    let pool = load_pool_by_id(&s.db, &id).await;
     let Some(mut pool) = pool else {
         return (
             StatusCode::NOT_FOUND,
@@ -1295,27 +1282,27 @@ async fn test_pool(State(s): State<AppState>, Path(id): Path<String>) -> Respons
             .into_response();
     };
     let proxy_url = pool["proxyUrl"].as_str().unwrap_or("").to_owned();
-    let (ok, status_code, error_msg, elapsed_ms) = probe_url(&s.executor.0, &proxy_url).await;
+    let (ok, status_code, error_msg, elapsed_ms) = probe_url(&s.executor.client, &proxy_url).await;
     let now = now_iso();
 
-    {
-        let db = s.db.lock().unwrap();
-        if let Some(obj) = pool.as_object_mut() {
-            obj.insert("lastTestedAt".into(), Value::String(now.clone()));
-            obj.insert(
-                "lastError".into(),
-                error_msg.clone().map(Value::String).unwrap_or(Value::Null),
-            );
-            for k in ["id", "isActive", "testStatus", "createdAt", "updatedAt"] {
-                obj.remove(k);
-            }
-        }
-        let test_status = if ok { "active" } else { "error" };
-        let _ = db.execute(
-            "UPDATE proxyPools SET testStatus=?1, data=?2, updatedAt=?3 WHERE id=?4",
-            rusqlite::params![test_status, pool.to_string(), now, id],
+    if let Some(obj) = pool.as_object_mut() {
+        obj.insert("lastTestedAt".into(), Value::String(now.clone()));
+        obj.insert(
+            "lastError".into(),
+            error_msg.clone().map(Value::String).unwrap_or(Value::Null),
         );
+        for k in ["id", "isActive", "testStatus", "createdAt", "updatedAt"] {
+            obj.remove(k);
+        }
     }
+    let test_status = if ok { "active" } else { "error" };
+    let _ = sqlx::query("UPDATE proxyPools SET testStatus = $1, data = $2, updatedAt = $3 WHERE id = $4")
+        .bind(test_status)
+        .bind(pool.to_string())
+        .bind(&now)
+        .bind(&id)
+        .execute(&s.db)
+        .await;
 
     Json(json!({
         "ok": ok,
@@ -1329,8 +1316,8 @@ async fn test_pool(State(s): State<AppState>, Path(id): Path<String>) -> Respons
 }
 
 async fn test_all_status(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let state = crate::db::kv_get(&db, "proxy_pools", "test_all_state")
+    let state = crate::db::kv_get(&s.db, "proxy_pools", "test_all_state")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -1356,17 +1343,15 @@ async fn test_all_run(State(s): State<AppState>, body: Option<Json<Value>>) -> R
         })
         .filter(|set: &HashSet<String>| !set.is_empty());
 
-    let pools: Vec<Value> = {
-        let db = s.db.lock().unwrap();
-        load_all_pools(&db)
-            .into_iter()
-            .filter(|p| {
-                ids_filter
-                    .as_ref()
-                    .is_none_or(|set| p["id"].as_str().is_some_and(|id| set.contains(id)))
-            })
-            .collect()
-    };
+    let pools: Vec<Value> = load_all_pools(&s.db)
+        .await
+        .into_iter()
+        .filter(|p| {
+            ids_filter
+                .as_ref()
+                .is_none_or(|set| p["id"].as_str().is_some_and(|id| set.contains(id)))
+        })
+        .collect();
 
     let total = pools.len();
     let mut passed = 0usize;
@@ -1374,7 +1359,7 @@ async fn test_all_run(State(s): State<AppState>, body: Option<Json<Value>>) -> R
     for mut p in pools {
         let id = p["id"].as_str().unwrap_or("").to_owned();
         let url = p["proxyUrl"].as_str().unwrap_or("").to_owned();
-        let (ok, _, err, _) = probe_url(&s.executor.0, &url).await;
+        let (ok, _, err, _) = probe_url(&s.executor.client, &url).await;
         if ok {
             passed += 1;
         } else {
@@ -1388,11 +1373,13 @@ async fn test_all_run(State(s): State<AppState>, body: Option<Json<Value>>) -> R
                 obj.remove(k);
             }
         }
-        let db = s.db.lock().unwrap();
-        let _ = db.execute(
-            "UPDATE proxyPools SET testStatus=?1, data=?2, updatedAt=?3 WHERE id=?4",
-            rusqlite::params![if ok { "active" } else { "error" }, p.to_string(), now, id],
-        );
+        let _ = sqlx::query("UPDATE proxyPools SET testStatus = $1, data = $2, updatedAt = $3 WHERE id = $4")
+            .bind(if ok { "active" } else { "error" })
+            .bind(p.to_string())
+            .bind(&now)
+            .bind(&id)
+            .execute(&s.db)
+            .await;
     }
 
     let state = json!({
@@ -1402,14 +1389,13 @@ async fn test_all_run(State(s): State<AppState>, body: Option<Json<Value>>) -> R
         "passed": passed,
         "failed": failed,
     });
-    let db = s.db.lock().unwrap();
-    let _ = crate::db::kv_set(&db, "proxy_pools", "test_all_state", &state.to_string());
+    let _ = crate::db::kv_set(&s.db, "proxy_pools", "test_all_state", &state.to_string()).await;
     Json(state).into_response()
 }
 
 async fn delete_failed(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let failed: Vec<String> = load_all_pools(&db)
+    let failed: Vec<String> = load_all_pools(&s.db)
+        .await
         .into_iter()
         .filter(|p| p["testStatus"].as_str() == Some("error"))
         .filter_map(|p| p["id"].as_str().map(str::to_owned))
@@ -1417,14 +1403,16 @@ async fn delete_failed(State(s): State<AppState>) -> Response {
     if failed.is_empty() {
         return Json(json!({ "deleted": 0, "skippedBound": 0 })).into_response();
     }
-    let umap = usage_map(&db);
+    let umap = usage_map(&s.db).await;
     let mut deleted = 0usize;
     let mut skipped_bound = 0usize;
     for id in failed {
         if umap.get(&id).copied().unwrap_or(0) > 0 {
             skipped_bound += 1;
-        } else if db
-            .execute("DELETE FROM proxyPools WHERE id=?1", [&id])
+        } else if sqlx::query("DELETE FROM proxyPools WHERE id = $1")
+            .bind(&id)
+            .execute(&s.db)
+            .await
             .is_ok()
         {
             deleted += 1;
@@ -1439,20 +1427,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn proxy_pools_crud_and_deploys_work() {
-        let app = test_app();
+        let app = test_app().await;
 
         // Create
         let r = app

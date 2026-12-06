@@ -12,8 +12,8 @@ use base64::{
     engine::general_purpose::URL_SAFE_NO_PAD,
 };
 use ring::rand::SecureRandom;
-use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
+use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
@@ -56,19 +56,28 @@ fn err(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn safe_settings_map(conn: &Connection) -> Value {
-    let mut map = crate::db::settings_get(conn)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+async fn safe_settings_map_conn(conn: &mut PgConnection) -> Value {
+    let raw_settings: Option<String> =
+        sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await
+            .ok()
+            .flatten();
+    let mut map: Map<String, Value> = raw_settings
+        .and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok())
         .unwrap_or_default();
+    let kv_pw: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM kv WHERE scope = 'settings' AND key = 'password'",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten();
     let has_pw = map
         .get("password")
         .and_then(Value::as_str)
         .is_some_and(|p| !p.is_empty())
-        || crate::db::kv_get(conn, "settings", "password")
-            .ok()
-            .flatten()
-            .is_some_and(|p| !p.is_empty());
+        || kv_pw.is_some_and(|p| !p.is_empty());
     map.remove("password");
     map.entry("requireLogin".to_string())
         .or_insert(Value::Bool(true));
@@ -76,21 +85,23 @@ fn safe_settings_map(conn: &Connection) -> Value {
     Value::Object(map)
 }
 
-async fn get_settings(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
+async fn safe_settings_map(db: &PgPool) -> Value {
+    let Ok(mut conn) = db.acquire().await else {
+        return json!({ "requireLogin": true, "hasPassword": false });
     };
-    Json(safe_settings_map(&db)).into_response()
+    safe_settings_map_conn(&mut conn).await
+}
+
+async fn get_settings(State(s): State<AppState>) -> Response {
+    Json(safe_settings_map(&s.db).await).into_response()
 }
 
 async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
     let Some(patch) = body.as_object() else {
         return err(StatusCode::BAD_REQUEST, "Invalid settings object");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let mut map = crate::db::settings_get_raw(&db)
+    let mut map = crate::db::settings_get_raw(&s.db)
+        .await
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
@@ -101,7 +112,7 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
                 return err(StatusCode::BAD_REQUEST, "Password cannot be empty");
             };
             if let Some(cur) = patch.get("currentPassword").and_then(Value::as_str) {
-                if !dashboard::verify_password(&db, cur) {
+                if !dashboard::verify_password(&s.db, cur).await {
                     return err(StatusCode::UNAUTHORIZED, "Current password is incorrect");
                 }
             }
@@ -111,7 +122,7 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
                     "Failed to hash password",
                 );
             };
-            let _ = crate::db::kv_set(&db, "settings", "password", &hash);
+            let _ = crate::db::kv_set(&s.db, "settings", "password", &hash).await;
             map.insert("password".into(), Value::String(hash));
             continue;
         }
@@ -120,7 +131,9 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
         }
         if k == "password" {
             if v.is_null() {
-                let _ = db.execute("DELETE FROM kv WHERE scope = 'settings' AND key = 'password'", []);
+                let _ = sqlx::query("DELETE FROM kv WHERE scope = 'settings' AND key = 'password'")
+                    .execute(&s.db)
+                    .await;
                 map.remove("password");
             } else if let Some(pw) = v.as_str().filter(|p| !p.is_empty()) {
                 let Ok(hash) = bcrypt::hash(pw, 10) else {
@@ -129,7 +142,7 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
                         "Failed to hash password",
                     );
                 };
-                let _ = crate::db::kv_set(&db, "settings", "password", &hash);
+                let _ = crate::db::kv_set(&s.db, "settings", "password", &hash).await;
                 map.insert("password".into(), Value::String(hash));
             }
             continue;
@@ -150,24 +163,21 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
         }
         map.insert(k.clone(), v.clone());
     }
-    if crate::db::settings_put(&db, &Value::Object(map)).is_err() {
+    if crate::db::settings_put(&s.db, &Value::Object(map)).await.is_err() {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update settings");
     }
-    Json(safe_settings_map(&db)).into_response()
+    Json(safe_settings_map(&s.db).await).into_response()
 }
 
 async fn require_login(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return Json(json!({ "requireLogin": true })).into_response();
-    };
-    let req = safe_settings_map(&db)["requireLogin"]
+    let req = safe_settings_map(&s.db).await["requireLogin"]
         .as_bool()
         .unwrap_or(true);
     Json(json!({ "requireLogin": req })).into_response()
 }
 
-fn export_db_payload(
-    conn: &Connection,
+async fn export_db_payload(
+    conn: &mut PgConnection,
     sections: Option<&[String]>,
     providers: Option<&[String]>,
 ) -> Value {
@@ -180,32 +190,25 @@ fn export_db_payload(
 
     if want("providerConnections") {
         let mut arr = Vec::new();
-        if let Ok(mut st) =
-            conn.prepare("SELECT id, provider, name, data FROM providerConnections")
+        if let Ok(rows) = sqlx::query_as::<_, (String, String, Option<String>, String)>(
+            "SELECT id, provider, name, data FROM providerConnections",
+        )
+        .fetch_all(&mut *conn)
+        .await
         {
-            if let Ok(rows) = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            }) {
-                for (id, provider, name, raw) in rows.flatten() {
-                    if let Some(p_filter) = providers {
-                        if !p_filter.iter().any(|p| p == &provider) {
-                            continue;
-                        }
+            for (id, provider, name, raw) in rows {
+                if let Some(p_filter) = providers {
+                    if !p_filter.iter().any(|p| p == &provider) {
+                        continue;
                     }
-                    let mut obj = serde_json::from_str::<Map<String, Value>>(&raw)
-                        .unwrap_or_default();
-                    obj.entry("id".to_string()).or_insert(json!(id));
-                    obj.entry("provider".to_string()).or_insert(json!(provider));
-                    if let Some(n) = name {
-                        obj.entry("name".to_string()).or_insert(json!(n));
-                    }
-                    arr.push(Value::Object(obj));
                 }
+                let mut obj = serde_json::from_str::<Map<String, Value>>(&raw).unwrap_or_default();
+                obj.entry("id".to_string()).or_insert(json!(id));
+                obj.entry("provider".to_string()).or_insert(json!(provider));
+                if let Some(n) = name {
+                    obj.entry("name".to_string()).or_insert(json!(n));
+                }
+                arr.push(Value::Object(obj));
             }
         }
         out.insert("providerConnections".into(), Value::Array(arr));
@@ -213,25 +216,22 @@ fn export_db_payload(
 
     if want("providerNodes") {
         let mut arr = Vec::new();
-        if let Ok(mut st) = conn.prepare("SELECT id, type, name, data FROM providerNodes") {
-            if let Ok(rows) = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            }) {
-                for (id, typ, name, raw) in rows.flatten() {
-                    let mut obj = serde_json::from_str::<Map<String, Value>>(&raw)
-                        .unwrap_or_default();
-                    obj.entry("id".to_string()).or_insert(json!(id));
-                    obj.entry("type".to_string()).or_insert(json!(typ));
-                    if let Some(n) = name {
-                        obj.entry("name".to_string()).or_insert(json!(n));
-                    }
-                    arr.push(Value::Object(obj));
+        if let Ok(rows) = sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
+            "SELECT id, type, name, data FROM providerNodes",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        {
+            for (id, typ, name, raw) in rows {
+                let mut obj = serde_json::from_str::<Map<String, Value>>(&raw).unwrap_or_default();
+                obj.entry("id".to_string()).or_insert(json!(id));
+                if let Some(t) = typ {
+                    obj.entry("type".to_string()).or_insert(json!(t));
                 }
+                if let Some(n) = name {
+                    obj.entry("name".to_string()).or_insert(json!(n));
+                }
+                arr.push(Value::Object(obj));
             }
         }
         out.insert("providerNodes".into(), Value::Array(arr));
@@ -239,21 +239,20 @@ fn export_db_payload(
 
     if want("combos") {
         let mut arr = Vec::new();
-        if let Ok(mut st) = conn.prepare("SELECT id, name, data FROM combos") {
-            if let Ok(rows) = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            }) {
-                for (id, name, raw) in rows.flatten() {
-                    let mut obj = serde_json::from_str::<Map<String, Value>>(&raw)
-                        .unwrap_or_default();
-                    obj.entry("id".to_string()).or_insert(json!(id));
-                    obj.entry("name".to_string()).or_insert(json!(name));
-                    arr.push(Value::Object(obj));
-                }
+        if let Ok(rows) = sqlx::query_as::<_, (String, String, Option<String>, String)>(
+            "SELECT id, name, kind, models FROM combos",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        {
+            for (id, name, kind, models_raw) in rows {
+                let models = serde_json::from_str::<Value>(&models_raw).unwrap_or_else(|_| json!([]));
+                arr.push(json!({
+                    "id": id,
+                    "name": name,
+                    "kind": kind,
+                    "models": models,
+                }));
             }
         }
         out.insert("combos".into(), Value::Array(arr));
@@ -261,30 +260,44 @@ fn export_db_payload(
 
     if want("apiKeys") {
         let mut arr = Vec::new();
-        if let Ok(mut st) = conn.prepare(
+        if let Ok(rows) = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+            ),
+        >(
             "SELECT id, key, name, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow FROM apiKeys",
-        ) {
-            if let Ok(rows) = st.query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "key": r.get::<_, String>(1)?,
-                    "name": r.get::<_, Option<String>>(2)?,
-                    "machineId": r.get::<_, Option<String>>(3)?,
-                    "isActive": r.get::<_, Option<i64>>(4)?.unwrap_or(1) != 0,
-                    "createdAt": r.get::<_, Option<String>>(5)?,
-                    "expiresAt": r.get::<_, Option<String>>(6)?,
-                    "accessRestricted": r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
-                    "accessAllow": r.get::<_, Option<String>>(8)?,
-                }))
-            }) {
-                arr.extend(rows.flatten());
+        )
+        .fetch_all(&mut *conn)
+        .await
+        {
+            for (id, key, name, machine_id, is_active, created_at, expires_at, access_restricted, access_allow) in rows {
+                arr.push(json!({
+                    "id": id,
+                    "key": key,
+                    "name": name,
+                    "machineId": machine_id,
+                    "isActive": is_active.unwrap_or(1) != 0,
+                    "createdAt": created_at,
+                    "expiresAt": expires_at,
+                    "accessRestricted": access_restricted.unwrap_or(0) != 0,
+                    "accessAllow": access_allow,
+                }));
             }
         }
         out.insert("apiKeys".into(), Value::Array(arr));
     }
 
     if want("settings") {
-        out.insert("settings".into(), safe_settings_map(conn));
+        out.insert("settings".into(), safe_settings_map_conn(&mut *conn).await);
     }
 
     Value::Object(out)
@@ -300,8 +313,8 @@ fn summarize_backup(payload: &Value) -> Value {
     })
 }
 
-fn import_db_payload(
-    conn: &Connection,
+async fn import_db_payload(
+    db: &PgPool,
     payload: &Value,
     sections: Option<&[String]>,
 ) -> Result<(), String> {
@@ -310,6 +323,7 @@ fn import_db_payload(
             .map(|s| s.iter().any(|x| x == name))
             .unwrap_or(true)
     };
+    let now = crate::db::now_iso();
     if want("providerConnections")
         && let Some(arr) = payload["providerConnections"].as_array()
     {
@@ -318,12 +332,21 @@ fn import_db_payload(
                 continue;
             };
             let provider = item["provider"].as_str().unwrap_or("");
+            let auth_type = item["authType"].as_str().unwrap_or("apikey");
             let name = item["name"].as_str();
-            let _ = conn.execute(
-                "INSERT INTO providerConnections(id, provider, name, data) VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, name = excluded.name, data = excluded.data",
-                params![id, provider, name, item.to_string()],
-            );
+            let _ = sqlx::query(
+                "INSERT INTO providerConnections(id, provider, authType, name, data, createdAt, updatedAt)
+                 VALUES($1, $2, $3, $4, $5, $6, $6)
+                 ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, name = excluded.name, data = excluded.data, updatedAt = excluded.updatedAt",
+            )
+            .bind(id)
+            .bind(provider)
+            .bind(auth_type)
+            .bind(name)
+            .bind(item.to_string())
+            .bind(&now)
+            .execute(db)
+            .await;
         }
     }
     if want("providerNodes")
@@ -335,11 +358,18 @@ fn import_db_payload(
             };
             let typ = item["type"].as_str().unwrap_or("");
             let name = item["name"].as_str();
-            let _ = conn.execute(
-                "INSERT INTO providerNodes(id, type, name, data) VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET type = excluded.type, name = excluded.name, data = excluded.data",
-                params![id, typ, name, item.to_string()],
-            );
+            let _ = sqlx::query(
+                "INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt)
+                 VALUES($1, $2, $3, $4, $5, $5)
+                 ON CONFLICT(id) DO UPDATE SET type = excluded.type, name = excluded.name, data = excluded.data, updatedAt = excluded.updatedAt",
+            )
+            .bind(id)
+            .bind(typ)
+            .bind(name)
+            .bind(item.to_string())
+            .bind(&now)
+            .execute(db)
+            .await;
         }
     }
     if want("combos")
@@ -350,11 +380,20 @@ fn import_db_payload(
                 continue;
             };
             let name = item["name"].as_str().unwrap_or("");
-            let _ = conn.execute(
-                "INSERT INTO combos(id, name, data) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, data = excluded.data",
-                params![id, name, item.to_string()],
-            );
+            let kind = item["kind"].as_str();
+            let models = item.get("models").map(|m| m.to_string()).unwrap_or_else(|| "[]".into());
+            let _ = sqlx::query(
+                "INSERT INTO combos(id, name, kind, models, createdAt, updatedAt)
+                 VALUES($1, $2, $3, $4, $5, $5)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind, models = excluded.models, updatedAt = excluded.updatedAt",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(kind)
+            .bind(models)
+            .bind(&now)
+            .execute(db)
+            .await;
         }
     }
     if want("apiKeys")
@@ -366,19 +405,27 @@ fn import_db_payload(
             };
             let name = item["name"].as_str();
             let machine_id = item["machineId"].as_str();
-            let active = item["isActive"].as_bool().unwrap_or(true) as i64;
-            let _ = conn.execute(
+            let active: i64 = if item["isActive"].as_bool().unwrap_or(true) { 1 } else { 0 };
+            let _ = sqlx::query(
                 "INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt)
-                 VALUES(?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 VALUES($1, $2, $3, $4, $5, $6)
                  ON CONFLICT(id) DO UPDATE SET key = excluded.key, name = excluded.name, isActive = excluded.isActive",
-                params![id, key, name, machine_id, active],
-            );
+            )
+            .bind(id)
+            .bind(key)
+            .bind(name)
+            .bind(machine_id)
+            .bind(active)
+            .bind(&now)
+            .execute(db)
+            .await;
         }
     }
     if want("settings")
         && let Some(obj) = payload["settings"].as_object()
     {
-        let mut cur = crate::db::kv_get(conn, "settings", "data")
+        let mut cur = crate::db::kv_get(db, "settings", "data")
+            .await
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok())
@@ -388,14 +435,18 @@ fn import_db_payload(
                 cur.insert(k.clone(), v.clone());
             }
         }
-        crate::db::kv_set(conn, "settings", "data", &Value::Object(cur).to_string())
+        crate::db::kv_set(db, "settings", "data", &Value::Object(cur).to_string())
+            .await
             .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-fn check_db_password(conn: &Connection, password: Option<&str>) -> bool {
-    password.is_some_and(|pw| dashboard::verify_password(conn, pw))
+async fn check_db_password(db: &PgPool, password: Option<&str>) -> bool {
+    match password {
+        Some(pw) => dashboard::verify_password(db, pw).await,
+        None => false,
+    }
 }
 
 async fn db_export(
@@ -403,11 +454,8 @@ async fn db_export(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
     let pw = headers.get("x-9r-password").and_then(|v| v.to_str().ok());
-    if !check_db_password(&db, pw) {
+    if !check_db_password(&s.db, pw).await {
         return err(StatusCode::UNAUTHORIZED, "Invalid password");
     }
     let sections: Option<Vec<String>> = q
@@ -418,16 +466,16 @@ async fn db_export(
         .get("providers")
         .map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect())
         .filter(|v: &Vec<String>| !v.is_empty());
-    let payload = export_db_payload(&db, sections.as_deref(), providers.as_deref());
+    let Ok(mut conn) = s.db.acquire().await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB connection failed");
+    };
+    let payload = export_db_payload(&mut conn, sections.as_deref(), providers.as_deref()).await;
     Json(payload).into_response()
 }
 
 async fn db_import(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
     let pw = body["password"].as_str();
-    if !check_db_password(&db, pw) {
+    if !check_db_password(&s.db, pw).await {
         return err(StatusCode::UNAUTHORIZED, "Invalid password");
     }
     if body["preview"] == true {
@@ -436,18 +484,18 @@ async fn db_import(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
     let sections: Option<Vec<String>> = body["applySections"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
-    if let Err(e) = import_db_payload(&db, &body, sections.as_deref()) {
+    if let Err(e) = import_db_payload(&s.db, &body, sections.as_deref()).await {
         return err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
     Json(json!({ "success": true })).into_response()
 }
 
 async fn backup_status(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
+    let Ok(mut conn) = s.db.acquire().await else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB connection failed");
     };
-    let payload = export_db_payload(&db, None, None);
-    let settings = safe_settings_map(&db);
+    let payload = export_db_payload(&mut conn, None, None).await;
+    let settings = safe_settings_map_conn(&mut conn).await;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(arr) = payload["providerConnections"].as_array() {
         for c in arr {
@@ -462,17 +510,20 @@ async fn backup_status(State(s): State<AppState>) -> Response {
         .collect();
 
     let mut snapshots = Vec::new();
-    if let Ok(mut st) = db.prepare("SELECT key, value FROM kv WHERE scope = 'backupSnapshots' ORDER BY key DESC") {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            for (id, raw) in rows.flatten() {
-                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                snapshots.push(json!({
-                    "id": id,
-                    "createdAt": parsed["createdAt"],
-                    "reason": parsed["reason"].as_str().unwrap_or("manual"),
-                    "summary": summarize_backup(&parsed["payload"]),
-                }));
-            }
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT key, value FROM kv WHERE scope = 'backupSnapshots' ORDER BY key DESC",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    {
+        for (id, raw) in rows {
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            snapshots.push(json!({
+                "id": id,
+                "createdAt": parsed["createdAt"],
+                "reason": parsed["reason"].as_str().unwrap_or("manual"),
+                "summary": summarize_backup(&parsed["payload"]),
+            }));
         }
     }
 
@@ -489,10 +540,7 @@ async fn backup_status(State(s): State<AppState>) -> Response {
 }
 
 async fn backup_create(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    match save_snapshot(&db, "manual") {
+    match save_snapshot(&s.db, "manual").await {
         Ok(snapshot) => Json(json!({"success":true,"snapshot":snapshot})).into_response(),
         Err(error) => {
             tracing::warn!(%error, "backup snapshot failed");
@@ -501,64 +549,93 @@ async fn backup_create(State(s): State<AppState>) -> Response {
     }
 }
 
-fn save_snapshot(db: &Connection, reason: &str) -> anyhow::Result<Value> {
-    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    let snapshot = write_snapshot(&tx, reason)?;
-    tx.commit()?;
+async fn save_snapshot(db: &PgPool, reason: &str) -> anyhow::Result<Value> {
+    let mut tx = db.begin().await?;
+    let snapshot = write_snapshot(&mut tx, reason).await?;
+    tx.commit().await?;
     Ok(snapshot)
 }
 
-fn write_snapshot(db: &Connection, reason: &str) -> anyhow::Result<Value> {
-    let payload = export_db_payload(db, None, None);
+async fn write_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    reason: &str,
+) -> anyhow::Result<Value> {
+    let payload = export_db_payload(tx, None, None).await;
     let mut rnd = [0u8; 6];
     ring::rand::SystemRandom::new().fill(&mut rnd).map_err(|_| anyhow::anyhow!("snapshot ID generation failed"))?;
     let id = format!("snap-{}", URL_SAFE_NO_PAD.encode(rnd));
-    let created_at: String = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| r.get(0))?;
+    let created_at = crate::db::now_iso();
     let summary = summarize_backup(&payload);
     let snap = json!({"id":id,"createdAt":created_at,"reason":reason,"payload":payload});
-    db.execute("INSERT INTO kv(scope,key,value) VALUES('backupSnapshots',?1,?2)", params![id,snap.to_string()])?;
-    let mut settings = crate::db::settings_get_raw(db)?;
+    crate::db::kv_set_tx(tx, "backupSnapshots", &id, &snap.to_string()).await?;
+    let mut settings = crate::db::settings_get_raw_tx(tx).await?;
     settings["lastBackupAt"] = json!(created_at);
-    crate::db::settings_put(db, &settings)?;
+    crate::db::settings_put_tx(tx, &settings).await?;
     // ponytail: reuse Rust's restorable settings snapshots, not Pro's separate disaster-recovery files.
     // Keep manual snapshots outside automatic retention.
     if reason == "scheduled" {
-        let keep = settings["autoBackupKeep"].as_i64().unwrap_or(7).clamp(1, 30);
-        db.execute("DELETE FROM kv WHERE scope='backupSnapshots' AND key IN (
-            SELECT key FROM kv WHERE scope='backupSnapshots' AND json_valid(value)
-              AND json_extract(value,'$.reason')='scheduled'
-            ORDER BY json_extract(value,'$.createdAt') DESC, key DESC LIMIT -1 OFFSET ?1
-        )", [keep])?;
+        let keep = settings["autoBackupKeep"].as_i64().unwrap_or(7).clamp(1, 30) as usize;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM kv WHERE scope = 'backupSnapshots'")
+                .fetch_all(&mut **tx)
+                .await?;
+        let mut scheduled: Vec<(String, String)> = rows
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let parsed: Value = serde_json::from_str(&v).ok()?;
+                (parsed["reason"].as_str() == Some("scheduled")).then(|| {
+                    (
+                        parsed["createdAt"].as_str().unwrap_or("").to_string(),
+                        k,
+                    )
+                })
+            })
+            .collect();
+        scheduled.sort_by(|a, b| b.cmp(a));
+        for (_, old_key) in scheduled.into_iter().skip(keep) {
+            sqlx::query("DELETE FROM kv WHERE scope = 'backupSnapshots' AND key = $1")
+                .bind(old_key)
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     Ok(json!({"id":id,"createdAt":created_at,"reason":reason,"summary":summary}))
 }
 
-fn check_scheduled_backup(db: &Connection) -> anyhow::Result<Option<Value>> {
-    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    if crate::db::settings_get(&tx)?["autoBackupEnabled"] == false { return Ok(None); }
-    let recent: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE scope='backupSnapshots' AND json_valid(value)
-        AND json_extract(value,'$.createdAt') > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))", [], |r| r.get(0))?;
-    if recent { return Ok(None); }
-    let snapshot = write_snapshot(&tx, "scheduled")?;
-    tx.commit()?;
+async fn check_scheduled_backup(db: &PgPool) -> anyhow::Result<Option<Value>> {
+    let mut tx = db.begin().await?;
+    if crate::db::settings_get_tx(&mut tx).await?["autoBackupEnabled"] == false {
+        return Ok(None);
+    }
+    let cutoff = crate::db::iso_offset_days(-1);
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT value FROM kv WHERE scope = 'backupSnapshots'")
+            .fetch_all(&mut *tx)
+            .await?;
+    let recent = rows.into_iter().any(|(raw,)| {
+        serde_json::from_str::<Value>(&raw).ok().is_some_and(|p| {
+            p["createdAt"]
+                .as_str()
+                .is_some_and(|ts| crate::db::is_after(ts, &cutoff))
+        })
+    });
+    if recent {
+        return Ok(None);
+    }
+    let snapshot = write_snapshot(&mut tx, "scheduled").await?;
+    tx.commit().await?;
     Ok(Some(snapshot))
 }
 
-pub(crate) fn start_auto_backup(db: std::sync::Arc<std::sync::Mutex<Connection>>) {
+pub(crate) fn start_auto_backup(db: PgPool) {
     if std::env::var("AUTO_BACKUP").is_ok_and(|v| v.eq_ignore_ascii_case("off")) { return; }
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(90)).await;
         loop {
-            let handle = db.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let conn = handle.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-                check_scheduled_backup(&conn)
-            }).await;
-            match result {
-                Ok(Ok(Some(snapshot))) => crate::services::notify::emit(db.clone(), "backup", json!({"title":"Scheduled backup completed","detail":snapshot["id"]})),
-                Ok(Ok(None)) => {},
-                Ok(Err(error)) => tracing::warn!(%error, "scheduled backup failed"),
-                Err(error) => tracing::warn!(%error, "scheduled backup worker failed"),
+            match check_scheduled_backup(&db).await {
+                Ok(Some(snapshot)) => crate::services::notify::emit(db.clone(), "backup", json!({"title":"Scheduled backup completed","detail":snapshot["id"]})),
+                Ok(None) => {},
+                Err(error) => tracing::warn!(%error, "scheduled backup failed"),
             }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
@@ -570,14 +647,15 @@ async fn backup_download(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
     let pw = headers.get("x-9r-password").and_then(|v| v.to_str().ok());
-    if !check_db_password(&db, pw) {
+    if !check_db_password(&s.db, pw).await {
         return err(StatusCode::UNAUTHORIZED, "Invalid password");
     }
-    let Some(raw) = crate::db::kv_get(&db, "backupSnapshots", &id).ok().flatten() else {
+    let Some(raw) = crate::db::kv_get(&s.db, "backupSnapshots", &id)
+        .await
+        .ok()
+        .flatten()
+    else {
         return err(StatusCode::NOT_FOUND, "Snapshot not found");
     };
     let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -589,20 +667,21 @@ async fn backup_restore(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    if !check_db_password(&db, body["password"].as_str()) {
+    if !check_db_password(&s.db, body["password"].as_str()).await {
         return err(StatusCode::UNAUTHORIZED, "Invalid password");
     }
-    let Some(raw) = crate::db::kv_get(&db, "backupSnapshots", &id).ok().flatten() else {
+    let Some(raw) = crate::db::kv_get(&s.db, "backupSnapshots", &id)
+        .await
+        .ok()
+        .flatten()
+    else {
         return err(StatusCode::NOT_FOUND, "Snapshot not found");
     };
     let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let sections: Option<Vec<String>> = body["applySections"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
-    if let Err(e) = import_db_payload(&db, &parsed["payload"], sections.as_deref()) {
+    if let Err(e) = import_db_payload(&s.db, &parsed["payload"], sections.as_deref()).await {
         return err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
     Json(json!({ "success": true })).into_response()
@@ -625,24 +704,22 @@ fn count_row_encryption(data: &Value) -> (usize, usize) {
 }
 
 async fn encryption_status(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
     let mut connections = 0usize;
     let mut plaintext = 0usize;
     let mut encrypted = 0usize;
     let mut rows_with_plaintext = 0usize;
-    if let Ok(mut st) = db.prepare("SELECT data FROM providerConnections") {
-        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-            for raw in rows.flatten() {
-                connections += 1;
-                let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                let (p, e) = count_row_encryption(&v);
-                plaintext += p;
-                encrypted += e;
-                if p > 0 {
-                    rows_with_plaintext += 1;
-                }
+    if let Ok(rows) = sqlx::query_scalar::<_, String>("SELECT data FROM providerConnections")
+        .fetch_all(&s.db)
+        .await
+    {
+        for raw in rows {
+            connections += 1;
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let (p, e) = count_row_encryption(&v);
+            plaintext += p;
+            encrypted += e;
+            if p > 0 {
+                rows_with_plaintext += 1;
             }
         }
     }
@@ -659,10 +736,7 @@ async fn encryption_status(State(s): State<AppState>) -> Response {
 }
 
 async fn encryption_migrate(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    if !check_db_password(&db, body["password"].as_str()) {
+    if !check_db_password(&s.db, body["password"].as_str()).await {
         return err(StatusCode::UNAUTHORIZED, "Dashboard password required");
     }
     let action = body["action"].as_str().unwrap_or("");
@@ -679,12 +753,12 @@ async fn encryption_migrate(State(s): State<AppState>, Json(body): Json<Value>) 
 
     let mut migrated_rows = 0usize;
     let mut migrated_fields = 0usize;
-    let mut rows_data = Vec::new();
-    if let Ok(mut st) = db.prepare("SELECT id, data FROM providerConnections") {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            rows_data.extend(rows.flatten());
-        }
-    }
+    let rows_data: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, data FROM providerConnections")
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
+    let now = crate::db::now_iso();
     for (id, raw) in rows_data {
         let mut data: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
         let (plain, _) = count_row_encryption(&data);
@@ -694,10 +768,14 @@ async fn encryption_migrate(State(s): State<AppState>, Json(body): Json<Value>) 
         migrated_rows += 1;
         migrated_fields += plain;
         if !dry_run && crate::crypto::encrypt_fields(&mut data) > 0 {
-            let _ = db.execute(
-                "UPDATE providerConnections SET data = ?1, updatedAt = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?2",
-                params![data.to_string(), id],
-            );
+            let _ = sqlx::query(
+                "UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3",
+            )
+            .bind(data.to_string())
+            .bind(&now)
+            .bind(&id)
+            .execute(&s.db)
+            .await;
         }
     }
     Json(json!({
@@ -709,10 +787,7 @@ async fn encryption_migrate(State(s): State<AppState>, Json(body): Json<Value>) 
 }
 
 async fn maintenance_get(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let settings = safe_settings_map(&db);
+    let settings = safe_settings_map(&s.db).await;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -722,18 +797,22 @@ async fn maintenance_get(State(s): State<AppState>) -> Response {
 }
 
 async fn maintenance_run(State(s): State<AppState>, Query(query): Query<MaintenanceQuery>) -> Response {
-    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-        let db = s.db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-        if query.prune {
-            return run_retention(&db, false)?.ok_or_else(|| anyhow::anyhow!("maintenance skipped"));
-        }
+    let res: anyhow::Result<Value> = if query.prune {
+        run_retention(&s.db, false)
+            .await
+            .and_then(|o| o.ok_or_else(|| anyhow::anyhow!("maintenance skipped")))
+    } else {
         let start = Instant::now();
-        db.execute_batch("PRAGMA optimize; VACUUM;")?;
-        Ok(json!({"ok": true, "durationMs": start.elapsed().as_millis() as u64}))
-    }).await {
-        Ok(Ok(result)) => Json(json!({"result":result})).into_response(),
-        result => {
-            tracing::warn!(?result, "database maintenance failed");
+        sqlx::query("VACUUM ANALYZE")
+            .execute(&s.db)
+            .await
+            .map(|_| json!({"ok": true, "durationMs": start.elapsed().as_millis() as u64}))
+            .map_err(Into::into)
+    };
+    match res {
+        Ok(result) => Json(json!({"result":result})).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "database maintenance failed");
             err(StatusCode::INTERNAL_SERVER_ERROR, "Database maintenance failed")
         }
     }
@@ -745,29 +824,42 @@ struct MaintenanceQuery {
     prune: bool,
 }
 
-fn run_retention(db: &Connection, scheduled: bool) -> anyhow::Result<Option<Value>> {
+async fn run_retention(db: &PgPool, scheduled: bool) -> anyhow::Result<Option<Value>> {
     let start = Instant::now();
-    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    let mut settings = crate::db::settings_get_raw(&tx)?;
+    let mut tx = db.begin().await?;
+    let mut settings = crate::db::settings_get_raw_tx(&mut tx).await?;
     let mut config = settings["dbMaintenance"].as_object().cloned().unwrap_or_default();
     if scheduled {
         if config.get("enabled").and_then(Value::as_bool) == Some(false) {
             return Ok(None);
         }
-        let last = config.get("lastRunAt").and_then(Value::as_str);
-        let recent: bool = tx.query_row(
-            "SELECT COALESCE(julianday(?1) > julianday('now','-1 day'), 0)", [last], |r| r.get(0),
-        )?;
-        if recent { return Ok(None); }
+        let cutoff_1d = crate::db::iso_offset_days(-1);
+        let recent = config
+            .get("lastRunAt")
+            .and_then(Value::as_str)
+            .is_some_and(|last| crate::db::is_after(last, &cutoff_1d));
+        if recent {
+            return Ok(None);
+        }
     }
     let days = config.get("retentionDays").and_then(Value::as_i64).unwrap_or(90).max(1);
-    let (now, cutoff): (String, String) = tx.query_row(
-        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)",
-        [format!("-{days} days")], |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let usage = tx.execute("DELETE FROM usageHistory WHERE timestamp < ?1", [&cutoff])?;
-    let details = tx.execute("DELETE FROM requestDetails WHERE timestamp < ?1", [&cutoff])?;
-    let cache = tx.execute("DELETE FROM responseCache WHERE expiresAt < ?1", [&now])?;
+    let now = crate::db::now_iso();
+    let cutoff = crate::db::iso_offset_days(-days);
+    let usage = sqlx::query("DELETE FROM usageHistory WHERE timestamp < $1")
+        .bind(&cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let details = sqlx::query("DELETE FROM requestDetails WHERE timestamp < $1")
+        .bind(&cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let cache = sqlx::query("DELETE FROM responseCache WHERE expiresAt < $1")
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     // ponytail: no blocking VACUUM in periodic retention; use the existing manual compaction endpoint.
     let result = json!({"ok":true,"ranAt":now,"cutoff":cutoff,"prunedUsage":usage,
         "prunedDetails":details,"prunedCache":cache,"vacuum":"skipped",
@@ -775,32 +867,27 @@ fn run_retention(db: &Connection, scheduled: bool) -> anyhow::Result<Option<Valu
     config.insert("lastRunAt".into(), json!(now));
     config.insert("lastResult".into(), result.clone());
     settings["dbMaintenance"] = Value::Object(config);
-    crate::db::settings_put(&tx, &settings)?;
-    tx.commit()?;
+    crate::db::settings_put_tx(&mut tx, &settings).await?;
+    tx.commit().await?;
     Ok(Some(result))
 }
 
-pub(crate) fn start_maintenance(db: std::sync::Arc<std::sync::Mutex<Connection>>) {
+pub(crate) fn start_maintenance(db: PgPool) {
     if !std::env::var("DB_MAINTENANCE").is_ok_and(|v| v.eq_ignore_ascii_case("on")) { return; }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         loop {
-            let db = db.clone();
-            match tokio::task::spawn_blocking(move || {
-                let conn = db.lock().map_err(|_| anyhow::anyhow!("DB lock failed"))?;
-                run_retention(&conn, true)
-            }).await {
-                Ok(Ok(_)) => {},
-                Ok(Err(error)) => tracing::warn!(%error, "scheduled maintenance failed"),
-                Err(error) => tracing::warn!(%error, "scheduled maintenance worker failed"),
+            match run_retention(&db, true).await {
+                Ok(_) => {},
+                Err(error) => tracing::warn!(%error, "scheduled maintenance failed"),
             }
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
 }
 
-fn read_notify_config(conn: &Connection) -> Value {
-    crate::services::notify::read_config(conn)
+async fn read_notify_config(db: &PgPool) -> Value {
+    crate::services::notify::read_config(db).await
 }
 
 fn normalize_webhook_events(raw: &Value) -> Value {
@@ -826,10 +913,7 @@ fn notify_status(cfg: &Value) -> Value {
 }
 
 async fn notifications_get(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let cfg = read_notify_config(&db);
+    let cfg = read_notify_config(&s.db).await;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -839,10 +923,7 @@ async fn notifications_get(State(s): State<AppState>) -> Response {
 }
 
 async fn notifications_post(State(s): State<AppState>, Json(raw): Json<Value>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let existing = read_notify_config(&db);
+    let existing = read_notify_config(&s.db).await;
     let tg_enabled = raw["telegram"]["enabled"].as_bool().unwrap_or(false);
     let mut tg_token = raw["telegram"]["botToken"]
         .as_str()
@@ -903,24 +984,19 @@ async fn notifications_post(State(s): State<AppState>, Json(raw): Json<Value>) -
         "webhook": { "enabled": wh_enabled, "url": wh_url, "secret": wh_secret },
         "webhookEvents": events,
     });
-    if crate::db::kv_set(&db, "notify", "config", &cfg.to_string()).is_err() {
+    if crate::db::kv_set(&s.db, "notify", "config", &cfg.to_string()).await.is_err() {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save config");
     }
     Json(notify_status(&cfg)).into_response()
 }
 
 async fn notifications_test(State(s): State<AppState>) -> Response {
-    let cfg = {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-        };
-        read_notify_config(&db)
-    };
+    let cfg = read_notify_config(&s.db).await;
     let results = json!({
         "telegram": if cfg["telegram"]["enabled"] == true { "queued" } else { "skipped" },
         "webhook": if cfg["webhook"]["enabled"] == true { "queued" } else { "skipped" },
     });
-    let client = s.executor.0.clone();
+    let client = s.executor.client.clone();
     tokio::spawn(async move {
         let _ = crate::services::notify::send_notification(&client, &cfg, "test", json!({"title":"Test notification from 9Router Pro"})).await;
     });
@@ -965,10 +1041,7 @@ async fn proxy_test(Json(body): Json<Value>) -> Response {
 }
 
 async fn webhook_events_get(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let cfg = read_notify_config(&db);
+    let cfg = read_notify_config(&s.db).await;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -990,13 +1063,10 @@ async fn webhook_events_post(State(s): State<AppState>, Json(raw): Json<Value>) 
             return err(StatusCode::BAD_REQUEST, &format!("unknown event flag: {k}"));
         }
     }
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let mut cfg = read_notify_config(&db);
+    let mut cfg = read_notify_config(&s.db).await;
     let events = normalize_webhook_events(&Value::Object(events_obj.clone()));
     cfg["webhookEvents"] = events.clone();
-    if crate::db::kv_set(&db, "notify", "config", &cfg.to_string()).is_err() {
+    if crate::db::kv_set(&s.db, "notify", "config", &cfg.to_string()).await.is_err() {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save config");
     }
     Json(json!({
@@ -1013,54 +1083,78 @@ mod tests {
     use crate::api::routes::test_support::call;
     use axum::body::Body;
     use axum::http::{Method, Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    fn settings_app() -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        crate::db::kv_set(&db, "settings", "password", "pw").unwrap();
-        let db = Arc::new(Mutex::new(db));
-        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+    async fn settings_app() -> (Router, PgPool) {
+        let db = crate::db::test_pool().await;
+        crate::db::kv_set(&db, "settings", "password", "pw").await.unwrap();
+        let state = AppState::new(
+            db.clone(),
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         (routes().with_state(state), db)
     }
 
-    #[test]
-    fn periodic_jobs_respect_retention_and_persist_state() {
-        let (_, db) = settings_app();
-        let db = db.lock().unwrap();
-        crate::db::settings_put(&db, &json!({"autoBackupEnabled":false,"dbMaintenance":{"enabled":false}})).unwrap();
-        assert!(check_scheduled_backup(&db).unwrap().is_none());
-        assert!(run_retention(&db, true).unwrap().is_none());
-        crate::db::settings_put(&db, &json!({"autoBackupKeep":1,"dbMaintenance":{"retentionDays":30}})).unwrap();
+    #[tokio::test]
+    async fn periodic_jobs_respect_retention_and_persist_state() {
+        let (_, db) = settings_app().await;
+        crate::db::settings_put(&db, &json!({"autoBackupEnabled":false,"dbMaintenance":{"enabled":false}})).await.unwrap();
+        assert!(check_scheduled_backup(&db).await.unwrap().is_none());
+        assert!(run_retention(&db, true).await.unwrap().is_none());
+        crate::db::settings_put(&db, &json!({"autoBackupKeep":1,"dbMaintenance":{"retentionDays":30}})).await.unwrap();
 
-        let manual = save_snapshot(&db, "manual").unwrap();
-        assert!(check_scheduled_backup(&db).unwrap().is_none());
-        db.execute("UPDATE kv SET value=json_set(value,'$.createdAt','2000-01-01T00:00:00.000Z') WHERE scope='backupSnapshots'", []).unwrap();
-        let first = check_scheduled_backup(&db).unwrap().unwrap();
-        assert!(check_scheduled_backup(&db).unwrap().is_none());
-        db.execute("UPDATE kv SET value=json_set(value,'$.createdAt','2000-01-02T00:00:00.000Z') WHERE scope='backupSnapshots' AND key=?1", [first["id"].as_str().unwrap()]).unwrap();
-        assert!(check_scheduled_backup(&db).unwrap().is_some());
-        assert!(crate::db::kv_get(&db,"backupSnapshots",first["id"].as_str().unwrap()).unwrap().is_none());
-        assert!(crate::db::kv_get(&db,"backupSnapshots",manual["id"].as_str().unwrap()).unwrap().is_some());
+        let manual = save_snapshot(&db, "manual").await.unwrap();
+        assert!(check_scheduled_backup(&db).await.unwrap().is_none());
+        sqlx::query("UPDATE kv SET value = jsonb_set(value::jsonb, '{createdAt}', '\"2000-01-01T00:00:00.000Z\"')::text WHERE scope = 'backupSnapshots'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let first = check_scheduled_backup(&db).await.unwrap().unwrap();
+        assert!(check_scheduled_backup(&db).await.unwrap().is_none());
+        sqlx::query("UPDATE kv SET value = jsonb_set(value::jsonb, '{createdAt}', '\"2000-01-02T00:00:00.000Z\"')::text WHERE scope = 'backupSnapshots' AND key = $1")
+            .bind(first["id"].as_str().unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(check_scheduled_backup(&db).await.unwrap().is_some());
+        assert!(crate::db::kv_get(&db, "backupSnapshots", first["id"].as_str().unwrap()).await.unwrap().is_none());
+        assert!(crate::db::kv_get(&db, "backupSnapshots", manual["id"].as_str().unwrap()).await.unwrap().is_some());
 
-        db.execute_batch("INSERT INTO usageHistory(timestamp) VALUES('2000-01-01'),('2999-01-01');
-            INSERT INTO requestDetails(id,timestamp,data) VALUES('old','2000-01-01','{}'),('new','2999-01-01','{}');
-            INSERT INTO responseCache(key,response,createdAt,expiresAt) VALUES('old','{}','2000-01-01','2000-01-02'),('new','{}','2000-01-01','2999-01-01');
-            INSERT INTO usageDaily(dateKey,data) VALUES('2000-01-01','{}');").unwrap();
-        let result = run_retention(&db, true).unwrap().unwrap();
+        sqlx::query("INSERT INTO usageHistory(timestamp) VALUES('2000-01-01'),('2999-01-01')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO requestDetails(id,timestamp,data) VALUES('old','2000-01-01','{}'),('new','2999-01-01','{}')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO responseCache(key,response,createdAt,expiresAt) VALUES('old','{}','2000-01-01','2000-01-02'),('new','{}','2000-01-01','2999-01-01')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO usageDaily(dateKey,data) VALUES('2000-01-01','{}')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let result = run_retention(&db, true).await.unwrap().unwrap();
         for field in ["prunedUsage", "prunedDetails", "prunedCache"] {
             assert_eq!(result[field], 1);
         }
         for table in ["usageHistory", "requestDetails", "responseCache", "usageDaily"] {
-            assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM {table}"))
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
         }
-        assert_eq!(crate::db::settings_get(&db).unwrap()["dbMaintenance"]["lastResult"], result);
-        assert!(run_retention(&db, true).unwrap().is_none());
+        assert_eq!(crate::db::settings_get(&db).await.unwrap()["dbMaintenance"]["lastResult"], result);
+        assert!(run_retention(&db, true).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn settings_backup_db_encryption_maintenance_notify_and_webhooks() {
-        let (app, _) = settings_app();
+        let (app, _) = settings_app().await;
 
         let (st, enc) = call(
             app.clone(),

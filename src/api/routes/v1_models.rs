@@ -40,12 +40,8 @@ async fn by_path(
     Path(model): Path<String>,
 ) -> Response {
     let model = model.trim_matches('/').to_string();
-    let visible = |entry: &Value| match &access {
-        Some(axum::extract::Extension(a)) => state.db.lock().map(|db| a.allows_entry(&db, entry)).unwrap_or(false),
-        None => true,
-    };
     if let Some(kinds) = kinds_for_slug(&model) {
-        let data: Vec<Value> = providers::all()
+        let entries: Vec<Value> = providers::all()
             .iter()
             .flat_map(|p| {
                 p.models.iter().filter_map(move |m| {
@@ -61,7 +57,18 @@ async fn by_path(
                 })
             })
             .collect();
-        let data: Vec<Value> = data.into_iter().filter(|e| visible(e)).collect();
+        let data = match &access {
+            Some(axum::extract::Extension(a)) => {
+                let mut kept = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if a.allows_entry(&state.db, &entry).await {
+                        kept.push(entry);
+                    }
+                }
+                kept
+            }
+            None => entries,
+        };
         return Json(json!({"object":"list","data":data})).into_response();
     }
     let catalog = crate::server::build_models_list(&state, access.map(|a| a.0)).await;
@@ -87,7 +94,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_model_is_404_openai_error() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(router, Request::get("/v1/models/nope/none").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(v["error"]["code"], "model_not_found");
@@ -95,12 +102,13 @@ mod tests {
 
     #[tokio::test]
     async fn single_lookup_matches_dynamic_catalog() {
-        let (router, db) = app();
-        {
-            let db = db.lock().unwrap();
-            db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('single','commandcode','apikey',1,?1,'now','now')", [r#"{"providerSpecificData":{"enabledModels":["custom-seat","disabled-seat"]}}"#]).unwrap();
-            crate::db::kv_set(&db, "disabledModels", "cmc", r#"["disabled-seat"]"#).unwrap();
-        }
+        let (router, db) = app().await;
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('single','commandcode','apikey',1,$1,'now','now')")
+            .bind(r#"{"providerSpecificData":{"enabledModels":["custom-seat","disabled-seat"]}}"#)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::db::kv_set(&db, "disabledModels", "cmc", r#"["disabled-seat"]"#).await.unwrap();
         for (id, expected) in [("cmc/custom-seat", StatusCode::OK), ("cmc/disabled-seat", StatusCode::NOT_FOUND)] {
             let (status, body) = call(router.clone(), Request::get(format!("/v1/models/{id}")).header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
             assert_eq!(status, expected);
@@ -110,7 +118,7 @@ mod tests {
 
     #[tokio::test]
     async fn kind_slug_lists_list_object() {
-        let (router, _) = app();
+        let (router, _) = app().await;
         let (status, v) = call(router, Request::get("/v1/models/tts").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["object"], "list");
