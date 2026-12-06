@@ -566,17 +566,36 @@ fn model_caps(provider: &str, m: &crate::providers::Model) -> Value {
 }
 
 async fn models_list(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-    };
-    let Ok(aliases) = read_kv_map(&db, "modelAliases") else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-    };
-    let Ok(disabled) = read_kv_map(&db, "disabledModels") else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
-    };
-    let Ok(custom_rows) = read_custom_models(&db) else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+    let (aliases, disabled, custom_rows, node_prefixes) = {
+        let Ok(db) = s.read.get() else {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+        };
+        let Ok(aliases) = read_kv_map(&db, "modelAliases") else {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+        };
+        let Ok(disabled) = read_kv_map(&db, "disabledModels") else {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+        };
+        let Ok(custom_rows) = read_custom_models(&db) else {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch models");
+        };
+        let node_prefixes: HashMap<String, String> = (|| -> rusqlite::Result<_> {
+            let mut stmt = db.prepare("SELECT id,data FROM providerNodes WHERE type IN ('openai-compatible','anthropic-compatible','custom-embedding') ORDER BY CASE type WHEN 'openai-compatible' THEN 0 WHEN 'anthropic-compatible' THEN 1 ELSE 2 END,createdAt,id")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let mut prefixes = HashMap::new();
+            let mut seen = HashSet::new();
+            for row in rows {
+                let (id, raw) = row?;
+                let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue };
+                if let Some(prefix) = data["prefix"].as_str().filter(|s| !s.is_empty() && !s.contains('/'))
+                    && crate::providers::lookup(prefix).is_none() && seen.insert(prefix.to_owned())
+                {
+                    prefixes.insert(id, prefix.to_owned());
+                }
+            }
+            Ok(prefixes)
+        })().unwrap_or_default();
+        (aliases, disabled, custom_rows, node_prefixes)
     };
 
     let mut models: Vec<Value> = Vec::new();
@@ -613,23 +632,6 @@ async fn models_list(State(s): State<AppState>) -> Response {
             }));
         }
     }
-
-    let node_prefixes: HashMap<String, String> = (|| -> rusqlite::Result<_> {
-        let mut stmt = db.prepare("SELECT id,data FROM providerNodes WHERE type IN ('openai-compatible','anthropic-compatible','custom-embedding') ORDER BY CASE type WHEN 'openai-compatible' THEN 0 WHEN 'anthropic-compatible' THEN 1 ELSE 2 END,createdAt,id")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        let mut prefixes = HashMap::new();
-        let mut seen = HashSet::new();
-        for row in rows {
-            let (id, raw) = row?;
-            let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue };
-            if let Some(prefix) = data["prefix"].as_str().filter(|s| !s.is_empty() && !s.contains('/'))
-                && crate::providers::lookup(prefix).is_none() && seen.insert(prefix.to_owned())
-            {
-                prefixes.insert(id, prefix.to_owned());
-            }
-        }
-        Ok(prefixes)
-    })().unwrap_or_default();
 
     for cm in custom_rows {
         let Some(id) = cm["id"].as_str().filter(|s| !s.is_empty()) else {
