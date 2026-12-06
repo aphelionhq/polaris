@@ -4,11 +4,12 @@
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const CATALOG_VERSION: u64 = 3;
 const LIMIT_TOLERANCE: f64 = 0.1;
+const MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Polaris provider id -> models.dev provider id.
 pub fn provider_alias(provider: &str) -> &str {
@@ -40,7 +41,8 @@ pub struct CatalogData {
 struct CachedCatalog {
     path: PathBuf,
     mtime: Option<SystemTime>,
-    data: CatalogData,
+    checked_at: Instant,
+    data: Arc<CatalogData>,
 }
 
 fn cache() -> &'static Mutex<Option<CachedCatalog>> {
@@ -117,18 +119,28 @@ fn parse_catalog_value(parsed: &Value) -> CatalogData {
     data
 }
 
-pub fn load_catalog_at(path: &Path) -> CatalogData {
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+pub fn load_catalog_at(path: &Path) -> Arc<CatalogData> {
     if let Ok(guard) = cache().lock()
         && let Some(c) = guard.as_ref()
+        && c.path == path
+        && c.mtime.is_some()
+        && c.checked_at.elapsed() < MTIME_CHECK_INTERVAL
+    {
+        return Arc::clone(&c.data);
+    }
+
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Ok(mut guard) = cache().lock()
+        && let Some(c) = guard.as_mut()
         && c.path == path
         && c.mtime == mtime
         && mtime.is_some()
     {
-        return c.data.clone();
+        c.checked_at = Instant::now();
+        return Arc::clone(&c.data);
     }
 
-    let data = if mtime.is_some() {
+    let parsed = if mtime.is_some() {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -137,12 +149,14 @@ pub fn load_catalog_at(path: &Path) -> CatalogData {
     } else {
         CatalogData::default()
     };
+    let data = Arc::new(parsed);
 
     if let Ok(mut guard) = cache().lock() {
         *guard = Some(CachedCatalog {
             path: path.to_path_buf(),
             mtime,
-            data: data.clone(),
+            checked_at: Instant::now(),
+            data: Arc::clone(&data),
         });
     }
     data
@@ -443,9 +457,15 @@ mod tests {
             "prices": { "custom:demo": { "input": 1.2, "output": 4.8 } }
         });
         write_atomic(&file, &payload.to_string()).unwrap();
+        let first = load_catalog_at(&file);
+        let second = load_catalog_at(&file);
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(get_catalog_modalities_at(&file, "custom", "org/Demo:free").unwrap()["vision"], true);
         assert_eq!(get_catalog_limits_at(&file, "custom", "org/Demo:free").unwrap()["contextWindow"], 512000);
         assert_eq!(get_catalog_pricing_at(&file, "custom", "org/Demo:free").unwrap()["input"], 1.2);
+        invalidate_catalog();
+        let reloaded = load_catalog_at(&file);
+        assert!(!Arc::ptr_eq(&first, &reloaded));
         invalidate_catalog();
         let _ = std::fs::remove_dir_all(&dir);
     }
