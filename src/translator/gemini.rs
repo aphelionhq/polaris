@@ -1,5 +1,6 @@
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::translator::concerns::{
     adjust_max_tokens, build_chunk, collapse_text_parts, encode_data_uri, ensure_tool_call_ids,
@@ -93,13 +94,9 @@ pub fn gemini_to_openai_request(
                     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
                         content_parts.push(json!({ "type": openai_block::TEXT, "text": text }));
                     } else if let Some(inline) = part.get("inlineData") {
-                        let mime = inline.get("mimeType").and_then(|v| v.as_str());
-                        let data = inline.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                        let url = encode_data_uri(mime, data);
-                        content_parts.push(json!({
-                            "type": openai_block::IMAGE_URL,
-                            "image_url": { "url": url }
-                        }));
+                        if let Ok(block) = decode_inline_data(inline) {
+                            content_parts.push(block);
+                        }
                     } else if let Some(fr) = part.get("functionResponse") {
                         let name = fr.get("name").and_then(|v| v.as_str()).unwrap_or("");
                         let tc_id = call_name_to_ids
@@ -234,58 +231,450 @@ fn default_safety_settings() -> Value {
     ])
 }
 
-pub fn clean_json_schema_for_gemini(schema: &Value) -> Value {
-    let Some(obj) = schema.as_object() else {
-        return schema.clone();
+fn extract_mime_charset(mime_type: &str) -> String {
+    for param in mime_type.split(';').skip(1) {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("charset") {
+            let trimmed = v.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase();
+            }
+        }
+    }
+    "utf-8".to_string()
+}
+
+fn is_text_inline_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json")
+        || mime == "application/xml"
+        || mime.ends_with("+xml")
+        || mime == "application/yaml"
+        || mime == "application/x-yaml"
+}
+
+fn decode_bytes_with_charset(bytes: &[u8], charset: &str) -> Result<String, String> {
+    match charset {
+        "utf-8" | "utf8" => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "Invalid inline text data or charset".to_string()),
+        "us-ascii" | "ascii" => {
+            if bytes.is_ascii() {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            } else {
+                Err("Invalid inline text data or charset".to_string())
+            }
+        }
+        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" => {
+            Ok(bytes.iter().map(|&b| char::from(b)).collect())
+        }
+        "utf-16le" | "utf-16" => {
+            if !bytes.len().is_multiple_of(2) {
+                return Err("Invalid inline text data or charset".to_string());
+            }
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).map_err(|_| "Invalid inline text data or charset".to_string())
+        }
+        "utf-16be" => {
+            if !bytes.len().is_multiple_of(2) {
+                return Err("Invalid inline text data or charset".to_string());
+            }
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).map_err(|_| "Invalid inline text data or charset".to_string())
+        }
+        _ => Err("Invalid inline text data or charset".to_string()),
+    }
+}
+
+pub fn decode_inline_data(inline: &Value) -> Result<Value, String> {
+    let Some(data) = inline.get("data").and_then(Value::as_str) else {
+        return Err("Invalid inline data payload".to_string());
     };
-    let mut cleaned = Map::new();
-    const UNSUPPORTED: &[&str] = &[
-        "$schema",
-        "additionalProperties",
-        "default",
-        "exclusiveMaximum",
-        "exclusiveMinimum",
-        "$defs",
-        "definitions",
-        "$id",
-        "$ref",
-        "title",
-    ];
-    for (k, v) in obj {
-        if UNSUPPORTED.contains(&k.as_str()) {
+    let mime_raw = inline
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mime = mime_raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        return Ok(json!({
+            "type": openai_block::IMAGE_URL,
+            "image_url": { "url": encode_data_uri(Some(&mime), data) }
+        }));
+    }
+    if is_text_inline_mime(&mime) {
+        let compact: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|_| "Invalid inline text data or charset".to_string())?;
+        let charset = extract_mime_charset(mime_raw);
+        let text = decode_bytes_with_charset(&bytes, &charset)?;
+        return Ok(json!({
+            "type": openai_block::TEXT,
+            "text": text
+        }));
+    }
+    Err("Unsupported inline data media type".to_string())
+}
+
+pub fn validate_antigravity_inline_data(body: &Value) -> Result<(), String> {
+    let contents = body
+        .get("request")
+        .and_then(|r| r.get("contents"))
+        .or_else(|| body.get("contents"))
+        .and_then(Value::as_array);
+    let Some(contents) = contents else {
+        return Ok(());
+    };
+    for content in contents {
+        let Some(parts) = content.get("parts").and_then(Value::as_array) else {
             continue;
-        }
-        if k == "type" {
-            if let Some(arr) = v.as_array() {
-                if let Some(first_non_null) = arr
-                    .iter()
-                    .find_map(|x| x.as_str().filter(|s| *s != "null"))
-                {
-                    cleaned.insert(k.clone(), json!(first_non_null));
-                }
-                continue;
+        };
+        for part in parts {
+            if let Some(inline) = part.get("inlineData") {
+                decode_inline_data(inline)?;
             }
         }
-        if k == "properties" {
-            if let Some(props) = v.as_object() {
-                let mut new_props = Map::new();
-                for (pk, pv) in props {
-                    new_props.insert(pk.clone(), clean_json_schema_for_gemini(pv));
-                }
-                cleaned.insert(k.clone(), Value::Object(new_props));
-                continue;
+    }
+    Ok(())
+}
+
+const GEMINI_SCHEMA_TYPES: &[&str] = &["string", "number", "integer", "boolean", "object", "array"];
+const GEMINI_SCHEMA_FIELDS: &[&str] = &[
+    "type",
+    "description",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "nullable",
+    "minimum",
+    "maximum",
+    "pattern",
+    "propertyOrdering",
+];
+
+fn visit_subschemas<F>(obj: &mut Map<String, Value>, f: &F)
+where
+    F: Fn(&mut Value),
+{
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for child in props.values_mut() {
+            f(child);
+        }
+    }
+    if let Some(items) = obj.get_mut("items").filter(|v| v.is_object()) {
+        f(items);
+    }
+    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+        if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                f(item);
             }
         }
-        if k == "items" {
-            cleaned.insert(k.clone(), clean_json_schema_for_gemini(v));
-            continue;
+    }
+}
+
+fn merge_all_of(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(items)) = obj.remove("allOf") {
+        let mut merged_props = Map::new();
+        let mut merged_req: Vec<Value> = Vec::new();
+        for item in items {
+            let Some(item_obj) = item.as_object() else {
+                continue;
+            };
+            if let Some(props) = item_obj.get("properties").and_then(Value::as_object) {
+                for (k, v) in props {
+                    merged_props.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(req) = item_obj.get("required").and_then(Value::as_array) {
+                merged_req.extend(req.iter().cloned());
+            }
         }
-        cleaned.insert(k.clone(), v.clone());
+        if !merged_props.is_empty() {
+            let existing = obj
+                .entry("properties")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(existing_map) = existing.as_object_mut() {
+                for (k, v) in merged_props {
+                    existing_map.insert(k, v);
+                }
+            }
+        }
+        if !merged_req.is_empty() {
+            let mut next_req = obj
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            next_req.extend(merged_req);
+            obj.insert("required".to_string(), Value::Array(next_req));
+        }
     }
-    if !cleaned.contains_key("type") && cleaned.contains_key("properties") {
-        cleaned.insert("type".to_string(), json!("object"));
+    visit_subschemas(obj, &merge_all_of);
+}
+
+fn convert_prefix_items(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(prefix_items)) = obj.remove("prefixItems") {
+        let variants: Vec<Value> = prefix_items
+            .into_iter()
+            .filter(|s| s.is_object() && s.get("type").and_then(Value::as_str) != Some("null"))
+            .collect();
+        if !obj.contains_key("items") && !variants.is_empty() {
+            if variants.len() == 1 {
+                obj.insert("items".to_string(), variants.into_iter().next().unwrap());
+            } else {
+                obj.insert("items".to_string(), json!({ "anyOf": variants }));
+            }
+        }
     }
-    Value::Object(cleaned)
+    visit_subschemas(obj, &convert_prefix_items);
+}
+
+fn select_best_variant(items: &[&Value]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_score = -1i32;
+    for (idx, item) in items.iter().enumerate() {
+        let t = item.get("type").and_then(Value::as_str);
+        let score = if t == Some("object") || item.get("properties").is_some_and(Value::is_object) {
+            3
+        } else if t == Some("array") || item.get("items").is_some_and(Value::is_object) {
+            2
+        } else if t.is_some() {
+            1
+        } else {
+            0
+        };
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn flatten_any_of_one_of(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for keyword in ["anyOf", "oneOf"] {
+        let Some(arr) = obj.get(keyword).and_then(Value::as_array) else {
+            continue;
+        };
+        let non_null: Vec<&Value> = arr
+            .iter()
+            .filter(|s| s.is_object() && s.get("type").and_then(Value::as_str) != Some("null"))
+            .collect();
+        if !non_null.is_empty() {
+            let best = non_null[select_best_variant(&non_null)].clone();
+            obj.remove(keyword);
+            if let Some(best_obj) = best.as_object() {
+                for (k, v) in best_obj {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    visit_subschemas(obj, &flatten_any_of_one_of);
+}
+
+fn flatten_type_arrays(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(arr) = obj.get("type").and_then(Value::as_array) {
+        let had_null = arr.iter().any(|v| v.as_str() == Some("null"));
+        let non_null: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|&t| t != "null")
+            .collect();
+        if let Some(first) = non_null.first() {
+            obj.insert("type".to_string(), json!(*first));
+            if had_null {
+                obj.insert("nullable".to_string(), json!(true));
+            }
+        } else {
+            obj.remove("type");
+        }
+    }
+    visit_subschemas(obj, &flatten_type_arrays);
+}
+
+fn value_to_js_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn finalize_gemini_schema(val: &mut Value) {
+    let Some(schema) = val.as_object_mut() else {
+        return;
+    };
+    let enum_values: Option<Vec<Value>> = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| schema.get("const").map(|v| vec![v.clone()]));
+    let raw_type = schema
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let empty = schema
+        .keys()
+        .all(|k| !GEMINI_SCHEMA_FIELDS.contains(&k.as_str()));
+    let resolved_type = if GEMINI_SCHEMA_TYPES.contains(&raw_type.as_str()) {
+        raw_type
+    } else if schema.get("properties").is_some_and(Value::is_object) {
+        "object".to_string()
+    } else if schema.get("items").is_some_and(Value::is_object) {
+        "array".to_string()
+    } else if enum_values.is_some() {
+        "string".to_string()
+    } else if empty {
+        "object".to_string()
+    } else {
+        "string".to_string()
+    };
+    schema.insert("type".to_string(), json!(resolved_type));
+
+    schema.retain(|k, _| GEMINI_SCHEMA_FIELDS.contains(&k.as_str()));
+    if !schema.get("description").is_some_and(Value::is_string) {
+        schema.remove("description");
+    }
+    if !schema.get("nullable").is_some_and(Value::is_boolean) {
+        schema.remove("nullable");
+    }
+    if resolved_type == "string"
+        && let Some(vals) = enum_values
+        && !vals.is_empty()
+    {
+        let strings: Vec<Value> = vals.iter().map(|v| json!(value_to_js_string(v))).collect();
+        schema.insert("enum".to_string(), Value::Array(strings));
+    } else {
+        schema.remove("enum");
+    }
+    if resolved_type != "string" || !schema.get("pattern").is_some_and(Value::is_string) {
+        schema.remove("pattern");
+    }
+    let numeric = resolved_type == "number" || resolved_type == "integer";
+    if !numeric || !schema.get("minimum").is_some_and(Value::is_number) {
+        schema.remove("minimum");
+    }
+    if !numeric || !schema.get("maximum").is_some_and(Value::is_number) {
+        schema.remove("maximum");
+    }
+
+    if resolved_type == "array" {
+        let needs_default = !schema
+            .get("items")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if needs_default {
+            schema.insert("items".to_string(), json!({ "type": "string" }));
+        }
+        if let Some(items) = schema.get_mut("items") {
+            finalize_gemini_schema(items);
+        }
+    } else {
+        schema.remove("items");
+    }
+
+    if resolved_type != "object" {
+        schema.remove("properties");
+        schema.remove("required");
+        schema.remove("propertyOrdering");
+        return;
+    }
+
+    let mut properties = match schema.remove("properties") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    for child in properties.values_mut() {
+        if child.is_object() {
+            finalize_gemini_schema(child);
+        } else {
+            *child = json!({ "type": "string" });
+        }
+    }
+
+    if properties.is_empty() {
+        schema.insert(
+            "properties".to_string(),
+            json!({
+                "reason": {
+                    "type": "string",
+                    "description": "Brief explanation of why you are calling this tool"
+                }
+            }),
+        );
+        schema.insert("required".to_string(), json!(["reason"]));
+        schema.remove("propertyOrdering");
+        return;
+    }
+
+    for field in ["required", "propertyOrdering"] {
+        let names = schema
+            .get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut valid = Vec::new();
+        for name in names {
+            if let Some(s) = name.as_str()
+                && properties.contains_key(s)
+                && seen.insert(s.to_string())
+            {
+                valid.push(json!(s));
+            }
+        }
+        if valid.is_empty() {
+            schema.remove(field);
+        } else {
+            schema.insert(field.to_string(), Value::Array(valid));
+        }
+    }
+    schema.insert("properties".to_string(), Value::Object(properties));
+}
+
+pub fn clean_json_schema_for_gemini(schema: &Value) -> Value {
+    if !schema.is_object() {
+        return schema.clone();
+    }
+    let mut cleaned = schema.clone();
+    merge_all_of(&mut cleaned);
+    convert_prefix_items(&mut cleaned);
+    flatten_any_of_one_of(&mut cleaned);
+    flatten_type_arrays(&mut cleaned);
+    finalize_gemini_schema(&mut cleaned);
+    cleaned
 }
 
 fn convert_openai_content_to_gemini_parts(content: &Value) -> Vec<Value> {
@@ -888,5 +1277,53 @@ pub fn openai_to_antigravity_response(
         vec![json!({ "response": Value::Object(resp) })]
     } else {
         vec![Value::Object(resp)]
+    }
+}
+
+#[cfg(test)]
+mod schema_and_inline_tests {
+    use super::*;
+
+    #[test]
+    fn schema_cleaner_preserves_parameter_names_matching_keywords() {
+        let raw = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "required": { "type": "boolean", "description": "Flag" },
+                "items": { "type": "array", "prefixItems": [{ "type": "string" }] },
+                "properties": { "type": ["string", "null"] }
+            },
+            "required": ["required", "ghost"],
+            "propertyOrdering": ["properties", "required", "missing"]
+        });
+        let clean = clean_json_schema_for_gemini(&raw);
+        assert!(clean.get("additionalProperties").is_none());
+        assert_eq!(clean["properties"]["required"]["type"], "boolean");
+        assert_eq!(clean["properties"]["items"]["items"]["type"], "string");
+        assert_eq!(clean["properties"]["properties"]["nullable"], true);
+        assert_eq!(clean["required"], json!(["required"]));
+        assert_eq!(clean["propertyOrdering"], json!(["properties", "required"]));
+    }
+
+    #[test]
+    fn decodes_text_inline_data_and_rejects_invalid_or_binary() {
+        let utf8 = base64::engine::general_purpose::STANDARD.encode("hello world");
+        assert_eq!(
+            decode_inline_data(&json!({"mimeType": "text/plain; charset=utf-8", "data": utf8})).unwrap(),
+            json!({"type": "text", "text": "hello world"})
+        );
+        let utf16 = base64::engine::general_purpose::STANDARD.encode([0x48, 0x00, 0x69, 0x00]);
+        assert_eq!(
+            decode_inline_data(&json!({"mimeType": "text/plain; charset=utf-16le", "data": utf16})).unwrap(),
+            json!({"type": "text", "text": "Hi"})
+        );
+        let bad_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe]);
+        assert!(decode_inline_data(&json!({"mimeType": "text/plain", "data": bad_utf8})).is_err());
+        assert!(decode_inline_data(&json!({"mimeType": "application/octet-stream", "data": utf8})).is_err());
+        assert_eq!(
+            decode_inline_data(&json!({"mimeType": "image/png", "data": "QUFBQQ=="})).unwrap()["type"],
+            "image_url"
+        );
     }
 }

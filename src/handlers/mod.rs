@@ -28,6 +28,8 @@ pub struct Credentials {
     pub raw_headers: HashMap<String, String>,
     #[serde(default)]
     pub runtime_transport: Option<Value>,
+    #[serde(default)]
+    pub available_account_count: usize,
 }
 
 impl Credentials {

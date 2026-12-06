@@ -2,7 +2,7 @@
 use anyhow::{Context, bail};
 use serde_json::Value;
 mod antigravity;
-mod azure;
+pub(crate) mod azure;
 pub(crate) mod deepseek_web_done_terminator;
 pub(crate) mod bedrock;
 mod chatgpt_web;
@@ -10,7 +10,7 @@ mod chatgpt_web_tools;
 mod devin_cli;
 pub(crate) mod codebuddy_cn;
 mod codebuddy_intl;
-mod codex;
+pub(crate) mod codex;
 pub(crate) mod commandcode;
 pub(crate) mod cursor;
 pub(crate) mod deepseek_web;
@@ -59,6 +59,7 @@ pub struct ExecutorRequest {
 fn retry_policy(provider: &str, status: u16) -> (usize, std::time::Duration) {
     match (provider, status) {
         ("claude", 502) => (1, std::time::Duration::ZERO),
+        ("antigravity", 504) => (0, std::time::Duration::ZERO),
         (_, 502) => (3, std::time::Duration::from_secs(3)),
         (_, 503) => (3, std::time::Duration::from_secs(2)),
         (_, 504) => (2, std::time::Duration::from_secs(3)),
@@ -160,7 +161,16 @@ async fn compat_node(client: &reqwest::Client, request: &ExecutorRequest) -> any
     send_request(client, builder.build()?, request.provider_specific_data.as_ref()).await
 }
 
-async fn send_request(client: &reqwest::Client, mut request: reqwest::Request, data: Option<&Value>) -> anyhow::Result<reqwest::Response> {
+async fn send_request(client: &reqwest::Client, request: reqwest::Request, data: Option<&Value>) -> anyhow::Result<reqwest::Response> {
+    send_request_with_timeout(client, request, data, None).await
+}
+
+async fn send_request_with_timeout(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    data: Option<&Value>,
+    header_timeout_ms: Option<u64>,
+) -> anyhow::Result<reqwest::Response> {
     if let Some(relay) = data.and_then(|v| v["vercelRelayUrl"].as_str()).map(str::trim).filter(|v| !v.is_empty()) {
         let relay = reqwest::Url::parse(relay).context("invalid relay URL")?;
         if !matches!(relay.scheme(), "http" | "https") || relay.host_str().is_none() || !relay.username().is_empty() || relay.password().is_some() {
@@ -177,7 +187,14 @@ async fn send_request(client: &reqwest::Client, mut request: reqwest::Request, d
         request.headers_mut().insert("x-relay-path", path.parse()?);
         *request.url_mut() = relay;
     }
-    client.execute(request).await.map_err(|e| e.without_url().into())
+    let fut = client.execute(request);
+    let response = match header_timeout_ms {
+        Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), fut)
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream response headers timed out after {ms}ms"))?,
+        None => fut.await,
+    };
+    response.map_err(|e| e.without_url().into())
 }
 
 #[cfg(test)]
@@ -475,6 +492,8 @@ pub async fn execute(
     if tokenplan_claude {
         builder = builder.header("anthropic-version", "2023-06-01");
     }
+    let mut ag_refusal_key: Option<String> = None;
+    let mut ag_account_id: Option<String> = None;
     if provider.id == "antigravity" {
         builder = builder.header("accept-language", "*").header("sec-fetch-mode", "cors");
         for (name, value) in antigravity::prepare(
@@ -484,6 +503,49 @@ pub async fn execute(
             request.provider_specific_data.as_ref(),
         )? {
             builder = builder.header(name, value);
+        }
+        if request.body["project"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            let body = serde_json::json!({
+                "error": {
+                    "code": 422,
+                    "message": antigravity::MISSING_PROJECT_ID_MSG,
+                    "status": "INVALID_ARGUMENT"
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let rebuilt = axum::http::Response::builder()
+                .status(422)
+                .header("content-type", "application/json")
+                .body(reqwest::Body::from(body))?;
+            return Ok(reqwest::Response::from(rebuilt));
+        }
+        ag_account_id = request
+            .connection_id
+            .clone()
+            .or_else(|| {
+                request
+                    .provider_specific_data
+                    .as_ref()
+                    .and_then(|d| d.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        ag_refusal_key = crate::services::antigravity_429_guard::fingerprint_antigravity_request(
+            ag_account_id.as_deref(),
+            &request.body,
+        );
+        if let Some(key) = ag_refusal_key.as_deref()
+            && let Some((rem_ms, strikes)) = crate::services::antigravity_429_guard::get_active_refusal(key)
+        {
+            let (status, retry_after, body_json) =
+                crate::services::antigravity_429_guard::build_refusal_replay_body(rem_ms, strikes);
+            let rebuilt = axum::http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .header("retry-after", retry_after.to_string())
+                .body(reqwest::Body::from(body_json.to_string().into_bytes()))?;
+            return Ok(reqwest::Response::from(rebuilt));
         }
     }
     if provider.id == "gemini-cli" {
@@ -648,18 +710,145 @@ pub async fn execute(
     {
         builder = builder.header("x-claude-code-session-id", session);
     }
+    let header_timeout_ms = matches!(provider.id.as_str(), "minimax-code" | "minimax-code-global")
+        .then(crate::config::minimax_code_response_headers_timeout_ms);
+    let ag_429_budget = (provider.id == "antigravity")
+        .then(crate::services::antigravity_429_guard::get_antigravity_429_attempt_budget)
+        .unwrap_or(0);
+    let mut ag_429_count = 0usize;
     let outgoing = builder.body(serde_json::to_vec(&request.body)?).build()?;
     let mut attempts = 0;
     let response = loop {
         let cloned = outgoing.try_clone().context("upstream request cannot be retried")?;
-        let result = send_request(client, cloned, request.provider_specific_data.as_ref()).await;
+        let result = send_request_with_timeout(
+            client,
+            cloned,
+            request.provider_specific_data.as_ref(),
+            header_timeout_ms,
+        )
+        .await;
         let status = result.as_ref().map(|r| r.status().as_u16()).unwrap_or(502);
+        if provider.id == "antigravity" && status == 429 {
+            ag_429_count += 1;
+            if ag_429_count >= ag_429_budget {
+                break result?;
+            }
+        }
         let (limit, delay) = retry_policy(&provider.id, status);
         if attempts >= limit || result.as_ref().is_err_and(|e| e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)) {
             break result?;
         }
         attempts += 1;
         tokio::time::sleep(delay).await;
+    };
+    let response = if provider.id == "antigravity"
+        && response.status().as_u16() == 429
+        && !antigravity::is_image_model(&request.model)
+    {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let retry_hint_ms = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(|secs| secs * 1000);
+        let bytes = response.bytes().await?;
+        let text = String::from_utf8_lossy(&bytes);
+        if antigravity::is_prompt_rejection(429, &text) {
+            if let Some(key) = ag_refusal_key.as_deref() {
+                crate::services::antigravity_429_guard::remember_refusal(key, retry_hint_ms);
+            }
+            if ag_429_count < ag_429_budget
+                && antigravity::move_system_instruction_to_contents(&mut request.body)
+            {
+                tracing::warn!(
+                    "ANTIGRAVITY system prompt rejected (fingerprinted third-party text); retrying once with system text in first user turn"
+                );
+                let mut moved_req = outgoing
+                    .try_clone()
+                    .context("upstream request cannot be retried")?;
+                *moved_req.body_mut() = Some(reqwest::Body::from(serde_json::to_vec(&request.body)?));
+                let moved_resp = send_request_with_timeout(
+                    client,
+                    moved_req,
+                    request.provider_specific_data.as_ref(),
+                    None,
+                )
+                .await?;
+                if moved_resp.status().as_u16() == 429 {
+                    let moved_headers = moved_resp.headers().clone();
+                    let moved_hint_ms = moved_headers
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .map(|secs| secs * 1000);
+                    let moved_bytes = moved_resp.bytes().await?;
+                    let moved_text = String::from_utf8_lossy(&moved_bytes);
+                    let is_rejected = antigravity::is_prompt_rejection(429, &moved_text);
+                    if is_rejected {
+                        if let Some(key) = ag_refusal_key.as_deref() {
+                            crate::services::antigravity_429_guard::remember_refusal(key, moved_hint_ms);
+                        }
+                        if let Some(moved_key) = crate::services::antigravity_429_guard::fingerprint_antigravity_request(
+                            ag_account_id.as_deref(),
+                            &request.body,
+                        ) {
+                            crate::services::antigravity_429_guard::remember_refusal(&moved_key, moved_hint_ms);
+                        }
+                    }
+                    let (final_status, final_bytes) = if is_rejected {
+                        (
+                            400,
+                            serde_json::json!({
+                                "error": {
+                                    "code": 400,
+                                    "message": antigravity::ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
+                                    "status": "INVALID_ARGUMENT"
+                                }
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        (429, moved_bytes.to_vec())
+                    };
+                    let mut rebuilt = axum::http::Response::builder().status(final_status);
+                    for (name, value) in &moved_headers {
+                        if name != reqwest::header::CONTENT_LENGTH && name != reqwest::header::CONTENT_ENCODING {
+                            rebuilt = rebuilt.header(name, value);
+                        }
+                    }
+                    reqwest::Response::from(rebuilt.body(reqwest::Body::from(final_bytes))?)
+                } else {
+                    moved_resp
+                }
+            } else {
+                let err_bytes = serde_json::json!({
+                    "error": {
+                        "code": 400,
+                        "message": antigravity::ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
+                        "status": "INVALID_ARGUMENT"
+                    }
+                })
+                .to_string()
+                .into_bytes();
+                let mut rebuilt = axum::http::Response::builder().status(400);
+                for (name, value) in &headers {
+                    if name != reqwest::header::CONTENT_LENGTH && name != reqwest::header::CONTENT_ENCODING {
+                        rebuilt = rebuilt.header(name, value);
+                    }
+                }
+                reqwest::Response::from(rebuilt.body(reqwest::Body::from(err_bytes))?)
+            }
+        } else {
+            let mut rebuilt = axum::http::Response::builder().status(status.as_u16());
+            for (name, value) in &headers {
+                rebuilt = rebuilt.header(name, value);
+            }
+            reqwest::Response::from(rebuilt.body(reqwest::Body::from(bytes.to_vec()))?)
+        }
+    } else {
+        response
     };
     let response = if provider.id == "github"
         && !github_claude
@@ -1855,7 +2044,13 @@ mod tests {
             assert_eq!(body["userAgent"], "antigravity");
             assert!(body["requestId"].as_str().unwrap().starts_with("agent/"));
             assert!(body.get("requestType").is_none());
-            assert_eq!(body["request"], json!({"contents":[{"role":"user","parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":64000,"thinkingConfig":{"thinkingLevel":"high","includeThoughts":true}},"sessionId":"123"}));
+            assert_eq!(body["request"]["contents"], json!([{"role":"user","parts":[{"text":"ping"}]}]));
+            assert_eq!(body["request"]["generationConfig"], json!({"maxOutputTokens":64000,"thinkingConfig":{"thinkingLevel":"high","includeThoughts":true}}));
+            assert_eq!(body["request"]["sessionId"], "123");
+            assert_eq!(body["request"]["labels"]["used_claude"], "false");
+            assert_eq!(body["request"]["labels"]["used_claude_conservative"], "false");
+            assert_eq!(body["request"]["labels"]["last_step_index"], "0");
+            assert!(body["request"]["labels"]["trajectory_id"].as_str().is_some_and(|s| !s.is_empty()));
         }
         task.abort();
     }
@@ -1925,6 +2120,68 @@ mod tests {
             "VALIDATED"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_missing_project_returns_422_and_bare_429_replays() {
+        let resp_422 = execute(
+            &reqwest::Client::new(),
+            ExecutorRequest {
+                provider: "antigravity".into(),
+                model: "claude-sonnet-4-6".into(),
+                body: json!({"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}),
+                stream: false,
+                access_token: Some("tok".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_422.status().as_u16(), 422);
+
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(post(move || {
+            let hits = hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}).to_string(),
+                )
+            }
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let req = ExecutorRequest {
+            provider: "antigravity".into(),
+            model: "claude-sonnet-4-6".into(),
+            body: json!({"request":{"systemInstruction":{"parts":[{"text":"Custom sys"}]},"contents":[{"role":"user","parts":[{"text":"unique-prompt-429-replay"}]}]}}),
+            stream: false,
+            access_token: Some("tok".into()),
+            base_url: Some(base),
+            connection_id: Some("conn-429-replay-test".into()),
+            provider_specific_data: Some(json!({"projectId":"p1"})),
+            ..Default::default()
+        };
+        let r1 = execute(&reqwest::Client::new(), req.clone()).await.unwrap();
+        assert_eq!(r1.status().as_u16(), 400);
+        // Budget default is 2: 1 initial attempt + 1 moved-system attempt.
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // Identical retry must replay locally without calling upstream.
+        let r2 = execute(&reqwest::Client::new(), req).await.unwrap();
+        assert_eq!(r2.status().as_u16(), 429);
+        assert!(r2.headers().contains_key("retry-after"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    #[test]
+    fn antigravity_504_never_retries_same_url() {
+        assert_eq!(retry_policy("antigravity", 504).0, 0);
     }
 
     #[tokio::test]

@@ -657,9 +657,17 @@ pub(crate) async fn build_models_list_filtered(
             }
         }
     }
+    let mut azure_pooled: Vec<String> = Vec::new();
     let mut active = Vec::new();
     let mut seen_providers = HashSet::new();
     for (provider, conn) in connections {
+        if provider == "azure" {
+            for dep in crate::executors::azure::get_azure_deployment_pool(Some(&conn["providerSpecificData"])) {
+                if !azure_pooled.contains(&dep) {
+                    azure_pooled.push(dep);
+                }
+            }
+        }
         if seen_providers.insert(provider.clone()) { active.push((provider, conn)); }
     }
     for p in crate::providers::all().iter().filter(|p| p.no_auth_free) {
@@ -676,9 +684,27 @@ pub(crate) async fn build_models_list_filtered(
                 (m.id.as_str(), kind)
             }).collect()
         }).unwrap_or_default();
-        let enabled = conn["providerSpecificData"]["enabledModels"].as_array().filter(|a| !a.is_empty());
+        let enabled: Option<Vec<String>> = {
+            let mut list: Vec<String> = conn["providerSpecificData"]["enabledModels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if provider == "azure" {
+                for dep in &azure_pooled {
+                    if !list.contains(dep) {
+                        list.push(dep.clone());
+                    }
+                }
+            }
+            (!list.is_empty()).then_some(list)
+        };
         let mut ids: Vec<String> = if let Some(enabled) = enabled {
-            enabled.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned).collect()
+            enabled
         } else if let Some(live) = crate::api::routes::mgmt_providers::live_models(&provider, &conn, false).await.filter(|m| !m.is_empty()) {
             live.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect()
         } else {
@@ -1012,13 +1038,24 @@ impl ChatHooks for Hooks {
                 let proxy = crate::services::connection_proxy::resolve_connection_proxy_config(&json!({"proxyPoolId":pool_id}), pool.as_ref().map(Some).map_err(|_| ()));
                 return Some(Credentials { connection_id: "noauth".into(), access_token: Some("public".into()), provider_specific_data: proxy, ..Default::default() });
             }
-            let candidate = {
+            let select_candidate = || -> Option<((String, Option<String>, String), usize)> {
                 let db = self.state.db.lock().ok()?;
                 let mut st = db.prepare("SELECT id,name,data FROM providerConnections WHERE provider=?1 AND isActive=1 ORDER BY priority ASC").ok()?;
-                let rows = st
+                let all_rows: Vec<(String, Option<String>, String)> = st
                     .query_map([provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))
-                    .ok()?;
-                let mut candidates: Vec<_> = rows.flatten().filter(|row| {
+                    .ok()?
+                    .flatten()
+                    .collect();
+                let azure_pool_owns_model = provider == "azure"
+                    && !model.is_empty()
+                    && all_rows.iter().any(|row| {
+                        crate::crypto::parse_data(&row.2).is_some_and(|d| {
+                            crate::executors::azure::get_azure_deployment_pool(Some(&d["providerSpecificData"]))
+                                .iter()
+                                .any(|m| m == model)
+                        })
+                    });
+                let mut candidates: Vec<_> = all_rows.into_iter().filter(|row| {
                     if excluded.contains(&row.0) { return false; }
                     if provider == "antigravity" && crate::services::antigravity_quota::blocked(&row.0, model) { return false; }
                     let Some(data) = crate::crypto::parse_data(&row.2) else { return false };
@@ -1029,6 +1066,17 @@ impl ChatHooks for Hooks {
                         let psd = &data["providerSpecificData"];
                         let account_bound = matches!(psd["authMethod"].as_str(), Some("api_key" | "idc" | "external_idp"));
                         if !account_bound && psd["profileArnUnresolved"] == true && psd["profileArn"].as_str().is_none_or(str::is_empty) { return false; }
+                    }
+                    // Upstream azureDeployment.js: deployment-pool connections match configured pool names.
+                    if provider == "azure" && !model.is_empty() {
+                        let psd = &data["providerSpecificData"];
+                        if psd["deploymentMode"].as_str() == Some("pool") {
+                            if !crate::executors::azure::get_azure_deployment_pool(Some(psd)).iter().any(|m| m == model) {
+                                return false;
+                            }
+                        } else if azure_pool_owns_model && psd["deployment"].as_str() != Some(model) {
+                            return false;
+                        }
                     }
                     // Upstream auth.js: Codex accounts with an enabledModels list only serve those models.
                     if provider == "codex" && let Some(enabled) = data["providerSpecificData"]["enabledModels"].as_array().filter(|a| !a.is_empty()) && !model.is_empty() && !enabled.iter().any(|m| m.as_str() == Some(model)) { return false; }
@@ -1098,7 +1146,22 @@ impl ChatHooks for Hooks {
                         }
                     }
                 }
-                candidates.into_iter().next()?
+                let available_account_count = candidates.len();
+                candidates.into_iter().next().map(|c| (c, available_account_count))
+            };
+            let (candidate, available_account_count) = match select_candidate() {
+                Some(found) => found,
+                None if provider == "codex"
+                    && crate::services::codex_quota_recovery::recover_codex_rate_limit_locks(
+                        &self.state,
+                        provider,
+                        model,
+                    )
+                    .await =>
+                {
+                    select_candidate()?
+                }
+                None => return None,
             };
             let mut data: Value = crate::crypto::parse_data(&candidate.2)?;
             // Proactive refresh like upstream checkAndRefreshToken. On failure keep the old token
@@ -1145,6 +1208,7 @@ impl ChatHooks for Hooks {
                 api_key: data["apiKey"].as_str().map(str::to_owned),
                 expires_at: data["expiresAt"].as_str().map(str::to_owned),
                 provider_specific_data: Value::Object(specific),
+                available_account_count,
                 ..Default::default()
             })
         })
@@ -1154,6 +1218,9 @@ impl ChatHooks for Hooks {
     }
     fn on_account_error_with_reset<'a>(&'a self, connection_id: &'a str, model: &'a str, status: u16, message: &'a str, reset_ms_override: Option<u64>) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            if crate::services::antigravity_429_guard::is_request_scoped_refusal(status, message) {
+                return false;
+            }
             let antigravity_token = self.state.db.lock().ok().and_then(|db| db.query_row("SELECT provider,data FROM providerConnections WHERE id=?1", [connection_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()).and_then(|(p, raw)| (p == "antigravity" && matches!(status, 409 | 429)).then(|| crate::crypto::parse_data(&raw)?.get("accessToken")?.as_str().map(str::to_owned)).flatten());
             if let Some(token) = antigravity_token { crate::services::antigravity_quota::on_error(connection_id, model, &token).await; }
             let fallback = matches!(status, 401..=404 | 408 | 409 | 429 | 500..=599)

@@ -261,6 +261,38 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         let provider = providers::lookup(provider_input)
             .map(|p| p.id.clone())
             .unwrap_or_else(|| provider_input.to_owned());
+        let forward_body = if provider == "firecrawl" {
+            let mut valid = true;
+            let requested: Vec<String> = if let Some(arr) = body["formats"].as_array() {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                vec![body["format"].as_str().unwrap_or("markdown").to_owned()]
+            };
+            if requested.is_empty()
+                || requested.iter().any(|f| f != "markdown" && f != "html")
+            {
+                valid = false;
+            }
+            if !valid {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "Unsupported output format for firecrawl (allowed: markdown, html)",
+                    "invalid_request_error",
+                );
+            }
+            let mut normalized = body.clone();
+            if body["formats"].as_array().is_none()
+                && let Some(obj) = normalized.as_object_mut()
+            {
+                obj.insert("formats".into(), json!(requested));
+            }
+            normalized
+        } else {
+            body.clone()
+        };
         return for_each_account(
             &s,
             &provider,
@@ -269,7 +301,7 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             || err(StatusCode::SERVICE_UNAVAILABLE, "No credentials", "unavailable_error"),
             |creds| {
                 let s = &s;
-                let body = &body;
+                let body = &forward_body;
                 let provider = &provider;
                 async move {
                     if let Some(creds) = creds {
@@ -813,5 +845,18 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["content"], "fetch-ok-2");
+
+        // 9. Firecrawl v2 format validation rejects unsupported "text" locally
+        let (app_fc, db_fc) = app();
+        insert_conn(&db_fc, "fc-1", "firecrawl", 1, "fc-key", "http://127.0.0.1:1");
+        let (st, _) = call(
+            app_fc,
+            Request::post("/v1/web/fetch")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"provider":"firecrawl","url":"https://1.1.1.1/","format":"text"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 }

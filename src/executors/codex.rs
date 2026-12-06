@@ -169,6 +169,218 @@ pub fn normalize_codex_tools(body: &mut Map<String, Value>) {
     }
 }
 
+pub const CODEX_SSE_BOOTSTRAP_MAX_EVENTS: usize = 16;
+const CODEX_SSE_PEEK_BYTES: usize = 64 * 1024;
+const CODEX_MODEL_CAPACITY_MESSAGE: &str = "Selected model is at capacity";
+
+const CODEX_SSE_HANDSHAKE_TYPES: &[&str] = &[
+    "response.created",
+    "response.in_progress",
+    "codex.rate_limits",
+    "codex.response.metadata",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapFrameKind {
+    Comment,
+    Handshake,
+    Overload { matched: String, message: String },
+    Terminal,
+    Output,
+}
+
+pub enum CodexPeekResult {
+    Overload { message: String },
+    Stream { buffered: Vec<u8>, response: reqwest::Response },
+    Error(String),
+}
+
+pub fn split_sse_frames(pending: &mut String, decoded: &str) -> Vec<String> {
+    pending.push_str(decoded);
+    let tail_cr = pending.ends_with('\r');
+    let body = if tail_cr {
+        &pending[..pending.len() - 1]
+    } else {
+        pending.as_str()
+    };
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parts: Vec<String> = normalized.split("\n\n").map(str::to_owned).collect();
+    let last = parts.pop().unwrap_or_default();
+    *pending = if tail_cr { format!("{last}\r") } else { last };
+    parts
+}
+
+fn codex_overload_pattern(error_body: Option<&Value>) -> Option<String> {
+    let eb = error_body?;
+    if let Some(s) = eb.as_str() {
+        let lower = s.to_ascii_lowercase();
+        for p in [
+            "selected model is at capacity",
+            "model_at_capacity",
+            "server_is_overloaded",
+            "service_unavailable_error",
+        ] {
+            if lower.contains(p) {
+                return Some(p.to_owned());
+            }
+        }
+        return None;
+    }
+    let typ = eb.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let code = eb.get("code").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    if typ == "service_unavailable_error" || code == "server_is_overloaded" {
+        return Some(if !code.is_empty() { code } else { typ });
+    }
+    if typ == "rate_limit_error" || code == "rate_limit_exceeded" {
+        return Some(if !code.is_empty() { code } else { typ });
+    }
+    let msg = eb.get("message").and_then(Value::as_str).unwrap_or("");
+    let combined = format!("{typ} {code} {msg}").to_ascii_lowercase();
+    for p in [
+        "selected model is at capacity",
+        "model_at_capacity",
+        "server_is_overloaded",
+        "service_unavailable_error",
+    ] {
+        if combined.contains(p) {
+            return Some(p.to_owned());
+        }
+    }
+    None
+}
+
+pub fn classify_bootstrap_frame(frame: &str) -> BootstrapFrameKind {
+    let normalized = frame.replace("\r\n", "\n").replace('\r', "\n");
+    let mut data_lines = Vec::new();
+    let mut header_event = "";
+    for line in normalized.split('\n') {
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            header_event = rest.trim();
+        }
+    }
+    if data_lines.is_empty() {
+        return BootstrapFrameKind::Comment;
+    }
+    let data = data_lines.join("\n");
+    if data.trim().is_empty() {
+        return BootstrapFrameKind::Comment;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&data) else {
+        return BootstrapFrameKind::Output;
+    };
+    let event_type = if !header_event.is_empty() {
+        header_event
+    } else {
+        payload.get("type").and_then(Value::as_str).unwrap_or("")
+    };
+    let error_body = if event_type == "response.failed" {
+        payload
+            .get("response")
+            .and_then(|r| r.get("error"))
+            .or_else(|| payload.get("error"))
+    } else {
+        payload
+            .get("error")
+            .or_else(|| (payload.get("type").and_then(Value::as_str) == Some("error")).then_some(&payload))
+    };
+    if error_body.is_some() || event_type == "error" || event_type == "response.failed" {
+        if let Some(matched) = codex_overload_pattern(error_body) {
+            let message = error_body
+                .and_then(|eb| {
+                    eb.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| eb.get("message").and_then(Value::as_str).map(str::to_owned))
+                })
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| matched.clone());
+            return BootstrapFrameKind::Overload { matched, message };
+        }
+        return BootstrapFrameKind::Terminal;
+    }
+    if CODEX_SSE_HANDSHAKE_TYPES.contains(&event_type) {
+        return BootstrapFrameKind::Handshake;
+    }
+    BootstrapFrameKind::Output
+}
+
+pub(crate) async fn peek_startup_overload(
+    mut response: reqwest::Response,
+    account_count: usize,
+) -> CodexPeekResult {
+    let bootstrap = account_count != 1;
+    let mut buffered = Vec::new();
+    let mut pending = String::new();
+    let mut buffered_handshakes = 0usize;
+
+    while buffered.len() < CODEX_SSE_PEEK_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                buffered.extend_from_slice(&chunk);
+                let decoded = String::from_utf8_lossy(&chunk);
+                let mut release = false;
+                for frame in split_sse_frames(&mut pending, &decoded) {
+                    if frame.trim().is_empty() {
+                        continue;
+                    }
+                    match classify_bootstrap_frame(&frame) {
+                        BootstrapFrameKind::Overload { message, .. } => {
+                            return CodexPeekResult::Overload {
+                                message: if message.is_empty() {
+                                    CODEX_MODEL_CAPACITY_MESSAGE.to_owned()
+                                } else {
+                                    message
+                                },
+                            };
+                        }
+                        BootstrapFrameKind::Comment => {}
+                        BootstrapFrameKind::Handshake if !bootstrap => {
+                            release = true;
+                            break;
+                        }
+                        BootstrapFrameKind::Handshake => {
+                            buffered_handshakes += 1;
+                            if buffered_handshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS {
+                                release = true;
+                                break;
+                            }
+                        }
+                        BootstrapFrameKind::Terminal | BootstrapFrameKind::Output => {
+                            release = true;
+                            break;
+                        }
+                    }
+                }
+                if release {
+                    break;
+                }
+            }
+            Ok(None) => {
+                if !pending.trim().is_empty()
+                    && let BootstrapFrameKind::Overload { message, .. } =
+                        classify_bootstrap_frame(&pending)
+                {
+                    return CodexPeekResult::Overload {
+                        message: if message.is_empty() {
+                            CODEX_MODEL_CAPACITY_MESSAGE.to_owned()
+                        } else {
+                            message
+                        },
+                    };
+                }
+                break;
+            }
+            Err(e) => return CodexPeekResult::Error(e.to_string()),
+        }
+    }
+
+    CodexPeekResult::Stream { buffered, response }
+}
+
 pub fn prepare(
     body: &mut Value,
     provider_specific_data: Option<&Value>,
@@ -358,5 +570,63 @@ mod tests {
         assert_eq!(body["include"][0], "reasoning.encrypted_content");
         assert!(headers.iter().any(|(k, v)| *k == "originator" && v == "codex_cli_rs"));
         assert!(headers.iter().any(|(k, v)| *k == "ChatGPT-Account-ID" && v == "acct_42"));
+    }
+
+    #[test]
+    fn bootstrap_classifier_separates_handshake_overload_terminal_and_output() {
+        assert_eq!(
+            classify_bootstrap_frame(": keepalive\n"),
+            BootstrapFrameKind::Comment
+        );
+        assert_eq!(
+            classify_bootstrap_frame("event: response.created\ndata: {\"type\":\"response.created\"}"),
+            BootstrapFrameKind::Handshake
+        );
+        assert!(matches!(
+            classify_bootstrap_frame("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}}"),
+            BootstrapFrameKind::Overload { .. }
+        ));
+        assert_eq!(
+            classify_bootstrap_frame("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_request\",\"message\":\"bad\"}}}"),
+            BootstrapFrameKind::Terminal
+        );
+        assert_eq!(
+            classify_bootstrap_frame("event: response.output_text.delta\ndata: {\"delta\":\"hi\"}"),
+            BootstrapFrameKind::Output
+        );
+
+        let mut pending = String::new();
+        let f1 = split_sse_frames(&mut pending, "data: 1\n\r\ndata: 2\r");
+        assert_eq!(f1, vec!["data: 1"]);
+        assert_eq!(pending, "data: 2\r");
+    }
+
+    #[tokio::test]
+    async fn peek_startup_overload_handles_multi_vs_single_account() {
+        let sse = "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_at_capacity\",\"message\":\"Selected model is at capacity\"}}}\n\n";
+        let resp_multi = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::from(sse))
+                .unwrap(),
+        );
+        assert!(matches!(
+            peek_startup_overload(resp_multi, 2).await,
+            CodexPeekResult::Overload { .. }
+        ));
+
+        let resp_single = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::from(sse))
+                .unwrap(),
+        );
+        // Eager mode on single account releases immediately after first handshake event.
+        assert!(matches!(
+            peek_startup_overload(resp_single, 1).await,
+            CodexPeekResult::Stream { .. }
+        ));
     }
 }
