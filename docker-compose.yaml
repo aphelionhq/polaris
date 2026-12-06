@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: polaris:${POLARIS_VERSION:-0.2.1}
+    image: polaris:${POLARIS_VERSION:-0.3.0}
     pull_policy: build
     restart: unless-stopped
     init: true
