@@ -6,7 +6,6 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -26,11 +25,6 @@ fn no_store_json(status: StatusCode, body: Value) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (status, headers, Json(body))
-}
-
-fn now_iso(db: &Connection) -> String {
-    db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))
-        .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".to_string())
 }
 
 // ---- /api/monitoring ----
@@ -110,36 +104,30 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
         return no_store_json(StatusCode::OK, guard.1.clone());
     }
 
-    let db = state.read.get().unwrap();
-    let db_ok = db.query_row("SELECT 1", [], |_| Ok(())).is_ok();
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .is_ok();
 
-    let since_7d: String = db
-        .query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
+    let since_7d = crate::db::iso_offset_days(-7);
 
     // providerConnections
     let mut total_conns: i64 = 0;
     let mut active_conns: i64 = 0;
     let mut conns_by_provider: HashMap<String, (i64, i64)> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT provider, isActive FROM providerConnections")
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?.unwrap_or(1),
-            ))
-        })
+    if let Ok(rows) = sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT provider, isActive FROM providerConnections",
+    )
+    .fetch_all(&state.db)
+    .await
     {
-        for row in rows.flatten() {
+        for (provider, active_opt) in rows {
             total_conns += 1;
-            let is_act = row.1 != 0;
+            let is_act = active_opt.unwrap_or(1) != 0;
             if is_act {
                 active_conns += 1;
             }
-            let entry = conns_by_provider.entry(row.0).or_insert((0, 0));
+            let entry = conns_by_provider.entry(provider).or_insert((0, 0));
             entry.0 += 1;
             if is_act {
                 entry.1 += 1;
@@ -151,17 +139,14 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
     let mut pools_total: i64 = 0;
     let mut pools_active: i64 = 0;
     let mut total_proxies: usize = 0;
-    if let Ok(mut stmt) = db.prepare("SELECT isActive, data FROM proxyPools")
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                r.get::<_, String>(1)?,
-            ))
-        })
+    if let Ok(rows) =
+        sqlx::query_as::<_, (Option<i64>, String)>("SELECT isActive, data FROM proxyPools")
+            .fetch_all(&state.db)
+            .await
     {
-        for (is_act, data_str) in rows.flatten() {
+        for (is_act_opt, data_str) in rows {
             pools_total += 1;
-            if is_act == 1 {
+            if is_act_opt.unwrap_or(0) == 1 {
                 pools_active += 1;
             }
             if let Ok(v) = serde_json::from_str::<Value>(&data_str)
@@ -175,18 +160,23 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
         }
     }
 
-    let combos_total: i64 = db
-        .query_row("SELECT COUNT(*) FROM combos", [], |r| r.get(0))
+    let combos_total: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM combos")
+        .fetch_one(&state.db)
+        .await
         .unwrap_or(0);
-    let keys_total: i64 = db
-        .query_row("SELECT COUNT(*) FROM apiKeys", [], |r| r.get(0))
+    let keys_total: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM apiKeys")
+        .fetch_one(&state.db)
+        .await
         .unwrap_or(0);
 
     let mut provider_names: HashMap<String, String> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT id, name FROM providerNodes WHERE name IS NOT NULL")
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, name FROM providerNodes WHERE name IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
     {
-        for (id, name) in rows.flatten() {
+        for (id, name) in rows {
             provider_names.insert(id, name);
         }
     }
@@ -199,11 +189,14 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
 
     // fastest provider from requestDetails
     let mut lat_by_provider: HashMap<String, Vec<f64>> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT data FROM requestDetails WHERE timestamp >= ?1 ORDER BY timestamp DESC LIMIT 5000",
-    ) && let Ok(rows) = stmt.query_map([&since_7d], |r| r.get::<_, String>(0))
+    if let Ok(rows) = sqlx::query_scalar::<_, String>(
+        "SELECT data FROM requestDetails WHERE timestamp >= $1 ORDER BY timestamp DESC LIMIT 5000",
+    )
+    .bind(&since_7d)
+    .fetch_all(&state.db)
+    .await
     {
-        for data_str in rows.flatten() {
+        for data_str in rows {
             if let Ok(d) = serde_json::from_str::<Value>(&data_str)
                 && let Some(total) = d.pointer("/latency/total").and_then(Value::as_f64)
                 && total > 0.0
@@ -243,76 +236,65 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
     });
 
     // mostUsed & mostUsedKey from usageHistory
-    let total_requests_7d: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM usageHistory WHERE timestamp >= ?1",
-            [&since_7d],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let total_requests_7d: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usageHistory WHERE timestamp >= $1")
+            .bind(&since_7d)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
 
-    let most_used = db
-        .query_row(
-            "SELECT provider, COUNT(*) as c, COALESCE(SUM(promptTokens),0)+COALESCE(SUM(completionTokens),0)
-             FROM usageHistory WHERE timestamp >= ?1 AND provider IS NOT NULL
-             GROUP BY provider ORDER BY c DESC LIMIT 1",
-            [&since_7d],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .map(|(id, reqs, toks)| {
-            let share = if total_requests_7d > 0 {
-                Some(((reqs as f64 / total_requests_7d as f64) * 100.0).round() as i64)
-            } else {
-                None
-            };
-            json!({
-                "id": id,
-                "name": resolve_name(&id),
-                "requests": reqs,
-                "tokens": toks,
-                "sharePct": share,
-            })
-        });
+    let most_used = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT provider, COUNT(*)::bigint as c, (COALESCE(SUM(promptTokens),0)+COALESCE(SUM(completionTokens),0))::bigint
+         FROM usageHistory WHERE timestamp >= $1 AND provider IS NOT NULL
+         GROUP BY provider ORDER BY c DESC LIMIT 1",
+    )
+    .bind(&since_7d)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .map(|(id, reqs, toks)| {
+        let share = if total_requests_7d > 0 {
+            Some(((reqs as f64 / total_requests_7d as f64) * 100.0).round() as i64)
+        } else {
+            None
+        };
+        json!({
+            "id": id,
+            "name": resolve_name(&id),
+            "requests": reqs,
+            "tokens": toks,
+            "sharePct": share,
+        })
+    });
 
-    let most_used_key = db
-        .query_row(
-            "SELECT u.apiKey, ak.name, MAX(u.provider), COUNT(*) as c, COALESCE(SUM(u.promptTokens),0)+COALESCE(SUM(u.completionTokens),0)
-             FROM usageHistory u
-             LEFT JOIN apiKeys ak ON ak.key = u.apiKey
-             WHERE u.timestamp >= ?1 AND u.apiKey IS NOT NULL AND u.apiKey != '' AND u.apiKey != 'local-no-key'
-             GROUP BY u.apiKey ORDER BY c DESC LIMIT 1",
-            [&since_7d],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .map(|(raw_key, key_name, provider, reqs, toks)| {
-            let name = key_name.unwrap_or_else(|| mask_key(&raw_key));
-            let share = if total_requests_7d > 0 {
-                Some(((reqs as f64 / total_requests_7d as f64) * 100.0).round() as i64)
-            } else {
-                None
-            };
-            json!({
-                "name": name,
-                "provider": provider,
-                "requests": reqs,
-                "tokens": toks,
-                "sharePct": share,
-            })
-        });
+    let most_used_key = sqlx::query_as::<_, (String, Option<String>, Option<String>, i64, i64)>(
+        "SELECT u.apiKey, MAX(ak.name), MAX(u.provider), COUNT(*)::bigint as c, (COALESCE(SUM(u.promptTokens),0)+COALESCE(SUM(u.completionTokens),0))::bigint
+         FROM usageHistory u
+         LEFT JOIN apiKeys ak ON ak.key = u.apiKey
+         WHERE u.timestamp >= $1 AND u.apiKey IS NOT NULL AND u.apiKey <> '' AND u.apiKey <> 'local-no-key'
+         GROUP BY u.apiKey ORDER BY c DESC LIMIT 1",
+    )
+    .bind(&since_7d)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .map(|(raw_key, key_name, provider, reqs, toks)| {
+        let name = key_name.unwrap_or_else(|| mask_key(&raw_key));
+        let share = if total_requests_7d > 0 {
+            Some(((reqs as f64 / total_requests_7d as f64) * 100.0).round() as i64)
+        } else {
+            None
+        };
+        json!({
+            "name": name,
+            "provider": provider,
+            "requests": reqs,
+            "tokens": toks,
+            "sharePct": share,
+        })
+    });
 
     let mut ranked_keys: Vec<(String, i64, i64)> = conns_by_provider
         .into_iter()
@@ -339,13 +321,14 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
     let proc = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let (meminfo, loadavg, uptime) = (proc("/proc/meminfo"), proc("/proc/loadavg"), proc("/proc/uptime"));
     let load: Vec<f64> = loadavg.split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
+    let disk = tokio::task::spawn_blocking(get_disk).await.unwrap_or(Value::Null);
     let system = json!({
         "cpuModel": cpu_model(&proc("/proc/cpuinfo")),
         "cpuCores": cpu_cores,
         "load": if load.len() == 3 { load } else { vec![0.0; 3] },
         "memTotalBytes": meminfo_bytes(&meminfo, "MemTotal"),
         "memFreeBytes": meminfo_bytes(&meminfo, "MemAvailable"),
-        "disk": get_disk(),
+        "disk": disk,
         "uptimeSec": uptime.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).map(|s| s as u64),
         "appUptimeSec": app_uptime_sec(),
         "os": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -375,26 +358,28 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
 // ---- /api/security-log ----
 
 async fn security_log(State(state): State<AppState>) -> impl IntoResponse {
-    let db = state.db.lock().unwrap();
-    let Ok(mut stmt) = db.prepare(
+    let Ok(raw_rows) = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>, i64, String)>(
         "SELECT id, event, ip, userAgent, detail, breach, createdAt FROM securityLog ORDER BY createdAt DESC, id DESC LIMIT 100",
-    ) else {
+    )
+    .fetch_all(&state.db)
+    .await
+    else {
         return no_store_json(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "failed"}));
     };
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "event": r.get::<_, String>(1)?,
-                "ip": r.get::<_, Option<String>>(2)?,
-                "userAgent": r.get::<_, Option<String>>(3)?,
-                "detail": r.get::<_, Option<String>>(4)?,
-                "breach": r.get::<_, i64>(5)? == 1,
-                "createdAt": r.get::<_, String>(6)?,
-            }))
+    let rows: Vec<Value> = raw_rows
+        .into_iter()
+        .map(|(id, event, ip, user_agent, detail, breach, created_at)| {
+            json!({
+                "id": id,
+                "event": event,
+                "ip": ip,
+                "userAgent": user_agent,
+                "detail": detail,
+                "breach": breach == 1,
+                "createdAt": created_at,
+            })
         })
-        .map(|it| it.flatten().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .collect();
     no_store_json(StatusCode::OK, json!({ "events": rows }))
 }
 
@@ -409,33 +394,33 @@ async fn notifications_get(
     State(state): State<AppState>,
     Query(q): Query<NotificationsQuery>,
 ) -> impl IntoResponse {
-    let db = state.db.lock().unwrap();
     let unread_only = q.unread.as_deref() == Some("1");
     let sql = if unread_only {
         "SELECT id, kind, level, subject, title, detail, createdAt, read FROM trustEvents WHERE read = 0 ORDER BY createdAt DESC, id DESC LIMIT 100"
     } else {
         "SELECT id, kind, level, subject, title, detail, createdAt, read FROM trustEvents ORDER BY createdAt DESC, id DESC LIMIT 100"
     };
-    let events = db
-        .prepare(sql)
-        .and_then(|mut stmt| {
-            let mapped = stmt.query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "kind": r.get::<_, String>(1)?,
-                    "level": r.get::<_, String>(2)?,
-                    "subject": r.get::<_, Option<String>>(3)?,
-                    "title": r.get::<_, String>(4)?,
-                    "detail": r.get::<_, Option<String>>(5)?,
-                    "createdAt": r.get::<_, String>(6)?,
-                    "read": r.get::<_, i64>(7)? == 1,
-                }))
-            })?;
-            Ok(mapped.flatten().collect::<Vec<_>>())
+    let events: Vec<Value> = sqlx::query_as::<_, (i64, String, String, Option<String>, String, Option<String>, String, i64)>(sql)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, kind, level, subject, title, detail, created_at, read)| {
+            json!({
+                "id": id,
+                "kind": kind,
+                "level": level,
+                "subject": subject,
+                "title": title,
+                "detail": detail,
+                "createdAt": created_at,
+                "read": read == 1,
+            })
         })
-        .unwrap_or_default();
-    let unread: i64 = db
-        .query_row("SELECT COUNT(*) FROM trustEvents WHERE read = 0", [], |r| r.get(0))
+        .collect();
+    let unread: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trustEvents WHERE read = 0")
+        .fetch_one(&state.db)
+        .await
         .unwrap_or(0);
     no_store_json(StatusCode::OK, json!({ "events": events, "unread": unread }))
 }
@@ -446,7 +431,6 @@ async fn notifications_post(
 ) -> impl IntoResponse {
     let body: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
     let action = body.get("action").and_then(Value::as_str).unwrap_or("");
-    let db = state.db.lock().unwrap();
 
     match action {
         "read" => {
@@ -456,8 +440,11 @@ async fn notifications_post(
             }) else {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Unknown action" })));
             };
-            let changes = db
-                .execute("UPDATE trustEvents SET read = 1 WHERE id = ?1", [id])
+            let changes = sqlx::query("UPDATE trustEvents SET read = 1 WHERE id = $1")
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .map(|r| r.rows_affected())
                 .unwrap_or(0);
             if changes == 0 {
                 return (
@@ -468,8 +455,10 @@ async fn notifications_post(
             (StatusCode::OK, Json(json!({ "ok": true })))
         }
         "read-all" => {
-            let cleared = db
-                .execute("UPDATE trustEvents SET read = 1 WHERE read = 0", [])
+            let cleared = sqlx::query("UPDATE trustEvents SET read = 1 WHERE read = 0")
+                .execute(&state.db)
+                .await
+                .map(|r| r.rows_affected())
                 .unwrap_or(0);
             (StatusCode::OK, Json(json!({ "ok": true, "cleared": cleared })))
         }
@@ -479,12 +468,15 @@ async fn notifications_post(
             if kind.is_empty() || subject.is_empty() {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Unknown action" })));
             }
-            let cleared = db
-                .execute(
-                    "UPDATE trustEvents SET read = 1 WHERE kind = ?1 AND COALESCE(subject, '') = ?2 AND read = 0",
-                    params![kind, subject],
-                )
-                .unwrap_or(0);
+            let cleared = sqlx::query(
+                "UPDATE trustEvents SET read = 1 WHERE kind = $1 AND COALESCE(subject, '') = $2 AND read = 0",
+            )
+            .bind(kind)
+            .bind(subject)
+            .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
             (StatusCode::OK, Json(json!({ "ok": true, "cleared": cleared })))
         }
         "event" => {
@@ -501,26 +493,32 @@ async fn notifications_post(
                 .and_then(Value::as_str)
                 .map(|s| s.chars().take(500).collect());
 
-            let existing: Option<i64> = db
-                .query_row(
-                    "SELECT id FROM trustEvents WHERE kind = ?1 AND COALESCE(subject, '') = ?2 AND level = ?3 AND read = 0 ORDER BY id DESC LIMIT 1",
-                    params![kind, subject.unwrap_or(""), level],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten();
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM trustEvents WHERE kind = $1 AND COALESCE(subject, '') = $2 AND level = $3 AND read = 0 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(kind)
+            .bind(subject.unwrap_or(""))
+            .bind(level)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
             if let Some(id) = existing {
                 return (StatusCode::OK, Json(json!({ "ok": true, "id": id })));
             }
-            let now = now_iso(&db);
-            let ok = db
-                .execute(
-                    "INSERT INTO trustEvents(kind, level, subject, title, detail, createdAt, read) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                    params![kind, level, subject, title_trunc, detail_trunc, now],
-                )
-                .is_ok();
-            let id = if ok { Some(db.last_insert_rowid()) } else { None };
+            let now = crate::db::now_iso();
+            let id: Option<i64> = sqlx::query_scalar(
+                "INSERT INTO trustEvents(kind, level, subject, title, detail, createdAt, read) VALUES($1, $2, $3, $4, $5, $6, 0) RETURNING id",
+            )
+            .bind(kind)
+            .bind(level)
+            .bind(subject)
+            .bind(title_trunc)
+            .bind(detail_trunc)
+            .bind(&now)
+            .fetch_one(&state.db)
+            .await
+            .ok();
             (StatusCode::OK, Json(json!({ "ok": id.is_some(), "id": id })))
         }
         _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "Unknown action" }))),
@@ -532,7 +530,8 @@ mod tests {
     use super::*;
     use crate::api::executor::HttpExecutor;
     use axum::{body::to_bytes, http::Request};
-    use std::sync::{Arc, Mutex};
+    use sqlx::PgPool;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[test]
@@ -544,24 +543,25 @@ mod tests {
         assert_eq!(cpu_model("processor\t: 0\nmodel name\t: Common KVM processor\n").as_deref(), Some("Common KVM processor"));
     }
 
-    fn test_app() -> (Router, Arc<Mutex<Connection>>) {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&conn).unwrap();
-        let db = Arc::new(Mutex::new(conn));
-        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
-        (router().with_state(state), db)
+    async fn test_app() -> (Router, PgPool) {
+        let pool = crate::db::test_pool().await;
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
+        (router().with_state(state), pool)
     }
 
     #[tokio::test]
     async fn monitoring_returns_counts_and_health() {
-        let (app, db) = test_app();
-        {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('c1','codex','oauth',1,'{}','now','now')",
-                [],
-            ).unwrap();
-        }
+        let (app, pool) = test_app().await;
+        sqlx::query(
+            "INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('c1','codex','oauth',1,'{}','now','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let res = app
             .oneshot(Request::get("/api/monitoring").body(axum::body::Body::empty()).unwrap())
             .await
@@ -574,14 +574,13 @@ mod tests {
 
     #[tokio::test]
     async fn security_log_lists_events() {
-        let (app, db) = test_app();
-        {
-            let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO securityLog(event,ip,userAgent,detail,breach,createdAt) VALUES('login-failed','127.0.0.1','curl','bad pw',1,'2026-01-01T00:00:00Z')",
-                [],
-            ).unwrap();
-        }
+        let (app, pool) = test_app().await;
+        sqlx::query(
+            "INSERT INTO securityLog(event,ip,userAgent,detail,breach,createdAt) VALUES('login-failed','127.0.0.1','curl','bad pw',1,'2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let res = app
             .oneshot(Request::get("/api/security-log").body(axum::body::Body::empty()).unwrap())
             .await
@@ -594,7 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn notifications_create_dedup_and_read() {
-        let (app, _) = test_app();
+        let (app, _) = test_app().await;
         let req = Request::post("/api/notifications")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(

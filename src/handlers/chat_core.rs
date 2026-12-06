@@ -736,23 +736,34 @@ fn tap_usage(
     tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::new();
         let mut usage: Option<crate::services::pricing::TokenCounts> = None;
-        let scan = |line: &[u8], usage: &mut Option<crate::services::pricing::TokenCounts>| {
-            if let Some(SseLine::Json(v)) = parse_sse_line(&String::from_utf8_lossy(line))
-                && let Some(found) = usage_counts_from_body(&v)
-            {
-                *usage = Some(match usage.take() {
-                    Some(prev) => merge_token_counts(prev, found),
-                    None => found,
-                });
+        let mut fired = false;
+        let scan = |line: &[u8], usage: &mut Option<crate::services::pricing::TokenCounts>| -> bool {
+            match parse_sse_line(&String::from_utf8_lossy(line)) {
+                Some(SseLine::Json(v)) => {
+                    if let Some(found) = usage_counts_from_body(&v) {
+                        *usage = Some(match usage.take() {
+                            Some(prev) => merge_token_counts(prev, found),
+                            None => found,
+                        });
+                    }
+                    false
+                }
+                Some(SseLine::Done) => true,
+                None => false,
             }
         };
         while let Some(chunk) = upstream.recv().await {
+            let mut saw_done = false;
             if let Ok(bytes) = &chunk {
                 buf.extend_from_slice(bytes);
                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = buf.drain(..=pos).collect();
-                    scan(&line, &mut usage);
+                    saw_done |= scan(&line, &mut usage);
                 }
+            }
+            if saw_done && !fired {
+                fired = true;
+                hook(usage.unwrap_or_default()).await;
             }
             if tx.send(chunk.clone()).await.is_err() {
                 break;
@@ -764,7 +775,9 @@ fn tap_usage(
         if !buf.is_empty() {
             scan(&buf, &mut usage);
         }
-        hook(usage.unwrap_or_default()).await;
+        if !fired {
+            hook(usage.unwrap_or_default()).await;
+        }
     });
     rx
 }

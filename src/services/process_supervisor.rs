@@ -1,12 +1,12 @@
-//! Fixed-command process supervisor using `tokio::process` with SQLite PID/status persistence.
+//! Fixed-command process supervisor using `tokio::process` with PostgreSQL PID/status persistence.
 //! Never executes a shell and never builds commands from raw request input.
 
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -149,30 +149,25 @@ fn send_sigkill(pid: u32) {
     }
 }
 
-fn persist_record(db: &Arc<StdMutex<Connection>>, record: &ProcessRecord) {
-    if let Ok(json) = serde_json::to_string(record)
-        && let Ok(conn) = db.lock()
-    {
-        let _ = crate::db::kv_set(&conn, KV_SCOPE, &record.id, &json);
+async fn persist_record(pool: &PgPool, record: &ProcessRecord) {
+    if let Ok(json) = serde_json::to_string(record) {
+        let _ = crate::db::kv_set(pool, KV_SCOPE, &record.id, &json).await;
     }
 }
 
-fn load_record(db: &Arc<StdMutex<Connection>>, id: &str) -> Option<ProcessRecord> {
-    let raw = db
-        .lock()
-        .ok()
-        .and_then(|conn| crate::db::kv_get(&conn, KV_SCOPE, id).ok().flatten())?;
+async fn load_record(pool: &PgPool, id: &str) -> Option<ProcessRecord> {
+    let raw = crate::db::kv_get(pool, KV_SCOPE, id).await.ok().flatten()?;
     serde_json::from_str(&raw).ok()
 }
 
 impl ProcessSupervisor {
-    pub async fn status(&self, db: &Arc<StdMutex<Connection>>, id: &str) -> ProcessRecord {
+    pub async fn status(&self, pool: &PgPool, id: &str) -> ProcessRecord {
         let mut children = self.children.lock().await;
         if let Some(child) = children.get_mut(id) {
             match child.try_wait() {
                 Ok(None) => {
                     let pid = child.id();
-                    if let Some(mut rec) = load_record(db, id) {
+                    if let Some(mut rec) = load_record(pool, id).await {
                         rec.status = "running".to_owned();
                         rec.pid = pid;
                         rec.already_running = None;
@@ -192,13 +187,15 @@ impl ProcessSupervisor {
                 }
                 Ok(Some(exit)) => {
                     children.remove(id);
-                    let mut rec = load_record(db, id).unwrap_or_else(|| ProcessRecord::stopped(id, ""));
+                    let mut rec = load_record(pool, id)
+                        .await
+                        .unwrap_or_else(|| ProcessRecord::stopped(id, ""));
                     rec.pid = None;
                     rec.exit_code = exit.code();
                     rec.status = if exit.success() { "stopped" } else { "failed" }.to_owned();
                     rec.stopped_at = Some(now_iso());
                     rec.already_running = None;
-                    persist_record(db, &rec);
+                    persist_record(pool, &rec).await;
                     return rec;
                 }
                 Err(_) => {
@@ -208,7 +205,7 @@ impl ProcessSupervisor {
         }
         drop(children);
 
-        if let Some(mut rec) = load_record(db, id) {
+        if let Some(mut rec) = load_record(pool, id).await {
             if rec.status == "running" {
                 if let Some(pid) = rec.pid
                     && is_pid_alive(pid)
@@ -218,7 +215,7 @@ impl ProcessSupervisor {
                 rec.status = "stopped".to_owned();
                 rec.pid = None;
                 rec.stopped_at = Some(now_iso());
-                persist_record(db, &rec);
+                persist_record(pool, &rec).await;
             }
             rec.already_running = None;
             return rec;
@@ -228,12 +225,12 @@ impl ProcessSupervisor {
 
     pub async fn spawn(
         &self,
-        db: &Arc<StdMutex<Connection>>,
+        pool: &PgPool,
         id: &str,
         cmd: FixedCommand,
         log_path: Option<&Path>,
     ) -> Result<ProcessRecord, SupervisorError> {
-        let current = self.status(db, id).await;
+        let current = self.status(pool, id).await;
         if current.status == "running" && current.pid.is_some() {
             let mut rec = current;
             rec.already_running = Some(true);
@@ -286,28 +283,28 @@ impl ProcessSupervisor {
             error: None,
             already_running: Some(false),
         };
-        persist_record(db, &rec);
+        persist_record(pool, &rec).await;
         self.children.lock().await.insert(id.to_owned(), child);
         Ok(rec)
     }
 
     pub async fn stop(
         &self,
-        db: &Arc<StdMutex<Connection>>,
+        pool: &PgPool,
         id: &str,
         grace: Duration,
     ) -> Result<Option<u32>, SupervisorError> {
         let mut child_opt = self.children.lock().await.remove(id);
-        let pid_opt = child_opt
-            .as_ref()
-            .and_then(|c| c.id())
-            .or_else(|| load_record(db, id).and_then(|r| r.pid));
+        let stored_pid = load_record(pool, id).await.and_then(|r| r.pid);
+        let pid_opt = child_opt.as_ref().and_then(|c| c.id()).or(stored_pid);
 
         let Some(pid) = pid_opt else {
-            let mut rec = load_record(db, id).unwrap_or_else(|| ProcessRecord::stopped(id, ""));
+            let mut rec = load_record(pool, id)
+                .await
+                .unwrap_or_else(|| ProcessRecord::stopped(id, ""));
             rec.status = "stopped".to_owned();
             rec.pid = None;
-            persist_record(db, &rec);
+            persist_record(pool, &rec).await;
             return Ok(None);
         };
 
@@ -318,11 +315,13 @@ impl ProcessSupervisor {
         };
 
         if !alive {
-            let mut rec = load_record(db, id).unwrap_or_else(|| ProcessRecord::stopped(id, ""));
+            let mut rec = load_record(pool, id)
+                .await
+                .unwrap_or_else(|| ProcessRecord::stopped(id, ""));
             rec.status = "stopped".to_owned();
             rec.pid = None;
             rec.stopped_at = Some(now_iso());
-            persist_record(db, &rec);
+            persist_record(pool, &rec).await;
             return Ok(None);
         }
 
@@ -351,24 +350,26 @@ impl ProcessSupervisor {
             }
         }
 
-        let mut rec = load_record(db, id).unwrap_or_else(|| ProcessRecord::stopped(id, ""));
+        let mut rec = load_record(pool, id)
+            .await
+            .unwrap_or_else(|| ProcessRecord::stopped(id, ""));
         rec.status = "stopped".to_owned();
         rec.pid = None;
         rec.stopped_at = Some(now_iso());
-        persist_record(db, &rec);
+        persist_record(pool, &rec).await;
         Ok(Some(pid))
     }
 
     pub async fn restart(
         &self,
-        db: &Arc<StdMutex<Connection>>,
+        pool: &PgPool,
         id: &str,
         cmd: FixedCommand,
         log_path: Option<&Path>,
         grace: Duration,
     ) -> Result<ProcessRecord, SupervisorError> {
-        let _ = self.stop(db, id, grace).await?;
-        self.spawn(db, id, cmd, log_path).await
+        let _ = self.stop(pool, id, grace).await?;
+        self.spawn(pool, id, cmd, log_path).await
     }
 
     pub async fn run_once(
@@ -420,16 +421,14 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_spawns_persists_and_gracefully_stops_sleep() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let db = Arc::new(StdMutex::new(db));
+        let pool = crate::db::test_pool().await;
         let sup = ProcessSupervisor {
             children: AsyncMutex::new(HashMap::new()),
         };
 
         let rec = sup
             .spawn(
-                &db,
+                &pool,
                 "test-sleep",
                 FixedCommand::new("sleep", vec!["30".to_owned()]),
                 None,
@@ -440,16 +439,17 @@ mod tests {
         assert_eq!(rec.status, "running");
         assert_eq!(rec.already_running, Some(false));
 
-        let stored_raw = crate::db::kv_get(&db.lock().unwrap(), KV_SCOPE, "test-sleep")
+        let stored_raw = crate::db::kv_get(&pool, KV_SCOPE, "test-sleep")
+            .await
             .unwrap()
-            .expect("sqlite record persisted");
+            .expect("pg record persisted");
         let stored: ProcessRecord = serde_json::from_str(&stored_raw).unwrap();
         assert_eq!(stored.pid, Some(pid));
         assert_eq!(stored.status, "running");
 
         let rec2 = sup
             .spawn(
-                &db,
+                &pool,
                 "test-sleep",
                 FixedCommand::new("sleep", vec!["30".to_owned()]),
                 None,
@@ -460,17 +460,18 @@ mod tests {
         assert_eq!(rec2.pid, Some(pid));
 
         let stopped_pid = sup
-            .stop(&db, "test-sleep", Duration::from_millis(500))
+            .stop(&pool, "test-sleep", Duration::from_millis(500))
             .await
             .unwrap();
         assert_eq!(stopped_pid, Some(pid));
 
-        let after = sup.status(&db, "test-sleep").await;
+        let after = sup.status(&pool, "test-sleep").await;
         assert_eq!(after.status, "stopped");
         assert_eq!(after.pid, None);
 
         let stored_after: ProcessRecord = serde_json::from_str(
-            &crate::db::kv_get(&db.lock().unwrap(), KV_SCOPE, "test-sleep")
+            &crate::db::kv_get(&pool, KV_SCOPE, "test-sleep")
+                .await
                 .unwrap()
                 .unwrap(),
         )

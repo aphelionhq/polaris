@@ -36,9 +36,8 @@ fn headroom_dir() -> PathBuf {
     process_supervisor::data_dir().join("headroom")
 }
 
-fn headroom_settings(state: &AppState) -> (String, bool, bool) {
-    let db = state.db.lock().unwrap();
-    let settings = crate::db::settings_get(&db).unwrap_or(Value::Null);
+async fn headroom_settings(state: &AppState) -> (String, bool, bool) {
+    let settings = crate::db::settings_get(&state.db).await.unwrap_or(Value::Null);
     let url = settings["headroomUrl"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -49,8 +48,8 @@ fn headroom_settings(state: &AppState) -> (String, bool, bool) {
     (url, code_aware, kompress)
 }
 
-fn headroom_url(state: &AppState) -> String {
-    headroom_settings(state).0
+async fn headroom_url(state: &AppState) -> String {
+    headroom_settings(state).await.0
 }
 
 fn parse_port(url: &str) -> u16 {
@@ -88,7 +87,7 @@ fn supervisor_error_response(err: SupervisorError, default_code: &str) -> Respon
 }
 
 async fn start(State(s): State<AppState>) -> Response {
-    let (url, code_aware, kompress) = headroom_settings(&s);
+    let (url, code_aware, kompress) = headroom_settings(&s).await;
     if !is_loopback_url(&url) {
         return (
             StatusCode::BAD_REQUEST,
@@ -136,7 +135,7 @@ async fn stop(State(s): State<AppState>) -> Response {
 }
 
 async fn restart(State(s): State<AppState>) -> Response {
-    let (url, code_aware, kompress) = headroom_settings(&s);
+    let (url, code_aware, kompress) = headroom_settings(&s).await;
     if !is_loopback_url(&url) {
         return (
             StatusCode::BAD_REQUEST,
@@ -352,12 +351,12 @@ async fn extras_delete(body: Option<Json<Value>>) -> Response {
 
 async fn headroom_healthy(s: &AppState, url: &str) -> bool {
     let health_url = format!("{}/health", url.trim_end_matches('/'));
-    s.executor.0.get(health_url).timeout(Duration::from_secs(2)).send().await
+    s.executor.client.get(health_url).timeout(Duration::from_secs(2)).send().await
         .is_ok_and(|r| r.status().is_success())
 }
 
 async fn status(State(s): State<AppState>) -> Response {
-    let url = headroom_url(&s);
+    let url = headroom_url(&s).await;
     let healthy = headroom_healthy(&s, &url).await;
     let rec = process_supervisor::global()
         .status(&s.db, HEADROOM_PROCESS_ID)
@@ -454,7 +453,7 @@ fn is_loopback_url(url: &str) -> bool {
 }
 
 async fn proxy_inner(s: AppState, path: String, req: Request) -> Response {
-    let base = headroom_url(&s);
+    let base = headroom_url(&s).await;
     let Ok(mut target) = reqwest::Url::parse(&base) else {
         return (
             StatusCode::BAD_GATEWAY,
@@ -497,7 +496,7 @@ async fn proxy_inner(s: AppState, path: String, req: Request) -> Response {
         }
     };
 
-    let mut builder = s.executor.0.request(method.clone(), target).headers(fwd_headers);
+    let mut builder = s.executor.client.request(method.clone(), target).headers(fwd_headers);
     if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
         builder = builder.body(body_bytes);
     }
@@ -551,17 +550,21 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::to_bytes;
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app_with_db(headroom_url: Option<&str>) -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+    async fn test_app_with_db(headroom_url: Option<&str>) -> Router {
+        let db = crate::db::test_pool().await;
         if let Some(u) = headroom_url {
-            crate::db::settings_put(&db, &json!({ "headroomUrl": u })).unwrap();
+            crate::db::settings_put(&db, &json!({ "headroomUrl": u }))
+                .await
+                .unwrap();
         }
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
@@ -572,7 +575,7 @@ mod tests {
         let task = tokio::spawn(async move {
             axum::serve(listener, Router::new().route("/health", get(|| async { Json(json!({"status":"healthy"})) }))).await.unwrap();
         });
-        let r = test_app_with_db(Some(&url)).oneshot(Request::post("/api/headroom/start").body(Body::empty()).unwrap()).await.unwrap();
+        let r = test_app_with_db(Some(&url)).await.oneshot(Request::post("/api/headroom/start").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body, json!({"success":true,"pid":null,"alreadyRunning":true}));
@@ -581,7 +584,7 @@ mod tests {
 
     #[tokio::test]
     async fn headroom_process_routes_validate_and_manage_lifecycle() {
-        let ext_app = test_app_with_db(Some("https://headroom.example.com"));
+        let ext_app = test_app_with_db(Some("https://headroom.example.com")).await;
         for path in ["/api/headroom/start", "/api/headroom/restart"] {
             let r = ext_app
                 .clone()
@@ -594,7 +597,7 @@ mod tests {
             assert_eq!(body["code"], "EXTERNAL_PROXY");
         }
 
-        let app = test_app_with_db(None);
+        let app = test_app_with_db(None).await;
         let r = app
             .clone()
             .oneshot(Request::post("/api/headroom/stop").body(Body::empty()).unwrap())
@@ -645,7 +648,7 @@ mod tests {
 
     #[tokio::test]
     async fn headroom_status_reports_down_when_unreachable() {
-        let app = test_app_with_db(Some("http://127.0.0.1:1"));
+        let app = test_app_with_db(Some("http://127.0.0.1:1")).await;
         let r = app
             .oneshot(Request::get("/api/headroom/status").body(Body::empty()).unwrap())
             .await

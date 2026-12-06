@@ -6,8 +6,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -15,13 +15,44 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error":msg}))).into_response()
 }
 
-fn connection(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    db.query_row("SELECT id,provider,authType,name,email,priority,isActive,data,createdAt,updatedAt FROM providerConnections WHERE id=?1",[id],|r| {
-        let raw:String=r.get(7)?;
-        let mut v:Value=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(7,rusqlite::types::Type::Text,Box::new(e)))?;
-        let Some(o)=v.as_object_mut() else {return Err(rusqlite::Error::InvalidQuery)};
-        o.insert("id".into(),json!(r.get::<_,String>(0)?)); o.insert("provider".into(),json!(r.get::<_,String>(1)?)); o.insert("authType".into(),json!(r.get::<_,String>(2)?)); o.insert("name".into(),json!(r.get::<_,Option<String>>(3)?)); o.insert("email".into(),json!(r.get::<_,Option<String>>(4)?)); o.insert("priority".into(),json!(r.get::<_,Option<i64>>(5)?)); o.insert("isActive".into(),json!(r.get::<_,Option<i64>>(6)?.unwrap_or(0)!=0)); o.insert("createdAt".into(),json!(r.get::<_,String>(8)?)); o.insert("updatedAt".into(),json!(r.get::<_,String>(9)?)); Ok(v)
-    }).optional()
+async fn connection(db: &PgPool, id: &str) -> sqlx::Result<Option<Value>> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        String,
+    )> = sqlx::query_as(
+        "SELECT id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt FROM providerConnections WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Some((id, provider, auth_type, name, email, priority, is_active, raw, created_at, updated_at)) =
+        row
+    else {
+        return Ok(None);
+    };
+    let mut v: Value = serde_json::from_str(&raw)
+        .map_err(|e| sqlx::Error::Protocol(format!("invalid connection json: {e}")))?;
+    let Some(o) = v.as_object_mut() else {
+        return Err(sqlx::Error::Protocol("connection json is not an object".into()));
+    };
+    o.insert("id".into(), json!(id));
+    o.insert("provider".into(), json!(provider));
+    o.insert("authType".into(), json!(auth_type));
+    o.insert("name".into(), json!(name));
+    o.insert("email".into(), json!(email));
+    o.insert("priority".into(), json!(priority));
+    o.insert("isActive".into(), json!(is_active.unwrap_or(0) != 0));
+    o.insert("createdAt".into(), json!(created_at));
+    o.insert("updatedAt".into(), json!(updated_at));
+    Ok(Some(v))
 }
 fn redact(mut v: Value) -> Value {
     if let Some(o) = v.as_object_mut() {
@@ -38,10 +69,7 @@ fn redact(mut v: Value) -> Value {
     v
 }
 async fn get_connection(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    match connection(&db, &id) {
+    match connection(&s.db, &id).await {
         Ok(Some(v)) => Json(json!({"connection":redact(v)})).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "Connection not found"),
         Err(_) => err(
@@ -100,20 +128,20 @@ async fn list_connections(
             "Use ?summary=1, ?lite=1, or ?provider=<id>&page=<n> to list connections.",
         );
     }
-    let Ok(db) = s.read.get() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
     if q.get("summary").is_some_and(|v| v == "1") {
         // Upstream getProviderConnectionStats: keyed "provider|authType", counts from data.testStatus.
-        let result = (|| -> rusqlite::Result<Map<String, Value>> {
-            let mut st = db.prepare("SELECT provider, authType, isActive, data, (SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')) FROM providerConnections")?;
-            let rows = st.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0) == 1, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?))
-            })?;
+        let now = crate::db::now_iso();
+        let result: sqlx::Result<Map<String, Value>> = async {
+            let rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+                "SELECT provider, authType, isActive, data FROM providerConnections",
+            )
+            .fetch_all(&s.db)
+            .await?;
             let mut stats = Map::new();
-            for row in rows {
-                let (provider, auth_type, active, data, now) = row?;
-                let extra: Map<String, Value> = data.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
+            for (provider, auth_type, is_active, data) in rows {
+                let active = is_active.unwrap_or(0) == 1;
+                let extra: Map<String, Value> =
+                    data.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
                 let s = stats.entry(format!("{provider}|{auth_type}")).or_insert_with(|| json!({
                     "provider": provider, "authType": auth_type, "total": 0, "connected": 0, "error": 0,
                     "allDisabled": true, "latestError": null, "lastTested": null,
@@ -140,7 +168,8 @@ async fn list_connections(
                 }
             }
             Ok(stats)
-        })();
+        }
+        .await;
         return match result {
             Ok(stats) => {
                 let mut breakers = crate::services::provider_breaker::global().lock().map(|mut b| b.snapshot(crate::routing::classify::now_ms())).unwrap_or_default();
@@ -172,31 +201,34 @@ async fn list_connections(
         let search = q.get("search").map(String::as_str).unwrap_or("").trim();
         let search_like = (!search.is_empty()).then(|| format!("%{search}%"));
         let offset = (page - 1) * page_size;
-        let result = (|| -> rusqlite::Result<(Vec<Value>, i64)> {
-            let total: i64 = db.query_row(
-                "SELECT COUNT(*) FROM providerConnections WHERE (?1 IS NULL OR provider=?1) AND (?2 IS NULL OR name LIKE ?2 OR email LIKE ?2 OR provider LIKE ?2)",
-                params![provider_filter, search_like],
-                |r| r.get(0),
-            )?;
-            let mut st = db.prepare(
-                "SELECT id FROM providerConnections WHERE (?1 IS NULL OR provider=?1) AND (?2 IS NULL OR name LIKE ?2 OR email LIKE ?2 OR provider LIKE ?2) ORDER BY priority,createdAt LIMIT ?3 OFFSET ?4",
-            )?;
-            let ids = st
-                .query_map(params![provider_filter, search_like, page_size, offset], |r| {
-                    r.get::<_, String>(0)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let conns = ids
-                .iter()
-                .map(|id| {
-                    connection(&db, id)
-                        .and_then(|v| v.ok_or(rusqlite::Error::QueryReturnedNoRows))
-                        .map(redact)
-                        .map(|v| if lite { lite_connection(&v) } else { v })
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+        let result: sqlx::Result<(Vec<Value>, i64)> = async {
+            let total: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM providerConnections WHERE ($1::text IS NULL OR provider = $1) AND ($2::text IS NULL OR name LIKE $2 OR email LIKE $2 OR provider LIKE $2)",
+            )
+            .bind(provider_filter)
+            .bind(&search_like)
+            .fetch_one(&s.db)
+            .await?;
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM providerConnections WHERE ($1::text IS NULL OR provider = $1) AND ($2::text IS NULL OR name LIKE $2 OR email LIKE $2 OR provider LIKE $2) ORDER BY priority, createdAt LIMIT $3 OFFSET $4",
+            )
+            .bind(provider_filter)
+            .bind(&search_like)
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&s.db)
+            .await?;
+            let mut conns = Vec::with_capacity(ids.len());
+            for id in ids {
+                let v = connection(&s.db, &id)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let v = redact(v);
+                conns.push(if lite { lite_connection(&v) } else { v });
+            }
             Ok((conns, total))
-        })();
+        }
+        .await;
         return match result {
             Ok((connections, total)) => Json(json!({
                 "connections": connections,
@@ -212,22 +244,24 @@ async fn list_connections(
         };
     }
 
-    let result = (|| -> rusqlite::Result<Vec<Value>> {
-        let mut st = db.prepare(
-            "SELECT id FROM providerConnections WHERE (?1 IS NULL OR provider=?1) ORDER BY priority,createdAt",
-        )?;
-        let ids = st
-            .query_map([provider_filter], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ids.iter()
-            .map(|id| {
-                connection(&db, id)
-                    .and_then(|v| v.ok_or(rusqlite::Error::QueryReturnedNoRows))
-                    .map(redact)
-                    .map(|v| if lite { lite_connection(&v) } else { v })
-            })
-            .collect()
-    })();
+    let result: sqlx::Result<Vec<Value>> = async {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM providerConnections WHERE ($1::text IS NULL OR provider = $1) ORDER BY priority, createdAt",
+        )
+        .bind(provider_filter)
+        .fetch_all(&s.db)
+        .await?;
+        let mut conns = Vec::with_capacity(ids.len());
+        for id in ids {
+            let v = connection(&s.db, &id)
+                .await?
+                .ok_or(sqlx::Error::RowNotFound)?;
+            let v = redact(v);
+            conns.push(if lite { lite_connection(&v) } else { v });
+        }
+        Ok(conns)
+    }
+    .await;
     match result {
         Ok(v) => Json(json!({"connections":v})).into_response(),
         Err(_) => err(
@@ -250,7 +284,7 @@ async fn bulk_toggle_connections(State(s): State<AppState>, Json(body): Json<Val
             "provider and authTypes are required",
         );
     };
-    let is_active = if body["isActive"].as_bool().unwrap_or(false) {
+    let is_active: i64 = if body["isActive"].as_bool().unwrap_or(false) {
         1
     } else {
         0
@@ -262,16 +296,20 @@ async fn bulk_toggle_connections(State(s): State<AppState>, Json(body): Json<Val
             "provider and authTypes are required",
         );
     }
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
+    let now = crate::db::now_iso();
     let mut updated = 0usize;
     for at in types {
-        match db.execute(
-            "UPDATE providerConnections SET isActive=?1,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE provider=?2 AND authType=?3",
-            params![is_active, provider, at],
-        ) {
-            Ok(n) => updated += n,
+        match sqlx::query(
+            "UPDATE providerConnections SET isActive = $1, updatedAt = $2 WHERE provider = $3 AND authType = $4",
+        )
+        .bind(is_active)
+        .bind(&now)
+        .bind(provider)
+        .bind(at)
+        .execute(&s.db)
+        .await
+        {
+            Ok(res) => updated += res.rows_affected() as usize,
             Err(_) => {
                 return err(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -286,10 +324,7 @@ async fn create_connection(State(s): State<AppState>, Json(body): Json<Value>) -
     let Some(provider) = body["provider"].as_str().filter(|v| !v.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "Invalid provider");
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let existing_node = match node(&db, provider) {
+    let existing_node = match node(&s.db, provider).await {
         Ok(v) => v,
         Err(_) => {
             return err(
@@ -312,28 +347,27 @@ async fn create_connection(State(s): State<AppState>, Json(body): Json<Value>) -
     {
         n.to_owned()
     } else if body["autoAllocateName"] == true {
-        let count: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM providerConnections WHERE provider=?1",
-                params![provider],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM providerConnections WHERE provider = $1",
+        )
+        .bind(provider)
+        .fetch_one(&s.db)
+        .await
+        .unwrap_or(0);
         format!("Account {}", count + 1)
     } else {
         return err(StatusCode::BAD_REQUEST, "Name is required");
     };
-    if db
-        .query_row(
-            "SELECT 1 FROM providerConnections WHERE provider=?1 AND lower(name)=lower(?2)",
-            params![provider, name],
-            |_| Ok(()),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
-    {
+    let dup: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM providerConnections WHERE provider = $1 AND lower(name) = lower($2)",
+    )
+    .bind(provider)
+    .bind(&name)
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten();
+    if dup.is_some() {
         return err(StatusCode::CONFLICT, "Connection name already exists");
     }
     if body["connectionProxyEnabled"] == true
@@ -355,9 +389,13 @@ async fn create_connection(State(s): State<AppState>, Json(body): Json<Value>) -
         .map(str::trim)
         .filter(|v| !v.is_empty() && *v != "__none__")
     {
-        let exists = db
-            .query_row("SELECT 1 FROM proxyPools WHERE id=?1", params![pid], |_| Ok(()))
-            .is_ok();
+        let exists = sqlx::query_scalar::<_, i32>("SELECT 1 FROM proxyPools WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&s.db)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
         if !exists {
             return err(StatusCode::BAD_REQUEST, "Proxy pool not found");
         }
@@ -386,8 +424,23 @@ async fn create_connection(State(s): State<AppState>, Json(body): Json<Value>) -
     let mut data = json!({"apiKey":key,"defaultModel":body["defaultModel"],"globalPriority":body["globalPriority"],"testStatus":body["testStatus"].as_str().unwrap_or("unknown"),"providerSpecificData":specific});
     crate::crypto::encrypt_fields(&mut data);
     let id = crate::server::uuid_like();
-    if db.execute("INSERT INTO providerConnections(id,provider,authType,name,priority,isActive,data,createdAt,updatedAt) VALUES(?1,?2,'apikey',?3,?4,1,?5,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,provider,name,body["priority"].as_i64().unwrap_or(1),data.to_string()]).is_err(){return err(StatusCode::INTERNAL_SERVER_ERROR,"Failed to create connection")}
-    match connection(&db, &id) {
+    let now = crate::db::now_iso();
+    if sqlx::query(
+        "INSERT INTO providerConnections(id, provider, authType, name, priority, isActive, data, createdAt, updatedAt) VALUES($1, $2, 'apikey', $3, $4, 1, $5, $6, $6)",
+    )
+    .bind(&id)
+    .bind(provider)
+    .bind(&name)
+    .bind(body["priority"].as_i64().unwrap_or(1))
+    .bind(data.to_string())
+    .bind(&now)
+    .execute(&s.db)
+    .await
+    .is_err()
+    {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create connection");
+    }
+    match connection(&s.db, &id).await {
         Ok(Some(v)) => (StatusCode::CREATED, Json(json!({"connection":redact(v)}))).into_response(),
         _ => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -400,10 +453,7 @@ async fn update_connection(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let mut v = match connection(&db, &id) {
+    let mut v = match connection(&s.db, &id).await {
         Ok(Some(v)) => v,
         Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
         Err(_) => {
@@ -429,9 +479,13 @@ async fn update_connection(
         if pid.is_empty() || pid == "__none__" {
             spec_updates.insert("proxyPoolId".into(), Value::Null);
         } else {
-            let exists = db
-                .query_row("SELECT 1 FROM proxyPools WHERE id=?1", params![pid], |_| Ok(()))
-                .is_ok();
+            let exists = sqlx::query_scalar::<_, i32>("SELECT 1 FROM proxyPools WHERE id = $1")
+                .bind(pid)
+                .fetch_optional(&s.db)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
             if !exists {
                 return err(StatusCode::BAD_REQUEST, "Proxy pool not found");
             }
@@ -507,8 +561,24 @@ async fn update_connection(
             o.remove(k);
         }
     }
-    if db.execute("UPDATE providerConnections SET name=?1,priority=?2,isActive=?3,data=?4,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?5",params![v["name"].as_str(),v["priority"].as_i64(),v["isActive"].as_bool().unwrap_or(true),data.to_string(),id]).is_err(){return err(StatusCode::INTERNAL_SERVER_ERROR,"Failed to update connection")}
-    match connection(&db, &id) {
+    let now = crate::db::now_iso();
+    let is_active: i64 = if v["isActive"].as_bool().unwrap_or(true) { 1 } else { 0 };
+    if sqlx::query(
+        "UPDATE providerConnections SET name = $1, priority = $2, isActive = $3, data = $4, updatedAt = $5 WHERE id = $6",
+    )
+    .bind(v["name"].as_str())
+    .bind(v["priority"].as_i64())
+    .bind(is_active)
+    .bind(data.to_string())
+    .bind(&now)
+    .bind(&id)
+    .execute(&s.db)
+    .await
+    .is_err()
+    {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update connection");
+    }
+    match connection(&s.db, &id).await {
         Ok(Some(v)) => Json(json!({"connection":redact(v)})).into_response(),
         _ => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -517,11 +587,12 @@ async fn update_connection(
     }
 }
 async fn delete_connection(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    match db.execute("DELETE FROM providerConnections WHERE id=?1", [id]) {
-        Ok(0) => err(StatusCode::NOT_FOUND, "Connection not found"),
+    match sqlx::query("DELETE FROM providerConnections WHERE id = $1")
+        .bind(&id)
+        .execute(&s.db)
+        .await
+    {
+        Ok(res) if res.rows_affected() == 0 => err(StatusCode::NOT_FOUND, "Connection not found"),
         Ok(_) => Json(json!({"success":true})).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -708,19 +779,14 @@ fn canonical_provider_id(id: &str) -> String {
 }
 
 async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let conn = {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-        };
-        match connection(&db, &id) {
-            Ok(Some(c)) => c,
-            Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
-            Err(_) => {
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to fetch connection",
-                );
-            }
+    let conn = match connection(&s.db, &id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to fetch connection",
+            );
         }
     };
     let provider = conn["provider"].as_str().unwrap_or("");
@@ -840,17 +906,13 @@ mod live_catalog_tests {
     }
 }
 
-fn read_provider_overrides(db: &rusqlite::Connection) -> Map<String, Value> {
-    db.query_row(
-        "SELECT value FROM kv WHERE scope='settings' AND key='providerOverrides'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
-    .unwrap_or_default()
+async fn read_provider_overrides(db: &PgPool) -> Map<String, Value> {
+    crate::db::kv_get(db, "settings", "providerOverrides")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn normalize_override(body: &Value) -> Result<Option<Value>, &'static str> {
@@ -906,10 +968,7 @@ fn normalize_override(body: &Value) -> Result<Option<Value>, &'static str> {
 
 async fn get_overrides(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let canonical = canonical_provider_id(&id);
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let all = read_provider_overrides(&db);
+    let all = read_provider_overrides(&s.db).await;
     let headers = all
         .get(&canonical)
         .and_then(|v| v.get("headers"))
@@ -928,21 +987,20 @@ async fn put_overrides(
         Ok(v) => v,
         Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let mut all = read_provider_overrides(&db);
+    let mut all = read_provider_overrides(&s.db).await;
     if let Some(ref ov) = normalized {
         all.insert(canonical.clone(), ov.clone());
     } else {
         all.remove(&canonical);
     }
     match crate::db::kv_set(
-        &db,
+        &s.db,
         "settings",
         "providerOverrides",
         &Value::Object(all).to_string(),
-    ) {
+    )
+    .await
+    {
         Ok(()) => Json(json!({
             "headers": normalized.and_then(|v| v.get("headers").cloned()).unwrap_or_else(|| json!({})),
             "builtinHeaders": {}
@@ -1027,37 +1085,36 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
 }
 
 async fn test_connection(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let conn = {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-        };
-        match connection(&db, &id) {
-            Ok(Some(c)) => c,
-            Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
-            Err(_) => {
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to fetch connection",
-                );
-            }
+    let conn = match connection(&s.db, &id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to fetch connection",
+            );
         }
     };
     let (valid, error_msg, stage) = run_connection_test(&conn, None).await;
     if stage != "unknown"
-        && let Ok(db) = s.db.lock()
-        && let Ok(raw) = db.query_row(
-            "SELECT data FROM providerConnections WHERE id=?1",
-            [&id],
-            |r| r.get::<_, String>(0),
-        )
+        && let Ok(Some(raw)) =
+            sqlx::query_scalar::<_, String>("SELECT data FROM providerConnections WHERE id = $1")
+                .bind(&id)
+                .fetch_optional(&s.db)
+                .await
         && let Ok(mut data) = serde_json::from_str::<Value>(&raw)
     {
         data["testStatus"] = json!(if valid { "active" } else { "error" });
         data["lastError"] = error_msg.as_ref().map(|e| json!(e)).unwrap_or(Value::Null);
-        let _ = db.execute(
-            "UPDATE providerConnections SET data=?1,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2",
-            params![data.to_string(), id],
-        );
+        let now = crate::db::now_iso();
+        let _ = sqlx::query(
+            "UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3",
+        )
+        .bind(data.to_string())
+        .bind(&now)
+        .bind(&id)
+        .execute(&s.db)
+        .await;
     }
     Json(json!({
         "valid": valid,
@@ -1069,19 +1126,14 @@ async fn test_connection(State(s): State<AppState>, Path(id): Path<String>) -> R
 }
 
 async fn test_provider_models(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let conn = {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-        };
-        match connection(&db, &id) {
-            Ok(Some(c)) => c,
-            Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
-            Err(_) => {
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to fetch connection",
-                );
-            }
+    let conn = match connection(&s.db, &id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
+        Err(_) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to fetch connection",
+            );
         }
     };
     let provider = conn["provider"].as_str().unwrap_or("");
@@ -1124,9 +1176,6 @@ async fn bulk_proxy(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         return err(StatusCode::BAD_REQUEST, "provider is required");
     };
     let mode = body["mode"].as_str().unwrap_or("");
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
     let pool_ids: Option<Vec<String>> = match mode {
         "none" => None,
         "single" => {
@@ -1137,26 +1186,26 @@ async fn bulk_proxy(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
             else {
                 return err(StatusCode::BAD_REQUEST, "proxyPoolId is required");
             };
-            let exists: bool = db
-                .query_row("SELECT 1 FROM proxyPools WHERE id=?1", [pid], |_| Ok(true))
-                .optional()
+            let exists = sqlx::query_scalar::<_, i32>("SELECT 1 FROM proxyPools WHERE id = $1")
+                .bind(pid)
+                .fetch_optional(&s.db)
+                .await
                 .ok()
                 .flatten()
-                .unwrap_or(false);
+                .is_some();
             if !exists {
                 return err(StatusCode::NOT_FOUND, "Proxy pool not found");
             }
             Some(vec![pid.to_string()])
         }
         "rotate" => {
-            let Ok(mut st) = db.prepare("SELECT id FROM proxyPools WHERE isActive=1") else {
+            let Ok(ids) =
+                sqlx::query_scalar::<_, String>("SELECT id FROM proxyPools WHERE isActive = 1")
+                    .fetch_all(&s.db)
+                    .await
+            else {
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
             };
-            let ids = st
-                .query_map([], |r| r.get::<_, String>(0))
-                .ok()
-                .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
-                .unwrap_or_default();
             if ids.is_empty() {
                 return err(StatusCode::BAD_REQUEST, "No active proxy pools available");
             }
@@ -1165,14 +1214,13 @@ async fn bulk_proxy(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         _ => return err(StatusCode::BAD_REQUEST, "mode must be single, rotate or none"),
     };
 
-    let result = (|| -> rusqlite::Result<usize> {
-        let mut st = db.prepare("SELECT id,data FROM providerConnections WHERE provider=?1")?;
-        let rows = st
-            .query_map([provider], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(st);
+    let result: sqlx::Result<usize> = async {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, data FROM providerConnections WHERE provider = $1")
+                .bind(provider)
+                .fetch_all(&s.db)
+                .await?;
+        let now = crate::db::now_iso();
         let mut updated = 0usize;
         for (cid, raw) in rows {
             let mut data: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
@@ -1184,13 +1232,19 @@ async fn bulk_proxy(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
             } else if let Some(obj) = data["providerSpecificData"].as_object_mut() {
                 obj.remove("proxyPoolId");
             }
-            updated += db.execute(
-                "UPDATE providerConnections SET data=?1,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2",
-                params![data.to_string(), cid],
-            )?;
+            let res = sqlx::query(
+                "UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3",
+            )
+            .bind(data.to_string())
+            .bind(&now)
+            .bind(&cid)
+            .execute(&s.db)
+            .await?;
+            updated += res.rows_affected() as usize;
         }
         Ok(updated)
-    })();
+    }
+    .await;
     match result {
         Ok(updated) => Json(json!({ "updated": updated })).into_response(),
         Err(_) => err(
@@ -1281,28 +1335,24 @@ async fn client_connections(
         .filter(|&p| p > 0)
         .unwrap_or(20)
         .min(500);
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let Ok(mut st) = db.prepare("SELECT id FROM providerConnections ORDER BY priority,provider")
+    let Ok(ids) =
+        sqlx::query_scalar::<_, String>("SELECT id FROM providerConnections ORDER BY priority, provider")
+            .fetch_all(&s.db)
+            .await
     else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
     };
-    let ids = st
-        .query_map([], |r| r.get::<_, String>(0))
-        .ok()
-        .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let all_conns: Vec<Value> = ids
-        .iter()
-        .filter_map(|id| connection(&db, id).ok().flatten())
-        // Upstream getUsageEligibleConnections: registry features.usage providers, OAuth rows
-        // or providers whose usage also works with API keys (features.usageApikey).
-        .filter(|c| {
+    let mut all_conns = Vec::new();
+    for id in &ids {
+        if let Ok(Some(c)) = connection(&s.db, id).await {
             let p = c["provider"].as_str().unwrap_or("");
-            USAGE_PROVIDERS.contains(&p) && (c["authType"] == "oauth" || USAGE_APIKEY_PROVIDERS.contains(&p))
-        })
-        .collect();
+            if USAGE_PROVIDERS.contains(&p)
+                && (c["authType"] == "oauth" || USAGE_APIKEY_PROVIDERS.contains(&p))
+            {
+                all_conns.push(c);
+            }
+        }
+    }
     let eligible_total = all_conns.len();
     let provider_filtered_total = all_conns.iter().filter(|c| provider == "all" || c["provider"].as_str() == Some(provider)).count();
     let mut provider_options: Vec<String> = all_conns
@@ -1576,25 +1626,20 @@ async fn test_batch(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
     let provider_id = body["providerId"].as_str();
     let job_id = body["jobId"].as_str().map(str::to_string);
     let connections = {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-        };
-        let Ok(mut st) =
-            db.prepare("SELECT id FROM providerConnections WHERE isActive=1 ORDER BY priority")
+        let Ok(ids) = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM providerConnections WHERE isActive = 1 ORDER BY priority",
+        )
+        .fetch_all(&s.db)
+        .await
         else {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
         };
-        let ids = st
-            .query_map([], |r| r.get::<_, String>(0))
-            .ok()
-            .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
-            .unwrap_or_default();
-        ids.into_iter()
-            .filter_map(|id| connection(&db, &id).ok().flatten())
-            .filter(|c| {
+        let mut out = Vec::new();
+        for id in ids {
+            if let Ok(Some(c)) = connection(&s.db, &id).await {
                 let p = c["provider"].as_str().unwrap_or("");
                 let auth = c["authType"].as_str().unwrap_or("apikey");
-                match mode {
+                let keep = match mode {
                     "provider" => provider_id.is_some_and(|pid| pid == p),
                     "oauth" => auth == "oauth",
                     "apikey" => auth == "apikey",
@@ -1605,9 +1650,13 @@ async fn test_batch(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
                     "free" => matches!(p, "kilo" | "opencode" | "openrouter"),
                     "all" => true,
                     _ => false,
+                };
+                if keep {
+                    out.push(c);
                 }
-            })
-            .collect::<Vec<_>>()
+            }
+        }
+        out
     };
 
     if let Some(ref jid) = job_id {
@@ -1667,10 +1716,8 @@ async fn validate_provider(State(s): State<AppState>, Json(body): Json<Value>) -
         return err(StatusCode::BAD_REQUEST, "API Key is required");
     }
     let base_url = if is_compatible {
-        let Ok(db) = s.db.lock() else {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-        };
-        node(&db, &provider)
+        node(&s.db, &provider)
+            .await
             .ok()
             .flatten()
             .and_then(|n| n["baseUrl"].as_str().map(str::to_owned))
@@ -1746,14 +1793,17 @@ async fn web_login_delete(Query(q): Query<HashMap<String, String>>) -> Response 
 mod node_validation_tests {
     use super::*;
     use axum::{body::Body, http::Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn rejects_missing_and_private_targets() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = routes().with_state(state);
         for body in [
             json!({}),
@@ -1772,9 +1822,12 @@ mod node_validation_tests {
 
     #[tokio::test]
     async fn provider_nodes_crud_lifecycle() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = routes().with_state(state);
 
         let res = app
@@ -1847,24 +1900,24 @@ mod node_validation_tests {
     }
 }
 
-fn node(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    db.query_row(
-        "SELECT id,type,name,data,createdAt,updatedAt FROM providerNodes WHERE id=?1",
-        [id],
-        |r| {
-            let raw: String = r.get(3)?;
-            let mut v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-            if let Some(o) = v.as_object_mut() {
-                o.insert("id".into(), json!(r.get::<_, String>(0)?));
-                o.insert("type".into(), json!(r.get::<_, String>(1)?));
-                o.insert("name".into(), json!(r.get::<_, String>(2)?));
-                o.insert("createdAt".into(), json!(r.get::<_, String>(4)?));
-                o.insert("updatedAt".into(), json!(r.get::<_, String>(5)?));
-            }
-            Ok(v)
-        },
+async fn node(db: &PgPool, id: &str) -> sqlx::Result<Option<Value>> {
+    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, type, name, data, createdAt, updatedAt FROM providerNodes WHERE id = $1",
     )
-    .optional()
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(id, typ, name, raw, created_at, updated_at)| {
+        let mut v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+        if let Some(o) = v.as_object_mut() {
+            o.insert("id".into(), json!(id));
+            o.insert("type".into(), json!(typ));
+            o.insert("name".into(), json!(name));
+            o.insert("createdAt".into(), json!(created_at));
+            o.insert("updatedAt".into(), json!(updated_at));
+        }
+        v
+    }))
 }
 
 fn node_fields(body: &Value, kind: &str, creating: bool) -> Result<Value, &'static str> {
@@ -1934,26 +1987,22 @@ async fn create_node(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
     let name = data["name"].as_str().unwrap();
-    match db
-        .query_row(
-            "SELECT 1 FROM providerNodes WHERE lower(trim(name))=lower(?1)",
-            [name],
-            |_| Ok(()),
-        )
-        .optional()
+    match sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM providerNodes WHERE lower(trim(name)) = lower($1)",
+    )
+    .bind(name)
+    .fetch_optional(&s.db)
+    .await
     {
-        Ok(Some(())) => return err(StatusCode::BAD_REQUEST, "Provider name already exists"),
+        Ok(Some(_)) => return err(StatusCode::BAD_REQUEST, "Provider name already exists"),
         Err(_) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to create provider node",
             );
         }
-        _ => {}
+        Ok(None) => {}
     }
     let prefix = match kind {
         "openai-compatible" => format!("openai-compatible-{}-", data["apiType"].as_str().unwrap()),
@@ -1961,8 +2010,22 @@ async fn create_node(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
         _ => "custom-embedding-".into(),
     };
     let id = format!("{}{}", prefix, crate::server::uuid_like());
-    if db.execute("INSERT INTO providerNodes(id,type,name,data,createdAt,updatedAt) VALUES(?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,kind,name,data.to_string()]).is_err() { return err(StatusCode::INTERNAL_SERVER_ERROR,"Failed to create provider node") }
-    match node(&db, &id) {
+    let now = crate::db::now_iso();
+    if sqlx::query(
+        "INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt) VALUES($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(&id)
+    .bind(kind)
+    .bind(name)
+    .bind(data.to_string())
+    .bind(&now)
+    .execute(&s.db)
+    .await
+    .is_err()
+    {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create provider node");
+    }
+    match node(&s.db, &id).await {
         Ok(Some(v)) => (StatusCode::CREATED, Json(json!({"node":v}))).into_response(),
         _ => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1975,10 +2038,7 @@ async fn update_node(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Ok(mut db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let existing = match node(&db, &id) {
+    let existing = match node(&s.db, &id).await {
         Ok(Some(v)) => v,
         Ok(None) => return err(StatusCode::NOT_FOUND, "Provider node not found"),
         Err(_) => {
@@ -1993,31 +2053,31 @@ async fn update_node(
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let Ok(tx) = db.transaction() else {
+    let Ok(mut tx) = s.db.begin().await else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to update provider node",
         );
     };
-    let result = (|| -> rusqlite::Result<()> {
-        tx.execute("UPDATE providerNodes SET name=?1,data=?2,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?3",params![data["name"].as_str(),data.to_string(),id])?;
-        let mut st = tx.prepare("SELECT id,data FROM providerConnections WHERE provider=?1")?;
-        let rows = st
-            .query_map([&id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(st);
+    let now = crate::db::now_iso();
+    let result: sqlx::Result<()> = async {
+        sqlx::query("UPDATE providerNodes SET name = $1, data = $2, updatedAt = $3 WHERE id = $4")
+            .bind(data["name"].as_str())
+            .bind(data.to_string())
+            .bind(&now)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, data FROM providerConnections WHERE provider = $1")
+                .bind(&id)
+                .fetch_all(&mut *tx)
+                .await?;
         for (cid, raw) in rows {
-            let mut v: Value = serde_json::from_str(&raw).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
+            let mut v: Value = serde_json::from_str(&raw)
+                .map_err(|e| sqlx::Error::Protocol(format!("invalid connection json: {e}")))?;
             if !v.is_object() {
-                return Err(rusqlite::Error::InvalidQuery);
+                return Err(sqlx::Error::Protocol("connection json is not an object".into()));
             }
             if !v["providerSpecificData"].is_object() {
                 v["providerSpecificData"] = json!({});
@@ -2028,17 +2088,23 @@ async fn update_node(
                 }
             }
             v["providerSpecificData"]["nodeName"] = data["name"].clone();
-            tx.execute("UPDATE providerConnections SET data=?1,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2",params![v.to_string(),cid])?;
+            sqlx::query("UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3")
+                .bind(v.to_string())
+                .bind(&now)
+                .bind(&cid)
+                .execute(&mut *tx)
+                .await?;
         }
         Ok(())
-    })();
-    if result.is_err() || tx.commit().is_err() {
+    }
+    .await;
+    if result.is_err() || tx.commit().await.is_err() {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to update provider node",
         );
     }
-    match node(&db, &id) {
+    match node(&s.db, &id).await {
         Ok(Some(v)) => Json(json!({"node":v})).into_response(),
         _ => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2047,30 +2113,37 @@ async fn update_node(
     }
 }
 async fn delete_node(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(mut db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable");
-    };
-    let Ok(tx) = db.transaction() else {
+    let Ok(mut tx) = s.db.begin().await else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to delete provider node",
         );
     };
-    let result = (|| -> rusqlite::Result<usize> {
-        let n = tx.execute("DELETE FROM providerNodes WHERE id=?1", [&id])?;
+    let result: sqlx::Result<u64> = async {
+        let res = sqlx::query("DELETE FROM providerNodes WHERE id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        let n = res.rows_affected();
         if n > 0 {
-            tx.execute("DELETE FROM providerConnections WHERE provider=?1", [&id])?;
-            tx.execute(
-                "DELETE FROM kv WHERE scope='customModels' AND substr(key,1,length(?1)+1)=?1||'|'",
-                [&id],
-            )?;
+            sqlx::query("DELETE FROM providerConnections WHERE provider = $1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM kv WHERE scope = 'customModels' AND substr(key, 1, length($1) + 1) = ($1 || '|')",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         }
         Ok(n)
-    })();
+    }
+    .await;
     match result {
         Ok(0) => err(StatusCode::NOT_FOUND, "Provider node not found"),
         Ok(_) => {
-            if tx.commit().is_ok() {
+            if tx.commit().await.is_ok() {
                 Json(json!({"success":true})).into_response()
             } else {
                 err(
@@ -2086,32 +2159,30 @@ async fn delete_node(State(s): State<AppState>, Path(id): Path<String>) -> Respo
     }
 }
 async fn list_nodes(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to fetch provider nodes",
-        );
-    };
-    let result = (|| -> rusqlite::Result<Vec<Value>> {
-        let mut st = db.prepare(
-            "SELECT id,type,name,data,createdAt,updatedAt FROM providerNodes ORDER BY createdAt",
-        )?;
-        let rows = st.query_map([], |r| {
-            let raw: String = r.get(3)?;
-            let mut v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-            if let Some(o) = v.as_object_mut() {
-                o.insert("id".into(), json!(r.get::<_, String>(0)?));
-                o.insert("type".into(), json!(r.get::<_, Option<String>>(1)?));
-                o.insert("name".into(), json!(r.get::<_, Option<String>>(2)?));
-                o.insert("createdAt".into(), json!(r.get::<_, String>(4)?));
-                o.insert("updatedAt".into(), json!(r.get::<_, String>(5)?));
-            }
-            Ok(v)
-        })?;
-        rows.collect()
-    })();
-    match result {
-        Ok(nodes) => Json(json!({"nodes":nodes})).into_response(),
+    let rows: sqlx::Result<Vec<(String, Option<String>, Option<String>, String, String, String)>> =
+        sqlx::query_as(
+            "SELECT id, type, name, data, createdAt, updatedAt FROM providerNodes ORDER BY createdAt",
+        )
+        .fetch_all(&s.db)
+        .await;
+    match rows {
+        Ok(rows) => {
+            let nodes: Vec<Value> = rows
+                .into_iter()
+                .map(|(id, typ, name, raw, created_at, updated_at)| {
+                    let mut v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("id".into(), json!(id));
+                        o.insert("type".into(), json!(typ));
+                        o.insert("name".into(), json!(name));
+                        o.insert("createdAt".into(), json!(created_at));
+                        o.insert("updatedAt".into(), json!(updated_at));
+                    }
+                    v
+                })
+                .collect();
+            Json(json!({"nodes":nodes})).into_response()
+        }
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to fetch provider nodes",
@@ -2123,13 +2194,16 @@ async fn list_nodes(State(s): State<AppState>) -> Response {
 mod providers_parity_tests {
     use super::*;
     use axum::{body::Body, http::Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> (axum::Router, AppState) {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> (axum::Router, AppState) {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         (routes().with_state(state.clone()), state)
     }
 
@@ -2142,7 +2216,7 @@ mod providers_parity_tests {
 
     #[tokio::test]
     async fn client_connections_usage_eligible_and_redacted() {
-        let (app, _) = test_app();
+        let (app, _) = test_app().await;
         for body in [
             r#"{"provider":"groq","apiKey":"gsk-secret","name":"g"}"#,
             r#"{"provider":"openai","apiKey":"sk-secret","name":"o"}"#,
@@ -2160,7 +2234,7 @@ mod providers_parity_tests {
 
     #[tokio::test]
     async fn providers_listing_bulk_toggle_client_and_proxy() {
-        let (app, state) = test_app();
+        let (app, state) = test_app().await;
 
         // Create two connections
         let res = app
@@ -2249,14 +2323,12 @@ mod providers_parity_tests {
         assert_eq!(client_res["totals"]["eligibleConnections"], 0);
 
         // bulk-proxy: create proxyPool then assign single & none
-        {
-            let db = state.db.lock().unwrap();
-            db.execute(
-                "INSERT INTO proxyPools (id,isActive,testStatus,data,createdAt,updatedAt) VALUES ('pool-1',1,NULL,'{\"name\":\"Test Pool\"}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-                [],
-            )
-            .unwrap();
-        }
+        sqlx::query(
+            "INSERT INTO proxyPools (id,isActive,testStatus,data,createdAt,updatedAt) VALUES ('pool-1',1,NULL,'{\"name\":\"Test Pool\"}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         let res = app
             .clone()
             .oneshot(
@@ -2292,7 +2364,7 @@ mod providers_parity_tests {
 
     #[tokio::test]
     async fn providers_models_overrides_validation_and_web_login() {
-        let (app, _state) = test_app();
+        let (app, _state) = test_app().await;
 
         // Create connection
         let res = app

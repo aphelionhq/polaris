@@ -5,10 +5,9 @@ mod device_kiro_buddy;
 mod device_glm;
 pub mod identity;
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use sqlx::PgPool;
 
 #[derive(Clone)]
 pub struct Config {
@@ -347,24 +346,22 @@ pub struct Connection {
     pub id: String,
     pub provider: String,
     pub data: Value,
-    pub db_path: PathBuf,
+    pub db: PgPool,
 }
 
-pub fn load(db_path: PathBuf, id: &str) -> Result<Option<Connection>> {
-    let db = crate::db::open(&db_path)?;
-    let row: Option<(String, String)> = db
-        .query_row(
-            "SELECT provider, data FROM providerConnections WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+pub async fn load(pool: &PgPool, id: &str) -> Result<Option<Connection>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT provider, data FROM providerConnections WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     row.map(|(provider, data)| {
         Ok(Connection {
             id: id.into(),
             provider,
             data: crate::crypto::parse_data(&data).context("invalid connection data")?,
-            db_path,
+            db: pool.clone(),
         })
     })
     .transpose()
@@ -378,7 +375,7 @@ pub async fn refresh_if_needed(conn: Connection) -> Result<Connection> {
 pub async fn refresh_copilot(mut conn: Connection, url: &str) -> Result<Connection> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
-    conn = load(conn.db_path.clone(), &conn.id)?.context("connection not found")?;
+    conn = load(&conn.db, &conn.id).await?.context("connection not found")?;
     let now = crate::routing::classify::now_ms() / 1000;
     if conn.data["providerSpecificData"]["copilotToken"].as_str().is_some_and(|s| !s.is_empty())
         && conn.data["providerSpecificData"]["copilotTokenExpiresAt"].as_u64().is_some_and(|s| s > now + 300) { return Ok(conn); }
@@ -390,9 +387,13 @@ pub async fn refresh_copilot(mut conn: Connection, url: &str) -> Result<Connecti
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Copilot response"))?;
     let token = value["token"].as_str().filter(|s| !s.is_empty()).context("Copilot token missing")?;
     let expires = value["expires_at"].as_u64().context("Copilot expiry missing")?;
-    let mut db = crate::db::open(&conn.db_path)?;
-    let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id=?1", [&conn.id], |r| r.get(0))?;
+    let mut tx = conn.db.begin().await?;
+    let raw: String = sqlx::query_scalar(
+        "SELECT data FROM providerConnections WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&conn.id)
+    .fetch_one(&mut *tx)
+    .await?;
     let mut data = crate::crypto::parse_data(&raw).context("invalid connection data")?;
     ensure!(data["accessToken"].as_str() == Some(access.as_str()), "connection changed during Copilot exchange");
     if !data["providerSpecificData"].is_object() { data["providerSpecificData"] = json!({}); }
@@ -400,20 +401,25 @@ pub async fn refresh_copilot(mut conn: Connection, url: &str) -> Result<Connecti
     data["providerSpecificData"]["copilotTokenExpiresAt"] = json!(expires);
     conn.data = data.clone();
     crate::crypto::encrypt_fields(&mut data);
-    db.execute("UPDATE providerConnections SET data=?1,updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2", params![data.to_string(), conn.id])?;
-    db.commit()?;
+    sqlx::query("UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3")
+        .bind(data.to_string())
+        .bind(crate::db::now_iso())
+        .bind(&conn.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(conn)
 }
 
 /// Refreshes regardless of `expiresAt` (upstream 401/403 retry path).
-pub async fn force_refresh(db_path: PathBuf, id: &str) -> Result<Connection> {
-    let conn = load(db_path, id)?.context("connection not found")?;
+pub async fn force_refresh(pool: &PgPool, id: &str) -> Result<Connection> {
+    let conn = load(pool, id).await?.context("connection not found")?;
     let config = provider(&conn.provider).context("unsupported OAuth provider")?;
     refresh_with_config(conn, &config, true).await
 }
 
 /// Fail-open proactive refresh, independent of inbound traffic.
-pub fn start_background_refresh(path: PathBuf) {
+pub fn start_background_refresh(pool: PgPool) {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if std::env::var("DISABLE_BACKGROUND_TOKEN_REFRESH").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")) || STARTED.set(()).is_err() {
         return;
@@ -421,7 +427,7 @@ pub fn start_background_refresh(path: PathBuf) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         loop {
-            if let Err(e) = background_refresh_tick(&path).await {
+            if let Err(e) = background_refresh_tick(&pool).await {
                 tracing::warn!("background token refresh tick failed: {e}");
             }
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
@@ -429,30 +435,29 @@ pub fn start_background_refresh(path: PathBuf) {
     });
 }
 
-async fn background_refresh_tick(path: &std::path::Path) -> Result<()> {
-    background_refresh_tick_with(path, None).await
+async fn background_refresh_tick(pool: &PgPool) -> Result<()> {
+    background_refresh_tick_with(pool, None).await
 }
 
-async fn background_refresh_tick_with(path: &std::path::Path, override_config: Option<&Config>) -> Result<()> {
-    let due = {
-        let db = crate::db::open(path)?;
-        let mut stmt = db.prepare("SELECT id,provider,data FROM providerConnections WHERE isActive=1 AND lower(replace(authType,'_',''))='oauth'")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
-        let mut due = Vec::new();
-        for (id, provider_id, raw) in rows.flatten() {
-            let Some(data) = crate::crypto::parse_data(&raw) else { continue };
-            let Some(config) = override_config.cloned().or_else(|| provider(&provider_id)) else { continue };
-            let Some(expiry) = data["expiresAt"].as_str().or_else(|| data["tokenExpiresAt"].as_str()) else { continue };
-            if data["refreshToken"].as_str().is_none_or(str::is_empty) { continue; }
-            let seconds: Option<i64> = db.query_row("SELECT CAST((julianday(?1)-julianday('now'))*86400 AS INTEGER)", [expiry], |r| r.get(0))?;
-            if seconds.is_some_and(|s| s < config.refresh_skew_seconds.max(1800)) { due.push((id, provider_id)); }
-        }
-        due
-    };
+async fn background_refresh_tick_with(pool: &PgPool, override_config: Option<&Config>) -> Result<()> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, provider, data FROM providerConnections WHERE isActive = 1 AND lower(replace(authType,'_','')) = 'oauth'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut due = Vec::new();
+    for (id, provider_id, raw) in rows {
+        let Some(data) = crate::crypto::parse_data(&raw) else { continue };
+        let Some(config) = override_config.cloned().or_else(|| provider(&provider_id)) else { continue };
+        let Some(expiry) = data["expiresAt"].as_str().or_else(|| data["tokenExpiresAt"].as_str()) else { continue };
+        if data["refreshToken"].as_str().is_none_or(str::is_empty) { continue; }
+        let seconds = crate::db::seconds_until(expiry).map(|s| s.floor() as i64);
+        if seconds.is_some_and(|s| s < config.refresh_skew_seconds.max(1800)) { due.push((id, provider_id)); }
+    }
     for (i, (id, provider_id)) in due.iter().enumerate() {
         if i > 0 { tokio::time::sleep(std::time::Duration::from_millis(if matches!(provider_id.as_str(), "antigravity" | "gemini-cli") { 12000 } else { 1700 })).await; }
         let result = async {
-            let conn = load(path.to_owned(), id)?.context("connection not found")?;
+            let conn = load(pool, id).await?.context("connection not found")?;
             let mut config = override_config.cloned().or_else(|| provider(provider_id)).context("unsupported OAuth provider")?;
             config.refresh_skew_seconds = config.refresh_skew_seconds.max(1800);
             refresh_with_config(conn, &config, false).await
@@ -466,17 +471,12 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
     static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH_LOCK.lock().await;
     // Re-read after locking so concurrent requests cannot reuse a rotated refresh token.
-    conn = load(conn.db_path.clone(), &conn.id)?.context("connection not found")?;
-    let db = crate::db::open(&conn.db_path)?;
+    conn = load(&conn.db, &conn.id).await?.context("connection not found")?;
     if !force {
         let Some(expires) = conn.data.get("expiresAt").and_then(Value::as_str).or_else(|| conn.data.get("tokenExpiresAt").and_then(Value::as_str)) else {
             return Ok(conn);
         };
-        let remaining: Option<i64> = db.query_row(
-            "SELECT CAST((julianday(?1)-julianday('now'))*86400 AS INTEGER)",
-            [expires],
-            |r| r.get(0),
-        )?;
+        let remaining = crate::db::seconds_until(expires).map(|s| s.floor() as i64);
         if remaining.is_none_or(|n| n > config.refresh_skew_seconds) {
             return Ok(conn);
         }
@@ -487,7 +487,6 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
         .and_then(Value::as_str)
         .context("refresh token missing")?;
     let old_refresh = refresh.to_owned();
-    drop(db);
     let new = match conn.provider.as_str() {
         "kiro" => refresh_kiro(config, &old_refresh, &conn.data["providerSpecificData"]).await?,
         "codex" | "claude" => refresh_json(config, &old_refresh).await?,
@@ -515,11 +514,15 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
             _ => None,
         }
     } else { None };
-    let mut db = crate::db::open(&conn.db_path)?;
-    let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut tx = conn.db.begin().await?;
     // Lock and merge the latest row so rotated tokens cannot be lost to concurrent updates.
     // Compare in Rust: the stored refresh token may be an encrypted envelope.
-    let current_raw: String = db.query_row("SELECT data FROM providerConnections WHERE id=?1", [&conn.id], |r| r.get(0))?;
+    let current_raw: String = sqlx::query_scalar(
+        "SELECT data FROM providerConnections WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&conn.id)
+    .fetch_one(&mut *tx)
+    .await?;
     let current = crate::crypto::parse_data(&current_raw).context("invalid connection data")?;
     ensure!(
         current["refreshToken"].as_str() == Some(old_refresh.as_str()),
@@ -541,17 +544,18 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
     data["refreshToken"] = json!(new.refresh_token.as_deref().unwrap_or(&old_refresh));
     if let Some(id_token) = new.id_token.as_deref().filter(|s| !s.is_empty()) { data["idToken"] = json!(id_token); }
     data["expiresAt"] = match new.expires_in {
-        Some(s) => json!(db.query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now', printf('+%d seconds', ?1))",
-            [s],
-            |r| r.get::<_, String>(0),
-        )?),
+        Some(s) => json!(crate::db::iso_offset_secs(s)),
         None => data["expiresAt"].clone(),
     };
     conn.data = data.clone();
     crate::crypto::encrypt_fields(&mut data);
-    db.execute("UPDATE providerConnections SET data=?1, updatedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2", params![data.to_string(), conn.id])?;
-    db.commit()?;
+    sqlx::query("UPDATE providerConnections SET data = $1, updatedAt = $2 WHERE id = $3")
+        .bind(data.to_string())
+        .bind(crate::db::now_iso())
+        .bind(&conn.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(conn)
 }
 
@@ -639,19 +643,23 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = std::env::temp_dir().join(format!("polaris-bg-{}-{}.sqlite", std::process::id(), listener_id()));
-        let db = crate::db::open(&path).unwrap();
+        let pool = crate::db::test_pool().await;
         let mut data = json!({"accessToken":"old-secret","refreshToken":"old-refresh","expiresAt":"2000-01-01T00:00:00Z"});
         crate::crypto::encrypt_fields(&mut data);
-        db.execute("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('bg','codex','oauth',1,?1,'now','now')", [data.to_string()]).unwrap();
-        drop(db);
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,isActive,data,createdAt,updatedAt) VALUES('bg','codex','oauth',1,$1,'now','now')")
+            .bind(data.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut config = provider("codex").unwrap(); config.token_url = url;
-        background_refresh_tick_with(&path, Some(&config)).await.unwrap();
-        let db = crate::db::open(&path).unwrap();
-        let raw: String = db.query_row("SELECT data FROM providerConnections WHERE id='bg'", [], |r| r.get(0)).unwrap();
+        background_refresh_tick_with(&pool, Some(&config)).await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT data FROM providerConnections WHERE id = 'bg'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert!(!raw.contains("new-secret") && !raw.contains("new-refresh"));
-        assert_eq!(load(path.clone(), "bg").unwrap().unwrap().data["accessToken"], "new-secret");
-        server.abort(); drop(db); let _ = std::fs::remove_file(path);
+        assert_eq!(load(&pool, "bg").await.unwrap().unwrap().data["accessToken"], "new-secret");
+        server.abort();
     }
 
     #[tokio::test]
@@ -718,14 +726,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/copilot", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = std::env::temp_dir().join(format!("polaris-copilot-{}-{}.sqlite", std::process::id(), listener_id()));
-        let db = crate::db::open(&path).unwrap();
-        db.execute("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('gh','github','oauth',?1,'now','now')", [json!({"accessToken":"gh-secret"}).to_string()]).unwrap();
-        drop(db);
-        let conn = load(path.clone(), "gh").unwrap().unwrap();
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('gh','github','oauth',$1,'now','now')")
+            .bind(json!({"accessToken":"gh-secret"}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let conn = load(&pool, "gh").await.unwrap().unwrap();
         assert_eq!(refresh_copilot(conn, &url).await.unwrap().data["providerSpecificData"]["copilotToken"], "copilot-secret");
-        assert_eq!(load(path.clone(), "gh").unwrap().unwrap().data["providerSpecificData"]["copilotToken"], "copilot-secret");
-        server.abort(); let _ = std::fs::remove_file(path);
+        assert_eq!(load(&pool, "gh").await.unwrap().unwrap().data["providerSpecificData"]["copilotToken"], "copilot-secret");
+        server.abort();
     }
 
     #[tokio::test]
@@ -746,16 +756,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let path = std::env::temp_dir().join(format!(
-            "polaris-oauth-{}-{}.sqlite",
-            std::process::id(),
-            listener_id()
-        ));
-        let db = crate::db::open(&path).unwrap();
+        let pool = crate::db::test_pool().await;
         let data = json!({"accessToken":"old-access","refreshToken":"old","expiresAt":"2000-01-01T00:00:00Z","other":"preserved"}).to_string();
-        db.execute("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('a','codex','oauth',?1,'now','now')", [&data]).unwrap();
-        drop(db);
-        let conn = load(path.clone(), "a").unwrap().unwrap();
+        sqlx::query("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('a','codex','oauth',$1,'now','now')")
+            .bind(&data)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let conn = load(&pool, "a").await.unwrap().unwrap();
         let mut config = provider("codex").unwrap();
         config.token_url = url;
         let (a, b) = tokio::join!(
@@ -764,17 +772,16 @@ mod tests {
         );
         assert_eq!(a.unwrap().data["accessToken"], "new");
         assert_eq!(b.unwrap().data["refreshToken"], "rotated");
-        let saved = load(path.clone(), "a").unwrap().unwrap();
+        let saved = load(&pool, "a").await.unwrap().unwrap();
         assert_eq!(saved.data["other"], "preserved");
         assert_eq!(count.load(Ordering::SeqCst), 1);
         // Not expired: normal path skips, forced path (401 retry) still refreshes.
-        let fresh = load(path.clone(), "a").unwrap().unwrap();
+        let fresh = load(&pool, "a").await.unwrap().unwrap();
         assert_eq!(refresh_with_config(fresh.clone(), &config, false).await.unwrap().data["accessToken"], "new");
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(refresh_with_config(fresh, &config, true).await.is_err()); // mock rejects rotated token
         assert_eq!(count.load(Ordering::SeqCst), 2);
         server.abort();
-        let _ = std::fs::remove_file(path);
     }
 
     /// Spins a one-route mock token server; returns its URL and the captured request (headers, body).
@@ -925,12 +932,15 @@ mod tests {
     async fn dispatch_wire_format_per_provider() {
         for (id, want_json, header) in [("claude", true, None), ("codex", true, None), ("kimi", false, Some("x-msh-platform"))] {
             let (url, seen) = mock_token(200, r#"{"access_token":"new","refresh_token":"rot","expires_in":3600}"#).await;
-            let path = std::env::temp_dir().join(format!("polaris-dispatch-{id}-{}-{}.sqlite", std::process::id(), listener_id()));
-            let db = crate::db::open(&path).unwrap();
+            let pool = crate::db::test_pool().await;
             let data = json!({"accessToken":"old-access","refreshToken":"old","expiresAt":"2000-01-01T00:00:00Z"}).to_string();
-            db.execute("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('d',?1,'oauth',?2,'now','now')", params![id, data]).unwrap();
-            drop(db);
-            let conn = load(path.clone(), "d").unwrap().unwrap();
+            sqlx::query("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES('d',$1,'oauth',$2,'now','now')")
+                .bind(id)
+                .bind(&data)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let conn = load(&pool, "d").await.unwrap().unwrap();
             let mut config = provider(id).unwrap();
             config.token_url = url;
             refresh_with_config(conn, &config, true).await.unwrap();
@@ -945,10 +955,10 @@ mod tests {
                 assert!(body.contains("refresh_token=old"), "{id}");
             }
             if let Some(h) = header { assert!(headers.get(h).is_some(), "{id} missing {h}"); }
-            let _ = std::fs::remove_file(path);
         }
     }
 
+    #[allow(dead_code)]
     fn listener_id() -> u128 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

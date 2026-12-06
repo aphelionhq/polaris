@@ -518,8 +518,8 @@ fn reasoning_cost_respects_provider_output_accounting() {
 
 /// Upstream `getPricingForModel` with user overrides & models.dev catalog fallback:
 /// user DB override -> PROVIDER_PRICING -> synced catalog pricing -> static MODEL_PRICING/PATTERN_PRICING.
-pub fn resolve_price(conn: &rusqlite::Connection, provider: &str, model: &str) -> Option<Price> {
-    if let Ok(Some(raw)) = crate::db::kv_get(conn, "pricing", provider) {
+pub async fn resolve_price(pool: &sqlx::PgPool, provider: &str, model: &str) -> Option<Price> {
+    if let Ok(Some(raw)) = crate::db::kv_get(pool, "pricing", provider).await {
         if let Ok(serde_json::Value::Object(models)) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(p) = models.get(model).and_then(parse_user_price) {
                 return Some(p);
@@ -567,11 +567,11 @@ fn parse_user_price(v: &serde_json::Value) -> Option<Price> {
 }
 
 /// Cost in USD for one usage row. Unpriced models cost 0, as upstream does.
-pub fn cost_for(conn: &rusqlite::Connection, provider: &str, model: &str, t: &TokenCounts) -> f64 {
+pub async fn cost_for(pool: &sqlx::PgPool, provider: &str, model: &str, t: &TokenCounts) -> f64 {
     if provider.is_empty() || model.is_empty() {
         return 0.0;
     }
-    resolve_price(conn, provider, model).map_or(0.0, |p| calculate_cost_from_tokens(t, &p))
+    resolve_price(pool, provider, model).await.map_or(0.0, |p| calculate_cost_from_tokens(t, &p))
 }
 
 #[cfg(test)]

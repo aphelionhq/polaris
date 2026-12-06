@@ -8,8 +8,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::SecureRandom;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
 const MAX_BULK_ITEMS: usize = 50;
@@ -166,44 +166,48 @@ fn clean_limits(raw: &Value) -> Option<Value> {
     }
 }
 
-fn load_kv_scope(conn: &Connection, scope: &str) -> HashMap<String, Value> {
+async fn load_kv_scope(db: &PgPool, scope: &str) -> HashMap<String, Value> {
     let mut map = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM kv WHERE scope = ?1") {
-        if let Ok(rows) =
-            stmt.query_map([scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for row in rows.flatten() {
-                if let Ok(val) = serde_json::from_str::<Value>(&row.1) {
-                    map.insert(row.0, val);
-                }
+    if let Ok(rows) =
+        sqlx::query_as::<_, (String, String)>("SELECT key, value FROM kv WHERE scope = $1")
+            .bind(scope)
+            .fetch_all(db)
+            .await
+    {
+        for (k, v) in rows {
+            if let Ok(val) = serde_json::from_str::<Value>(&v) {
+                map.insert(k, val);
             }
         }
     }
     map
 }
 
-fn get_kv_json(conn: &Connection, scope: &str, key: &str) -> Option<Value> {
-    crate::db::kv_get(conn, scope, key)
+async fn get_kv_json(db: &PgPool, scope: &str, key: &str) -> Option<Value> {
+    crate::db::kv_get(db, scope, key)
+        .await
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
 }
 
-fn set_kv_json(conn: &Connection, scope: &str, key: &str, val: Option<&Value>) -> rusqlite::Result<()> {
+async fn set_kv_json(
+    db: &PgPool,
+    scope: &str,
+    key: &str,
+    val: Option<&Value>,
+) -> anyhow::Result<()> {
     match val {
         Some(v) => {
             let encoded = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
-            conn.execute(
-                "INSERT INTO kv(scope, key, value) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
-                params![scope, key, encoded],
-            )?;
+            crate::db::kv_set(db, scope, key, &encoded).await?;
         }
         None => {
-            conn.execute(
-                "DELETE FROM kv WHERE scope = ?1 AND key = ?2",
-                params![scope, key],
-            )?;
+            sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
+                .bind(scope)
+                .bind(key)
+                .execute(db)
+                .await?;
         }
     }
     Ok(())
@@ -211,34 +215,54 @@ fn set_kv_json(conn: &Connection, scope: &str, key: &str, val: Option<&Value>) -
 
 use crate::db::key_usage_in_window;
 
-fn read_key_rows(conn: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
+async fn read_key_rows(db: &PgPool, id: Option<&str>) -> sqlx::Result<Vec<Value>> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
         "SELECT id, key, name, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow
-         FROM apiKeys WHERE (?1 IS NULL OR id = ?1) ORDER BY createdAt",
-    )?;
-    let rows = stmt.query_map([id], |r| {
-        let restricted = r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0;
-        let raw_allow: Option<String> = r.get(8)?;
-        let allow = if restricted {
-            raw_allow
-                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-                .map(|v| normalize_allow_list(&v))
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
-        Ok(json!({
-            "id": r.get::<_, String>(0)?,
-            "key": r.get::<_, String>(1)?,
-            "name": r.get::<_, Option<String>>(2)?,
-            "machineId": r.get::<_, Option<String>>(3)?,
-            "isActive": r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0,
-            "createdAt": r.get::<_, Option<String>>(5)?,
-            "expiresAt": r.get::<_, Option<String>>(6)?,
-            "access": { "restricted": restricted, "allow": allow }
-        }))
-    })?;
-    rows.collect()
+         FROM apiKeys WHERE ($1::text IS NULL OR id = $1) ORDER BY createdAt",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, key, name, machine_id, is_active, created_at, expires_at, access_restricted, raw_allow)| {
+                let restricted = access_restricted.unwrap_or(0) != 0;
+                let allow = if restricted {
+                    raw_allow
+                        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                        .map(|v| normalize_allow_list(&v))
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                json!({
+                    "id": id,
+                    "key": key,
+                    "name": name,
+                    "machineId": machine_id,
+                    "isActive": is_active.unwrap_or(0) != 0,
+                    "createdAt": created_at,
+                    "expiresAt": expires_at,
+                    "access": { "restricted": restricted, "allow": allow }
+                })
+            },
+        )
+        .collect())
 }
 
 fn random_token(len: usize) -> Result<String, ()> {
@@ -271,26 +295,22 @@ fn is_valid_iso_date(s: &str) -> bool {
 }
 
 async fn list_keys(State(s): State<AppState>) -> Response {
-    let Ok(conn) = s.db.lock() else {
+    let Ok(mut keys) = read_key_rows(&s.db, None).await else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch keys");
     };
-    let Ok(mut keys) = read_key_rows(&conn, None) else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch keys");
-    };
-    let quotas = load_kv_scope(&conn, "keyQuotas");
-    let limits_map = load_kv_scope(&conn, "keyLimits");
+    let quotas = load_kv_scope(&s.db, "keyQuotas").await;
+    let limits_map = load_kv_scope(&s.db, "keyLimits").await;
     for k in &mut keys {
         let id = k["id"].as_str().unwrap_or_default().to_string();
         let raw_key = k["key"].as_str().unwrap_or_default().to_string();
         let quota = quotas.get(&id).and_then(clean_quota);
-        let quota_used = quota
-            .as_ref()
-            .and_then(|q| q["windowHours"].as_i64())
-            .map(|wh| key_usage_in_window(&conn, &raw_key, wh * 3600))
-            .unwrap_or(0);
+        let quota_used = match quota.as_ref().and_then(|q| q["windowHours"].as_i64()) {
+            Some(wh) => key_usage_in_window(&s.db, &raw_key, wh * 3600).await,
+            None => 0,
+        };
         let limits = limits_map.get(&id).and_then(clean_limits);
         let tpm_used = if limits.as_ref().and_then(|l| l["tpm"].as_i64()).is_some() {
-            key_usage_in_window(&conn, &raw_key, 60)
+            key_usage_in_window(&s.db, &raw_key, 60).await
         } else {
             0
         };
@@ -335,10 +355,7 @@ async fn create_key(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         );
     }
 
-    let Ok(conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create key");
-    };
-    if let Ok(existing) = read_key_rows(&conn, None) {
+    if let Ok(existing) = read_key_rows(&s.db, None).await {
         if existing.iter().any(|k| {
             k["name"]
                 .as_str()
@@ -348,9 +365,10 @@ async fn create_key(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         }
     }
     if let Some(ref cv) = custom_value {
-        let dup: Option<String> = conn
-            .query_row("SELECT id FROM apiKeys WHERE key = ?1", [cv], |r| r.get(0))
-            .optional()
+        let dup: Option<(String,)> = sqlx::query_as("SELECT id FROM apiKeys WHERE key = $1")
+            .bind(cv)
+            .fetch_optional(&s.db)
+            .await
             .ok()
             .flatten();
         if dup.is_some() {
@@ -368,15 +386,23 @@ async fn create_key(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
             Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to generate key"),
         },
     };
-    let machine_id: Option<String> = crate::db::kv_get(&conn, "app", "machineId")
+    let machine_id: Option<String> = crate::db::kv_get(&s.db, "app", "machineId")
+        .await
         .ok()
         .flatten();
+    let now = crate::db::now_iso();
 
-    let res = conn.execute(
+    let res = sqlx::query(
         "INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow)
-         VALUES(?1, ?2, ?3, ?4, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 0, '[]')",
-        params![id, key, name, machine_id],
-    );
+         VALUES($1, $2, $3, $4, 1, $5, 0, '[]')",
+    )
+    .bind(&id)
+    .bind(&key)
+    .bind(name)
+    .bind(&machine_id)
+    .bind(&now)
+    .execute(&s.db)
+    .await;
     if res.is_err() {
         return err(StatusCode::BAD_REQUEST, "Key name or value already exists");
     }
@@ -464,18 +490,11 @@ async fn bulk_keys(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         }
     }
 
-    let Ok(conn) = s.db.lock() else {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to bulk-update keys",
-        );
-    };
-
     let mut updated = Vec::new();
     let mut failed = Vec::new();
 
     for id in ids {
-        let Ok(mut rows) = read_key_rows(&conn, Some(&id)) else {
+        let Ok(mut rows) = read_key_rows(&s.db, Some(&id)).await else {
             failed.push(json!({ "id": id, "error": "Database error" }));
             continue;
         };
@@ -507,12 +526,17 @@ async fn bulk_keys(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             }
         }
 
-        if conn
-            .execute(
-                "UPDATE apiKeys SET isActive = ?1, expiresAt = ?2, accessRestricted = ?3, accessAllow = ?4 WHERE id = ?5",
-                params![active, expires_at, restricted, allow_json, id],
-            )
-            .is_err()
+        if sqlx::query(
+            "UPDATE apiKeys SET isActive = $1, expiresAt = $2, accessRestricted = $3, accessAllow = $4 WHERE id = $5",
+        )
+        .bind(if active { 1i64 } else { 0i64 })
+        .bind(&expires_at)
+        .bind(if restricted { 1i64 } else { 0i64 })
+        .bind(&allow_json)
+        .bind(&id)
+        .execute(&s.db)
+        .await
+        .is_err()
         {
             failed.push(json!({ "id": id, "error": "Failed to update key" }));
             continue;
@@ -520,30 +544,32 @@ async fn bulk_keys(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
 
         if let Some(q) = updates_obj.get("quota") {
             if q.is_null() {
-                let _ = set_kv_json(&conn, "keyQuotas", &id, None);
+                let _ = set_kv_json(&s.db, "keyQuotas", &id, None).await;
             } else if let Some(q_obj) = q.as_object() {
-                let mut merged = get_kv_json(&conn, "keyQuotas", &id)
+                let mut merged = get_kv_json(&s.db, "keyQuotas", &id)
+                    .await
                     .and_then(|v| v.as_object().cloned())
                     .unwrap_or_default();
                 for (k, v) in q_obj {
                     merged.insert(k.clone(), v.clone());
                 }
                 let cleaned = clean_quota(&Value::Object(merged));
-                let _ = set_kv_json(&conn, "keyQuotas", &id, cleaned.as_ref());
+                let _ = set_kv_json(&s.db, "keyQuotas", &id, cleaned.as_ref()).await;
             }
         }
         if let Some(l) = updates_obj.get("limits") {
             if l.is_null() {
-                let _ = set_kv_json(&conn, "keyLimits", &id, None);
+                let _ = set_kv_json(&s.db, "keyLimits", &id, None).await;
             } else if let Some(l_obj) = l.as_object() {
-                let mut merged = get_kv_json(&conn, "keyLimits", &id)
+                let mut merged = get_kv_json(&s.db, "keyLimits", &id)
+                    .await
                     .and_then(|v| v.as_object().cloned())
                     .unwrap_or_default();
                 for (k, v) in l_obj {
                     merged.insert(k.clone(), v.clone());
                 }
                 let cleaned = clean_limits(&Value::Object(merged));
-                let _ = set_kv_json(&conn, "keyLimits", &id, cleaned.as_ref());
+                let _ = set_kv_json(&s.db, "keyLimits", &id, cleaned.as_ref()).await;
             }
         }
 
@@ -554,16 +580,15 @@ async fn bulk_keys(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
 }
 
 async fn get_key(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch key");
-    };
-    let Some(mut key) = read_key_rows(&conn, Some(&id)).ok().and_then(|mut v| v.pop()) else {
+    let Some(mut key) = read_key_rows(&s.db, Some(&id)).await.ok().and_then(|mut v| v.pop()) else {
         return err(StatusCode::NOT_FOUND, "Key not found");
     };
     let raw_key = key["key"].as_str().unwrap_or_default().to_string();
-    let limits = get_kv_json(&conn, "keyLimits", &id).and_then(|v| clean_limits(&v));
+    let limits = get_kv_json(&s.db, "keyLimits", &id)
+        .await
+        .and_then(|v| clean_limits(&v));
     let tpm_used = if limits.as_ref().and_then(|l| l["tpm"].as_i64()).is_some() {
-        key_usage_in_window(&conn, &raw_key, 60)
+        key_usage_in_window(&s.db, &raw_key, 60).await
     } else {
         0
     };
@@ -581,10 +606,7 @@ async fn update_key(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Ok(conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update key");
-    };
-    let Some(existing) = read_key_rows(&conn, Some(&id)).ok().and_then(|mut v| v.pop()) else {
+    let Some(existing) = read_key_rows(&s.db, Some(&id)).await.ok().and_then(|mut v| v.pop()) else {
         return err(StatusCode::NOT_FOUND, "Key not found");
     };
 
@@ -593,7 +615,7 @@ async fn update_key(
         let Some(trimmed) = n.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return err(StatusCode::BAD_REQUEST, "Key name cannot be empty");
         };
-        if let Ok(others) = read_key_rows(&conn, None) {
+        if let Ok(others) = read_key_rows(&s.db, None).await {
             if others.iter().any(|k| {
                 k["id"].as_str() != Some(&id)
                     && k["name"]
@@ -632,14 +654,13 @@ async fn update_key(
             Ok(v) => v,
             Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
         };
-        let clash: Option<String> = conn
-            .query_row("SELECT id FROM apiKeys WHERE key = ?1", [&checked], |r| {
-                r.get(0)
-            })
-            .optional()
+        let clash: Option<(String,)> = sqlx::query_as("SELECT id FROM apiKeys WHERE key = $1")
+            .bind(&checked)
+            .fetch_optional(&s.db)
+            .await
             .ok()
             .flatten();
-        if clash.is_some_and(|cid| cid != id) {
+        if clash.is_some_and(|(cid,)| cid != id) {
             return err(StatusCode::BAD_REQUEST, "Key already exists");
         }
         key_val = checked;
@@ -677,20 +698,29 @@ async fn update_key(
         }
     }
 
-    if conn
-        .execute(
-            "UPDATE apiKeys SET name = ?1, key = ?2, isActive = ?3, expiresAt = ?4, accessRestricted = ?5, accessAllow = ?6 WHERE id = ?7",
-            params![name, key_val, is_active, expires_at, restricted, allow_json, id],
-        )
-        .is_err()
+    if sqlx::query(
+        "UPDATE apiKeys SET name = $1, key = $2, isActive = $3, expiresAt = $4, accessRestricted = $5, accessAllow = $6 WHERE id = $7",
+    )
+    .bind(&name)
+    .bind(&key_val)
+    .bind(if is_active { 1i64 } else { 0i64 })
+    .bind(&expires_at)
+    .bind(if restricted { 1i64 } else { 0i64 })
+    .bind(&allow_json)
+    .bind(&id)
+    .execute(&s.db)
+    .await
+    .is_err()
     {
         return err(StatusCode::BAD_REQUEST, "Key name or value already exists");
     }
 
-    let mut saved_quota = get_kv_json(&conn, "keyQuotas", &id).and_then(|v| clean_quota(&v));
+    let mut saved_quota = get_kv_json(&s.db, "keyQuotas", &id)
+        .await
+        .and_then(|v| clean_quota(&v));
     if let Some(q) = body.get("quota") {
         if q.is_null() {
-            let _ = set_kv_json(&conn, "keyQuotas", &id, None);
+            let _ = set_kv_json(&s.db, "keyQuotas", &id, None).await;
             saved_quota = None;
         } else if let Some(q_obj) = q.as_object() {
             let mut merged = saved_quota
@@ -701,14 +731,16 @@ async fn update_key(
                 merged.insert(k.clone(), v.clone());
             }
             saved_quota = clean_quota(&Value::Object(merged));
-            let _ = set_kv_json(&conn, "keyQuotas", &id, saved_quota.as_ref());
+            let _ = set_kv_json(&s.db, "keyQuotas", &id, saved_quota.as_ref()).await;
         }
     }
 
-    let mut saved_limits = get_kv_json(&conn, "keyLimits", &id).and_then(|v| clean_limits(&v));
+    let mut saved_limits = get_kv_json(&s.db, "keyLimits", &id)
+        .await
+        .and_then(|v| clean_limits(&v));
     if let Some(l) = body.get("limits") {
         if l.is_null() {
-            let _ = set_kv_json(&conn, "keyLimits", &id, None);
+            let _ = set_kv_json(&s.db, "keyLimits", &id, None).await;
             saved_limits = None;
         } else if let Some(l_obj) = l.as_object() {
             let mut merged = saved_limits
@@ -719,21 +751,21 @@ async fn update_key(
                 merged.insert(k.clone(), v.clone());
             }
             saved_limits = clean_limits(&Value::Object(merged));
-            let _ = set_kv_json(&conn, "keyLimits", &id, saved_limits.as_ref());
+            let _ = set_kv_json(&s.db, "keyLimits", &id, saved_limits.as_ref()).await;
         }
     }
 
-    let mut updated = read_key_rows(&conn, Some(&id))
+    let mut updated = read_key_rows(&s.db, Some(&id))
+        .await
         .ok()
         .and_then(|mut v| v.pop())
         .unwrap_or(existing);
-    let quota_used = saved_quota
-        .as_ref()
-        .and_then(|q| q["windowHours"].as_i64())
-        .map(|wh| key_usage_in_window(&conn, &key_val, wh * 3600))
-        .unwrap_or(0);
+    let quota_used = match saved_quota.as_ref().and_then(|q| q["windowHours"].as_i64()) {
+        Some(wh) => key_usage_in_window(&s.db, &key_val, wh * 3600).await,
+        None => 0,
+    };
     let tpm_used = if saved_limits.as_ref().and_then(|l| l["tpm"].as_i64()).is_some() {
-        key_usage_in_window(&conn, &key_val, 60)
+        key_usage_in_window(&s.db, &key_val, 60).await
     } else {
         0
     };
@@ -751,14 +783,15 @@ async fn update_key(
 }
 
 async fn delete_key(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let Ok(conn) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete key");
-    };
-    match conn.execute("DELETE FROM apiKeys WHERE id = ?1", [&id]) {
-        Ok(0) => err(StatusCode::NOT_FOUND, "Key not found"),
+    match sqlx::query("DELETE FROM apiKeys WHERE id = $1")
+        .bind(&id)
+        .execute(&s.db)
+        .await
+    {
+        Ok(res) if res.rows_affected() == 0 => err(StatusCode::NOT_FOUND, "Key not found"),
         Ok(_) => {
-            let _ = set_kv_json(&conn, "keyQuotas", &id, None);
-            let _ = set_kv_json(&conn, "keyLimits", &id, None);
+            let _ = set_kv_json(&s.db, "keyQuotas", &id, None).await;
+            let _ = set_kv_json(&s.db, "keyLimits", &id, None).await;
             Json(json!({ "message": "Key deleted successfully" })).into_response()
         }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete key"),
@@ -771,7 +804,7 @@ mod tests {
     use crate::api::routes::test_support::call;
     use axum::body::Body;
     use axum::http::{Method, Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[test]
     fn reports_live_limit_usage() {
@@ -785,17 +818,19 @@ mod tests {
         assert_eq!(limits_usage("limits-usage-test", 0)["inFlight"], 0);
     }
 
-    fn keys_app() -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let db = Arc::new(Mutex::new(db));
-        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), None);
+    async fn keys_app() -> (Router, PgPool) {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db.clone(),
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         (routes().with_state(state), db)
     }
 
     #[tokio::test]
     async fn keys_crud_quota_limits_and_bulk_patch() {
-        let (app, _) = keys_app();
+        let (app, _) = keys_app().await;
         let (st, created) = call(
             app.clone(),
             Request::builder()

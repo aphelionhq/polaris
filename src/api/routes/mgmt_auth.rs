@@ -45,24 +45,23 @@ fn err(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn read_settings_map(s: &AppState) -> Map<String, Value> {
-    let Ok(db) = s.db.lock() else {
-        return Map::new();
-    };
+async fn read_settings_map(s: &AppState) -> Map<String, Value> {
     // Upstream getSettings() reads the settings table (production DBs keep authMode,
     // SSO config and the bcrypt password there); legacy kv values layer on top.
-    let mut map = crate::db::settings_get(&db)
+    let mut map = crate::db::settings_get(&s.db)
+        .await
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if let Some(legacy) = crate::db::kv_get(&db, "settings", "data")
+    if let Some(legacy) = crate::db::kv_get(&s.db, "settings", "data")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
     {
         map.extend(legacy);
     }
-    if let Ok(Some(pw)) = crate::db::kv_get(&db, "settings", "password") {
+    if let Ok(Some(pw)) = crate::db::kv_get(&s.db, "settings", "password").await {
         if !pw.is_empty() {
             map.insert("password".into(), Value::String(pw));
         }
@@ -222,11 +221,9 @@ fn verify_totp(secret: &str, code: &str) -> bool {
     false
 }
 
-fn get_totp_config(s: &AppState) -> Value {
-    let Ok(db) = s.db.lock() else {
-        return json!({});
-    };
-    crate::db::kv_get(&db, "totp", "config")
+async fn get_totp_config(s: &AppState) -> Value {
+    crate::db::kv_get(&s.db, "totp", "config")
+        .await
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -241,10 +238,8 @@ fn get_totp_config(s: &AppState) -> Value {
         })
 }
 
-fn save_totp_config(s: &AppState, cfg: &Value) {
-    if let Ok(db) = s.db.lock() {
-        let _ = crate::db::kv_set(&db, "totp", "config", &cfg.to_string());
-    }
+async fn save_totp_config(s: &AppState, cfg: &Value) {
+    let _ = crate::db::kv_set(&s.db, "totp", "config", &cfg.to_string()).await;
 }
 
 fn hash_backup_code(code: &str) -> String {
@@ -256,8 +251,8 @@ fn hash_backup_code(code: &str) -> String {
     sha256_hex(clean.as_bytes())
 }
 
-fn consume_backup_code(s: &AppState, code: &str) -> bool {
-    let mut cfg = get_totp_config(s);
+async fn consume_backup_code(s: &AppState, code: &str) -> bool {
+    let mut cfg = get_totp_config(s).await;
     let target = hash_backup_code(code);
     let Some(arr) = cfg["backupHashes"].as_array().cloned() else {
         return false;
@@ -266,7 +261,7 @@ fn consume_backup_code(s: &AppState, code: &str) -> bool {
         let mut next = arr;
         next.remove(pos);
         cfg["backupHashes"] = Value::Array(next);
-        save_totp_config(s, &cfg);
+        save_totp_config(s, &cfg).await;
         return true;
     }
     false
@@ -432,11 +427,7 @@ async fn login(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<V
     let Some(password) = body["password"].as_str() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let ok = s
-        .db
-        .lock()
-        .ok()
-        .is_some_and(|db| dashboard::verify_password(&db, password));
+    let ok = dashboard::verify_password(&s.db, password).await;
     if !ok {
         let left = limiter::fail(&ip);
         if let Some(retry) = limiter::check(&ip) {
@@ -449,7 +440,7 @@ async fn login(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<V
             .into_response();
     }
 
-    let totp_cfg = get_totp_config(&s);
+    let totp_cfg = get_totp_config(&s).await;
     if totp_cfg["enabled"] == true
         && totp_cfg["secret"]
             .as_str()
@@ -457,7 +448,7 @@ async fn login(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<V
     {
         let code = body["totpCode"].as_str().unwrap_or("").trim();
         let totp_ok = if code.contains('-') {
-            consume_backup_code(&s, code)
+            consume_backup_code(&s, code).await
         } else if !code.is_empty() {
             verify_totp(totp_cfg["secret"].as_str().unwrap_or(""), code)
         } else {
@@ -509,9 +500,9 @@ async fn logout() -> Response {
 }
 
 async fn status(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     let session = decode_valid_session(&headers, s.jwt_secret.as_deref());
-    let totp_cfg = get_totp_config(&s);
+    let totp_cfg = get_totp_config(&s).await;
     let totp_enabled = totp_cfg["enabled"] == true
         && totp_cfg["secret"]
             .as_str()
@@ -601,21 +592,20 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 async fn reset_password(State(s): State<AppState>) -> Response {
-    let Ok(db) = s.db.lock() else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock failed");
-    };
-    let _ = db.execute("DELETE FROM kv WHERE scope = 'settings' AND key = 'password'", []);
-    if let Ok(Some(raw)) = crate::db::kv_get(&db, "settings", "data") {
+    let _ = sqlx::query("DELETE FROM kv WHERE scope = 'settings' AND key = 'password'")
+        .execute(&s.db)
+        .await;
+    if let Ok(Some(raw)) = crate::db::kv_get(&s.db, "settings", "data").await {
         if let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(&raw) {
             map.insert("password".into(), Value::Null);
-            let _ = crate::db::kv_set(&db, "settings", "data", &Value::Object(map).to_string());
+            let _ = crate::db::kv_set(&s.db, "settings", "data", &Value::Object(map).to_string()).await;
         }
     }
     Json(json!({ "success": true })).into_response()
 }
 
 async fn totp_get(State(s): State<AppState>) -> Response {
-    let cfg = get_totp_config(&s);
+    let cfg = get_totp_config(&s).await;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -631,7 +621,7 @@ async fn totp_get(State(s): State<AppState>) -> Response {
 async fn totp_post(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
     let action = body["action"].as_str().unwrap_or("");
     let code = body["code"].as_str().unwrap_or("");
-    let mut cfg = get_totp_config(&s);
+    let mut cfg = get_totp_config(&s).await;
 
     match action {
         "setup" => {
@@ -652,7 +642,7 @@ async fn totp_post(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             }
             cfg["pendingSecret"] = json!(secret);
             cfg["pendingBackupHashes"] = json!(backup_hashes);
-            save_totp_config(&s, &cfg);
+            save_totp_config(&s, &cfg).await;
             let otpauth = format!(
                 "otpauth://totp/9Router%20Pro:9Router%20Pro?secret={secret}&issuer=9Router%20Pro&algorithm=SHA1&digits=6&period=30"
             );
@@ -673,13 +663,13 @@ async fn totp_post(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             cfg["backupHashes"] = cfg["pendingBackupHashes"].clone();
             cfg["pendingSecret"] = json!("");
             cfg["pendingBackupHashes"] = json!([]);
-            save_totp_config(&s, &cfg);
+            save_totp_config(&s, &cfg).await;
             Json(json!({ "enabled": true })).into_response()
         }
         "disable" => {
             let secret = cfg["secret"].as_str().unwrap_or("");
             let ok = if code.contains('-') {
-                consume_backup_code(&s, code)
+                consume_backup_code(&s, code).await
             } else {
                 !secret.is_empty() && verify_totp(secret, code)
             };
@@ -698,7 +688,8 @@ async fn totp_post(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
                     "pendingSecret": "",
                     "pendingBackupHashes": []
                 }),
-            );
+            )
+            .await;
             Json(json!({ "enabled": false })).into_response()
         }
         _ => err(StatusCode::BAD_REQUEST, "Unknown action"),
@@ -710,7 +701,7 @@ async fn oidc_test(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     let issuer_url = body["issuerUrl"]
         .as_str()
         .or_else(|| settings.get("oidcIssuerUrl").and_then(Value::as_str))
@@ -751,7 +742,7 @@ async fn oidc_test(
         "{}/.well-known/openid-configuration",
         issuer_url.trim_end_matches('/')
     );
-    let Ok(resp) = s.executor.0.get(&disc_url).send().await else {
+    let Ok(resp) = s.executor.client.get(&disc_url).send().await else {
         return err(StatusCode::BAD_GATEWAY, "Failed to fetch OIDC discovery");
     };
     let Ok(bytes) = resp.bytes().await else {
@@ -762,9 +753,7 @@ async fn oidc_test(
     };
 
     let fp = sha256_hex(format!("{issuer_url}|{client_id}|{client_secret}").as_bytes());
-    if let Ok(db) = s.db.lock() {
-        let _ = crate::db::kv_set(&db, "ssoTestGate", "oidc", &fp);
-    }
+    let _ = crate::db::kv_set(&s.db, "ssoTestGate", "oidc", &fp).await;
 
     let redirect_uri = format!("{}/api/auth/oidc/callback", request_origin(&headers));
     Json(json!({
@@ -784,7 +773,7 @@ async fn oidc_test(
 }
 
 async fn oidc_start(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     if !is_oidc_configured(&settings) {
         return Redirect::to("/login?error=oidc_not_configured").into_response();
     }
@@ -796,7 +785,7 @@ async fn oidc_start(State(s): State<AppState>, headers: HeaderMap) -> Response {
         .unwrap_or("openid profile email")
         .trim();
     let disc_url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
-    let Ok(resp) = s.executor.0.get(&disc_url).send().await else {
+    let Ok(resp) = s.executor.client.get(&disc_url).send().await else {
         return Redirect::to("/login?error=oidc_discovery_failed").into_response();
     };
     let Ok(bytes) = resp.bytes().await else {
@@ -858,7 +847,7 @@ async fn oidc_callback(
     if stored_state.as_deref() != Some(state.as_str()) || verifier.is_none() {
         return Redirect::to("/login?error=oidc_invalid_state").into_response();
     }
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     if !is_oidc_configured(&settings) {
         return Redirect::to("/login?error=oidc_not_configured").into_response();
     }
@@ -870,7 +859,7 @@ async fn oidc_callback(
         .unwrap_or("")
         .trim();
     let disc_url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
-    let Ok(disc_resp) = s.executor.0.get(&disc_url).send().await else {
+    let Ok(disc_resp) = s.executor.client.get(&disc_url).send().await else {
         return Redirect::to("/login?error=oidc_discovery_failed").into_response();
     };
     let Ok(disc_bytes) = disc_resp.bytes().await else {
@@ -895,7 +884,7 @@ async fn oidc_callback(
     }
     let Ok(tok_resp) = s
         .executor
-        .0
+        .client
         .post(token_ep)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(form)
@@ -944,7 +933,7 @@ async fn saml_test(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     let entry_point = body["samlEntryPoint"]
         .as_str()
         .or_else(|| settings.get("samlEntryPoint").and_then(Value::as_str))
@@ -994,9 +983,7 @@ async fn saml_test(
     }
 
     let fp = sha256_hex(format!("{entry_point}|{issuer}|{cert}").as_bytes());
-    if let Ok(db) = s.db.lock() {
-        let _ = crate::db::kv_set(&db, "ssoTestGate", "saml", &fp);
-    }
+    let _ = crate::db::kv_set(&s.db, "ssoTestGate", "saml", &fp).await;
     let origin = request_origin(&headers);
     Json(json!({
         "ok": true,
@@ -1011,7 +998,7 @@ async fn saml_test(
 }
 
 async fn saml_metadata(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     let origin = request_origin(&headers);
     let issuer = settings
         .get("samlIssuer")
@@ -1043,7 +1030,7 @@ async fn saml_metadata(State(s): State<AppState>, headers: HeaderMap) -> Respons
 }
 
 async fn saml_start(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     if !is_saml_configured(&settings) {
         return Redirect::to("/login?error=saml_not_configured").into_response();
     }
@@ -1083,7 +1070,7 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 async fn saml_acs(State(s): State<AppState>, body: Bytes) -> Response {
-    let settings = read_settings_map(&s);
+    let settings = read_settings_map(&s).await;
     if !is_saml_configured(&settings) {
         return Redirect::to("/login?error=saml_not_configured").into_response();
     }
@@ -1131,14 +1118,16 @@ mod tests {
     use crate::api::routes::test_support::call;
     use axum::body::Body;
     use axum::http::{Method, Request};
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use sqlx::PgPool;
+    use std::sync::Arc;
 
-    fn auth_app() -> (Router, Arc<Mutex<Connection>>) {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let db = Arc::new(Mutex::new(db));
-        let state = AppState::new(Arc::clone(&db), Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())), Some(b"test-secret".to_vec()));
+    async fn auth_app() -> (Router, PgPool) {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db.clone(),
+            Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
+            Some(b"test-secret".to_vec()),
+        );
         (
             Router::new()
                 .merge(routes())
@@ -1150,11 +1139,10 @@ mod tests {
 
     #[tokio::test]
     async fn status_totp_reset_and_saml_routes_work() {
-        let (app, db) = auth_app();
-        {
-            let conn = db.lock().unwrap();
-            crate::db::kv_set(&conn, "settings", "password", "pass123").unwrap();
-        }
+        let (app, db) = auth_app().await;
+        crate::db::kv_set(&db, "settings", "password", "pass123")
+            .await
+            .unwrap();
 
         let (st, res) = call(
             app.clone(),

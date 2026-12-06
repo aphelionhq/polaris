@@ -1,179 +1,341 @@
-// Port of src/lib/db: schema, versioned migrations, repos (subset for step 1).
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::path::{Path, PathBuf};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use serde_json::Value;
+use sqlx::{
+    PgPool, Postgres, Row, Transaction,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Upstream `schema.js` SCHEMA_VERSION, stored as `_meta.backupSchemaVersion`.
 pub const SCHEMA_VERSION: i64 = 6;
 /// Upstream `migrations/index.js` latestVersion(), stored as `_meta.schemaVersion`.
 pub const MIGRATION_VERSION: i64 = 1;
 
-const PRAGMAS: &str = "
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-PRAGMA cache_size = -1024;
-";
-
-/// Data file: `DATA_DIR` env, else `~/.9router`. Path = <dir>/db/data.sqlite.
-pub fn data_file() -> Result<PathBuf> {
-    let dir = match std::env::var("DATA_DIR") {
-        Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
-        _ => PathBuf::from(std::env::var_os("HOME").context("HOME not set")?).join(".9router"),
-    };
-    let db_dir = dir.join("db");
-    std::fs::create_dir_all(&db_dir).context("create db dir")?;
-    Ok(db_dir.join("data.sqlite"))
+pub fn database_url() -> Result<String> {
+    for key in ["POLARIS_DATABASE_URL", "DATABASE_URL"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+    }
+    bail!("DATABASE_URL (or POLARIS_DATABASE_URL) must be set for PostgreSQL storage");
 }
 
-/// Open DB and run migrations. Existing data with an unknown schema version is refused.
-pub fn open(path: &Path) -> Result<Connection> {
-    guard_schema(path)?;
-    let conn = Connection::open(path).context("open sqlite")?;
-    conn.execute_batch(PRAGMAS)?;
-    migrate(&conn)?;
-    Ok(conn)
+fn db_pool_size() -> u32 {
+    std::env::var("POLARIS_DB_POOL")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(2, 50))
+        .unwrap_or(10)
 }
 
-/// Open an existing database for dashboard reads without migrations or writes.
-pub fn open_readonly(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
-    ).context("open sqlite read-only")?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -1024;")?;
-    Ok(conn)
+/// Open PostgreSQL connection pool and run schema migrations.
+pub async fn open(url: &str) -> Result<PgPool> {
+    let opts = PgConnectOptions::from_str(url).context("invalid PostgreSQL DATABASE_URL")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(db_pool_size())
+        .acquire_timeout(Duration::from_secs(10))
+        .idle_timeout(Duration::from_secs(300))
+        .connect_with(opts)
+        .await
+        .context("connect postgres")?;
+    guard_schema(&pool).await?;
+    migrate(&pool).await?;
+    Ok(pool)
 }
 
-/// Refuses to migrate a non-empty database whose schema version is not `SCHEMA_VERSION`
-/// (for example a legacy Node DB). Inspection is read-only, so the file is never modified.
-fn guard_schema(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let ro = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open {} read-only", path.display()))?;
-    let count = |sql: &str| -> Result<i64> { Ok(ro.query_row(sql, [], |r| r.get(0))?) };
-    if count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")? == 0 {
-        return Ok(());
-    }
-    let has_meta = count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_meta'")? > 0;
-    let meta = |k: &str| -> Result<i64> {
-        Ok(ro.query_row("SELECT value FROM _meta WHERE key=?1", [k], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0))
-    };
-    let (mig, back) = if has_meta { (meta("schemaVersion")?, meta("backupSchemaVersion")?) } else { (0, 0) };
-    // Upstream 9router-pro DBs (and ours): known migration chain, schema not newer than ours.
-    // Builds before this fix stamped schemaVersion=6 with no backupSchemaVersion; accept those too.
-    if (1..=MIGRATION_VERSION).contains(&mig) && back <= SCHEMA_VERSION || (mig == SCHEMA_VERSION && back == 0) {
-        return Ok(());
-    }
-    bail!(
-        "refusing to migrate {}: schemaVersion {mig} / backupSchemaVersion {back} is not supported \
-         (expected <= {MIGRATION_VERSION} / {SCHEMA_VERSION}). The file was not modified. \
-         Back it up, or point DATA_DIR at an empty directory.",
-        path.display()
+/// Refuse to migrate an existing PostgreSQL database whose schema version is unknown or unsupported.
+pub async fn guard_schema(pool: &PgPool) -> Result<()> {
+    let existing_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
     )
-}
+    .fetch_one(pool)
+    .await?;
 
-pub fn migrate(conn: &Connection) -> Result<()> {
-    let schema: serde_json::Value = serde_json::from_str(include_str!("providers/schema.json"))?;
-    let tables = schema.as_object().context("invalid schema snapshot")?;
-    conn.execute_batch("SAVEPOINT schema_sync")?;
-    let result = (|| -> Result<()> {
-        for (name, def) in tables {
-            let columns = def["columns"]
-                .as_object()
-                .context("invalid schema columns")?;
-            let mut definitions: Vec<String> = columns
-                .iter()
-                .map(|(name, value)| format!("\"{name}\" {}", value.as_str().unwrap()))
-                .collect();
-            if let Some(pk) = def["primaryKey"].as_str() {
-                definitions.push(pk.to_owned());
-            }
-            conn.execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS \"{name}\" ({})",
-                definitions.join(", ")
-            ))?;
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{name}\")"))?;
-            let existing: Vec<String> = stmt
-                .query_map([], |row| row.get(1))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (column, definition) in columns {
-                if !existing.contains(column) {
-                    let definition = definition
-                        .as_str()
-                        .context("invalid column definition")?
-                        .replace("PRIMARY KEY AUTOINCREMENT", "")
-                        .replace("PRIMARY KEY", "")
-                        .replace("UNIQUE", "");
-                    conn.execute_batch(&format!(
-                        "ALTER TABLE \"{name}\" ADD COLUMN \"{column}\" {definition}"
-                    ))?;
-                }
-            }
-            if let Some(indexes) = def["indexes"].as_array() {
-                for index in indexes {
-                    conn.execute_batch(index.as_str().context("invalid index")?)?;
-                }
-            }
-        }
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_id ON settings(id)",
-        )?;
-        // Same two stamps as upstream migrate.js: migration chain + backup schema version.
-        for (key, value) in [("schemaVersion", MIGRATION_VERSION), ("backupSchemaVersion", SCHEMA_VERSION)] {
-            conn.execute(
-                "INSERT INTO _meta(key, value) VALUES(?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value.to_string()],
-            )?;
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => conn.execute_batch("RELEASE schema_sync")?,
-        Err(err) => {
-            conn.execute_batch("ROLLBACK TO schema_sync; RELEASE schema_sync")?;
-            return Err(err);
+    if existing_tables > 0 {
+        let has_meta: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = current_schema() AND table_name = '_meta'
+            )",
+        )
+        .fetch_one(pool)
+        .await?;
+        let meta = async |k: &str| -> Result<i64> {
+            let v: Option<String> = sqlx::query_scalar("SELECT value FROM _meta WHERE key = $1")
+                .bind(k)
+                .fetch_optional(pool)
+                .await?;
+            Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
+        };
+        let (mig, back) = if has_meta {
+            (meta("schemaVersion").await?, meta("backupSchemaVersion").await?)
+        } else {
+            (0, 0)
+        };
+        let supported = (1..=MIGRATION_VERSION).contains(&mig) && back <= SCHEMA_VERSION
+            || (mig == SCHEMA_VERSION && back == 0);
+        if !supported {
+            bail!(
+                "refusing to migrate PostgreSQL database: schemaVersion {mig} / backupSchemaVersion {back} is not supported (expected <= {MIGRATION_VERSION} / {SCHEMA_VERSION})"
+            );
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
-pub fn schema_version(conn: &Connection) -> Result<i64> {
-    let v: Option<String> = conn
-        .query_row(
-            "SELECT value FROM _meta WHERE key = 'schemaVersion'",
-            [],
-            |r| r.get(0),
+pub fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+// ---- Timestamp & Calendar Helpers (replacing SQLite strftime/julianday) ----
+
+pub fn now_iso() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+pub fn iso_offset_secs(delta_secs: i64) -> String {
+    (Utc::now() + ChronoDuration::seconds(delta_secs))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+pub fn iso_offset_days(delta_days: i64) -> String {
+    iso_offset_secs(delta_days.saturating_mul(86_400))
+}
+
+pub fn local_date_offset_days(delta_days: i64) -> String {
+    (Local::now().date_naive() + ChronoDuration::days(delta_days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+pub fn local_day_start_utc_iso() -> String {
+    let today = Local::now().date_naive();
+    let naive = today.and_hms_opt(0, 0, 0).expect("valid midnight");
+    let local_dt = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+        .unwrap_or_else(Local::now);
+    local_dt
+        .with_timezone(&Utc)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+pub fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return Some(ndt.and_utc());
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+    }
+    None
+}
+
+pub fn local_date_of(ts: Option<&str>) -> String {
+    match ts.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if let Some(dt) = parse_timestamp(raw) {
+                dt.with_timezone(&Local).format("%Y-%m-%d").to_string()
+            } else if raw.len() >= 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
+                raw[..10].to_string()
+            } else {
+                local_date_offset_days(0)
+            }
+        }
+        None => local_date_offset_days(0),
+    }
+}
+
+pub fn seconds_until(ts: &str) -> Option<f64> {
+    parse_timestamp(ts).map(|dt| (dt - Utc::now()).num_milliseconds() as f64 / 1000.0)
+}
+
+pub fn is_future(ts: &str) -> bool {
+    seconds_until(ts).is_some_and(|s| s > 0.0)
+}
+
+pub fn is_after(a: &str, b: &str) -> bool {
+    match (parse_timestamp(a), parse_timestamp(b)) {
+        (Some(ta), Some(tb)) => ta > tb,
+        _ => false,
+    }
+}
+
+pub fn unix_millis_of(ts: &str) -> Option<f64> {
+    parse_timestamp(ts).map(|dt| dt.timestamp_millis() as f64)
+}
+
+// ---- Schema & Migration ----
+
+fn map_column_type(raw: &str) -> String {
+    let upper = raw.trim();
+    if upper.contains("INTEGER PRIMARY KEY AUTOINCREMENT") {
+        return "BIGSERIAL PRIMARY KEY".to_string();
+    }
+    let mut out = upper.to_string();
+    if out.starts_with("INTEGER") {
+        out = format!("BIGINT{}", &out["INTEGER".len()..]);
+    } else if out.starts_with("REAL") {
+        out = format!("DOUBLE PRECISION{}", &out["REAL".len()..]);
+    }
+    out
+}
+
+pub async fn migrate(pool: &PgPool) -> Result<()> {
+    let schema: Value = serde_json::from_str(include_str!("providers/schema.json"))?;
+    let tables = schema.as_object().context("invalid schema snapshot")?;
+    let mut tx = pool.begin().await?;
+
+    for (name, def) in tables {
+        let table_lower = name.to_ascii_lowercase();
+        let columns = def["columns"]
+            .as_object()
+            .context("invalid schema columns")?;
+        let mut definitions: Vec<String> = columns
+            .iter()
+            .map(|(col, value)| {
+                let col_lower = col.to_ascii_lowercase();
+                let mapped = map_column_type(value.as_str().unwrap_or("TEXT"));
+                format!("{col_lower} {mapped}")
+            })
+            .collect();
+        if let Some(pk) = def["primaryKey"].as_str() {
+            definitions.push(pk.to_ascii_lowercase());
+        }
+        let ddl = format!(
+            "CREATE TABLE IF NOT EXISTS {table_lower} ({})",
+            definitions.join(", ")
+        );
+        sqlx::query(&ddl).execute(&mut *tx).await?;
+
+        let existing_cols: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1",
         )
-        .optional()?;
+        .bind(&table_lower)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for (col, value) in columns {
+            let col_lower = col.to_ascii_lowercase();
+            if !existing_cols.iter().any(|c| c == &col_lower) {
+                let raw_def = value.as_str().context("invalid column definition")?;
+                let alter_def = map_column_type(raw_def)
+                    .replace("PRIMARY KEY", "")
+                    .replace("UNIQUE", "")
+                    .trim()
+                    .to_string();
+                let alter = format!(
+                    "ALTER TABLE {table_lower} ADD COLUMN IF NOT EXISTS {col_lower} {alter_def}"
+                );
+                sqlx::query(&alter).execute(&mut *tx).await?;
+            }
+        }
+
+        if let Some(indexes) = def["indexes"].as_array() {
+            for index in indexes {
+                let idx_sql = index.as_str().context("invalid index")?;
+                sqlx::query(idx_sql).execute(&mut *tx).await?;
+            }
+        }
+    }
+
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_settings_id ON settings(id)")
+        .execute(&mut *tx)
+        .await?;
+
+    for (key, value) in [
+        ("schemaVersion", MIGRATION_VERSION.to_string()),
+        ("backupSchemaVersion", SCHEMA_VERSION.to_string()),
+        ("engine", "postgresql".to_string()),
+    ] {
+        sqlx::query(
+            "INSERT INTO _meta(key, value) VALUES($1, $2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn schema_version(pool: &PgPool) -> Result<i64> {
+    let v: Option<String> = sqlx::query_scalar("SELECT value FROM _meta WHERE key = 'schemaVersion'")
+        .fetch_optional(pool)
+        .await?;
     Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
 }
 
 // ---- kv repo ----
 
-pub fn kv_set(conn: &Connection, scope: &str, key: &str, value: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO kv(scope, key, value) VALUES(?1, ?2, ?3)
+pub async fn kv_set(pool: &PgPool, scope: &str, key: &str, value: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO kv(scope, key, value) VALUES($1, $2, $3)
          ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
-        params![scope, key, value],
-    )?;
+    )
+    .bind(scope)
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-pub fn kv_get(conn: &Connection, scope: &str, key: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT value FROM kv WHERE scope = ?1 AND key = ?2",
-            params![scope, key],
-            |r| r.get(0),
-        )
-        .optional()?)
+pub async fn kv_set_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &str,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO kv(scope, key, value) VALUES($1, $2, $3)
+         ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(scope)
+    .bind(key)
+    .bind(value)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn kv_get(pool: &PgPool, scope: &str, key: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT value FROM kv WHERE scope = $1 AND key = $2")
+            .bind(scope)
+            .bind(key)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 // ---- usage repo ----
@@ -198,43 +360,137 @@ pub struct UsageRow {
 /// Port of upstream `saveRequestUsage`: price the row, insert it, fold it into the
 /// `usageDaily` rollup for its local date and bump `totalRequestsLifetime`, all in
 /// one transaction. Returns `false` when a row with the same `requestId` already exists.
-pub fn usage_record(conn: &Connection, r: &UsageRow, tokens: &crate::services::pricing::TokenCounts, cost_override: Option<f64>) -> Result<bool> {
-    let cost = cost_override.unwrap_or_else(|| crate::services::pricing::cost_for(conn, &r.provider, &r.model, tokens));
-    let tx = conn.unchecked_transaction()?;
+pub async fn usage_record(
+    pool: &PgPool,
+    r: &UsageRow,
+    tokens: &crate::services::pricing::TokenCounts,
+    cost_override: Option<f64>,
+) -> Result<bool> {
+    let cost = match cost_override {
+        Some(c) => c,
+        None => crate::services::pricing::cost_for(pool, &r.provider, &r.model, tokens).await,
+    };
+    let mut tx = pool.begin().await?;
     if !r.request_id.is_empty() {
-        let dup: Option<i64> = tx.query_row("SELECT id FROM usageHistory WHERE requestId = ?1 ORDER BY id DESC LIMIT 1", [&r.request_id], |x| x.get(0)).optional()?;
-        if dup.is_some() { return Ok(false); }
+        let dup: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM usageHistory WHERE requestId = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&r.request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if dup.is_some() {
+            return Ok(false);
+        }
     }
-    let mut meta_obj = if r.meta.is_object() { r.meta.clone() } else { serde_json::json!({}) };
+    let ts = if r.timestamp.is_empty() {
+        now_iso()
+    } else {
+        r.timestamp.clone()
+    };
+    let mut meta_obj = if r.meta.is_object() {
+        r.meta.clone()
+    } else {
+        serde_json::json!({})
+    };
     meta_obj["latencyMs"] = serde_json::json!(r.latency_ms);
     let meta = meta_obj.to_string();
-    let tokens_json = serde_json::json!({ "prompt_tokens": tokens.prompt_tokens, "completion_tokens": tokens.completion_tokens, "cached_tokens": tokens.cached_tokens, "cache_creation_input_tokens": tokens.cache_creation_tokens, "cache_creation_1h_input_tokens": tokens.cache_creation_1h_tokens, "reasoning_tokens": tokens.reasoning_tokens, "reasoning_included_in_output": tokens.reasoning_included_in_output }).to_string();
-    tx.execute(
+    let tokens_json = serde_json::json!({
+        "prompt_tokens": tokens.prompt_tokens,
+        "completion_tokens": tokens.completion_tokens,
+        "cached_tokens": tokens.cached_tokens,
+        "cache_creation_input_tokens": tokens.cache_creation_tokens,
+        "cache_creation_1h_input_tokens": tokens.cache_creation_1h_tokens,
+        "reasoning_tokens": tokens.reasoning_tokens,
+        "reasoning_included_in_output": tokens.reasoning_included_in_output
+    })
+    .to_string();
+
+    sqlx::query(
         "INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, requestId)
-         VALUES(COALESCE(?1, strftime('%Y-%m-%dT%H:%M:%fZ','now')), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            if r.timestamp.is_empty() { None } else { Some(r.timestamp.as_str()) }, r.provider, r.model, r.connection_id, r.api_key, r.endpoint,
-            tokens.prompt_tokens, tokens.completion_tokens, cost, r.status.to_string(), tokens_json, meta, r.request_id
-        ],
-    )?;
-    let date_key: String = tx.query_row("SELECT date(COALESCE(?1, 'now'), 'localtime')", params![if r.timestamp.is_empty() { None } else { Some(r.timestamp.as_str()) }], |x| x.get(0))?;
-    let existing: Option<String> = tx.query_row("SELECT data FROM usageDaily WHERE dateKey = ?1", [&date_key], |x| x.get(0)).optional()?;
-    let mut day: serde_json::Value = existing.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({"requests":0,"promptTokens":0,"completionTokens":0,"cost":0,"byProvider":{},"byModel":{},"byAccount":{},"byApiKey":{},"byEndpoint":{}}));
+         VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    )
+    .bind(&ts)
+    .bind(&r.provider)
+    .bind(&r.model)
+    .bind(&r.connection_id)
+    .bind(&r.api_key)
+    .bind(&r.endpoint)
+    .bind(tokens.prompt_tokens)
+    .bind(tokens.completion_tokens)
+    .bind(cost)
+    .bind(r.status.to_string())
+    .bind(tokens_json)
+    .bind(meta)
+    .bind(&r.request_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let date_key = local_date_of(if r.timestamp.is_empty() {
+        None
+    } else {
+        Some(r.timestamp.as_str())
+    });
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT data FROM usageDaily WHERE dateKey = $1 FOR UPDATE")
+            .bind(&date_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut day: serde_json::Value = existing
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "requests": 0, "promptTokens": 0, "completionTokens": 0, "cost": 0,
+                "byProvider": {}, "byModel": {}, "byAccount": {}, "byApiKey": {}, "byEndpoint": {}
+            })
+        });
     fold_into_day(&mut day, r, tokens, cost);
-    tx.execute("INSERT INTO usageDaily(dateKey, data) VALUES(?1, ?2) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data", params![date_key, day.to_string()])?;
-    let lifetime: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'", [], |x| x.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0);
-    tx.execute("INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [(lifetime + 1).to_string()])?;
-    tx.commit()?;
+    sqlx::query(
+        "INSERT INTO usageDaily(dateKey, data) VALUES($1, $2)
+         ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data",
+    )
+    .bind(&date_key)
+    .bind(day.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    let lifetime: i64 = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM _meta WHERE key = 'totalRequestsLifetime' FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(0);
+    sqlx::query(
+        "INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', $1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind((lifetime + 1).to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
     Ok(true)
 }
 
 /// Upstream `aggregateEntryToDay` + `addToCounter`: totals plus per-provider, model,
 /// account, api-key and endpoint buckets. Keys match upstream composite forms.
-fn fold_into_day(day: &mut serde_json::Value, r: &UsageRow, t: &crate::services::pricing::TokenCounts, cost: f64) {
+fn fold_into_day(
+    day: &mut serde_json::Value,
+    r: &UsageRow,
+    t: &crate::services::pricing::TokenCounts,
+    cost: f64,
+) {
     use serde_json::{Map, Value, json};
-    // Adds one usage row into a counter bucket (upstream `addToCounter`).
-    fn bump(bucket: &mut Map<String, Value>, key: &str, t: &crate::services::pricing::TokenCounts, cost: f64, meta: Option<Map<String, Value>>) {
-        let e = bucket.entry(key.to_string()).or_insert_with(|| json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0}));
+    fn bump(
+        bucket: &mut Map<String, Value>,
+        key: &str,
+        t: &crate::services::pricing::TokenCounts,
+        cost: f64,
+        meta: Option<Map<String, Value>>,
+    ) {
+        let e = bucket.entry(key.to_string()).or_insert_with(|| {
+            json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0})
+        });
         let obj = e.as_object_mut().expect("bucket is an object");
         let f = |o: &Map<String, Value>, k: &str| o.get(k).and_then(Value::as_f64).unwrap_or(0.0);
         let req = f(obj, "requests") + 1.0;
@@ -266,7 +522,11 @@ fn fold_into_day(day: &mut serde_json::Value, r: &UsageRow, t: &crate::services:
     day["completionTokens"] = json!(ct);
     day["cachedTokens"] = json!(cached);
     day["cost"] = json!(total_cost);
-    let provider = if r.provider.is_empty() { None } else { Some(r.provider.clone()) };
+    let provider = if r.provider.is_empty() {
+        None
+    } else {
+        Some(r.provider.clone())
+    };
     let prov_str = provider.clone().unwrap_or_else(|| "unknown".into());
     let raw_meta = |extra: Map<String, Value>| {
         let mut m = Map::new();
@@ -275,13 +535,22 @@ fn fold_into_day(day: &mut serde_json::Value, r: &UsageRow, t: &crate::services:
         m.extend(extra);
         m
     };
-    if let Some(p) = &provider {
-        if let Some(b) = day["byProvider"].as_object_mut() { bump(b, p, t, cost, None); }
+    if let Some(p) = &provider
+        && let Some(b) = day["byProvider"].as_object_mut()
+    {
+        bump(b, p, t, cost, None);
     }
-    let model_key = match &provider { Some(p) => format!("{}|{}", r.model, p), None => r.model.clone() };
-    if let Some(b) = day["byModel"].as_object_mut() { bump(b, &model_key, t, cost, Some(raw_meta(Map::new()))); }
-    if let Some(c) = &r.connection_id {
-        if let Some(b) = day["byAccount"].as_object_mut() { bump(b, c, t, cost, Some(raw_meta(Map::new()))); }
+    let model_key = match &provider {
+        Some(p) => format!("{}|{}", r.model, p),
+        None => r.model.clone(),
+    };
+    if let Some(b) = day["byModel"].as_object_mut() {
+        bump(b, &model_key, t, cost, Some(raw_meta(Map::new())));
+    }
+    if let Some(c) = &r.connection_id
+        && let Some(b) = day["byAccount"].as_object_mut()
+    {
+        bump(b, c, t, cost, Some(raw_meta(Map::new())));
     }
     let key_raw = r.api_key.as_deref().filter(|k| !k.is_empty());
     let ak_key = match key_raw {
@@ -290,56 +559,85 @@ fn fold_into_day(day: &mut serde_json::Value, r: &UsageRow, t: &crate::services:
     };
     let mut ak_extra = Map::new();
     ak_extra.insert("apiKeyMasked".into(), json!(key_raw.map(mask_key)));
-    if let Some(b) = day["byApiKey"].as_object_mut() { bump(b, &ak_key, t, cost, Some(raw_meta(ak_extra))); }
-    let endpoint = r.endpoint.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| "Unknown".into());
+    if let Some(b) = day["byApiKey"].as_object_mut() {
+        bump(b, &ak_key, t, cost, Some(raw_meta(ak_extra)));
+    }
+    let endpoint = r
+        .endpoint
+        .clone()
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "Unknown".into());
     let ep_key = format!("{}|{}|{}", endpoint, r.model, prov_str);
     let mut ep_extra = Map::new();
     ep_extra.insert("endpoint".into(), json!(endpoint));
-    if let Some(b) = day["byEndpoint"].as_object_mut() { bump(b, &ep_key, t, cost, Some(raw_meta(ep_extra))); }
+    if let Some(b) = day["byEndpoint"].as_object_mut() {
+        bump(b, &ep_key, t, cost, Some(raw_meta(ep_extra)));
+    }
 }
 
 /// Upstream `maskApiKey`: first 8 + `***` + last 4, short keys keep one char.
 pub fn mask_key(key: &str) -> String {
     let t = key.trim();
     let c: Vec<char> = t.chars().collect();
-    if c.len() <= 12 { return format!("{}***", c.first().map(|x| x.to_string()).unwrap_or_default()); }
-    format!("{}***{}", c[..8].iter().collect::<String>(), c[c.len() - 4..].iter().collect::<String>())
+    if c.len() <= 12 {
+        return format!("{}***", c.first().map(|x| x.to_string()).unwrap_or_default());
+    }
+    format!(
+        "{}***{}",
+        c[..8].iter().collect::<String>(),
+        c[c.len() - 4..].iter().collect::<String>()
+    )
 }
 
 /// Upstream `apiKeyBucketKey`: `mask#sha256[..10]|model|provider`. The raw key never lands in the rollup.
 pub fn api_key_bucket(key: &str, model: &str, provider: &str) -> String {
     use ring::digest::{SHA256, digest};
-    let hex: String = digest(&SHA256, key.trim().as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = digest(&SHA256, key.trim().as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     format!("{}#{}|{}|{}", mask_key(key), &hex[..10], model, provider)
 }
 
 /// Totals per provider and model for the last `since` (ISO-8601 lower bound), plus grand totals.
-pub fn usage_summary(conn: &Connection, since: &str) -> Result<serde_json::Value> {
-    let mut stmt = conn.prepare(
-        "SELECT provider, model, COUNT(*), COALESCE(SUM(promptTokens),0), COALESCE(SUM(completionTokens),0),
-                SUM(CASE WHEN status NOT LIKE '2%' THEN 1 ELSE 0 END)
-         FROM usageHistory WHERE timestamp >= ?1 GROUP BY provider, model ORDER BY COUNT(*) DESC",
-    )?;
-    let rows: Vec<serde_json::Value> = stmt
-        .query_map([since], |r| {
-            Ok(serde_json::json!({
-                "provider": r.get::<_, Option<String>>(0)?,
-                "model": r.get::<_, Option<String>>(1)?,
-                "requests": r.get::<_, i64>(2)?,
-                "promptTokens": r.get::<_, i64>(3)?,
-                "completionTokens": r.get::<_, i64>(4)?,
-                "errors": r.get::<_, i64>(5)?,
-            }))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let total = |k: &str| rows.iter().filter_map(|r| r[k].as_i64()).sum::<i64>();
+pub async fn usage_summary(pool: &PgPool, since: &str) -> Result<serde_json::Value> {
+    let rows = sqlx::query(
+        "SELECT provider, model, COUNT(*)::bigint,
+                COALESCE(SUM(promptTokens), 0)::bigint,
+                COALESCE(SUM(completionTokens), 0)::bigint,
+                COALESCE(SUM(CASE WHEN status NOT LIKE '2%' THEN 1 ELSE 0 END), 0)::bigint
+         FROM usageHistory
+         WHERE timestamp >= $1
+         GROUP BY provider, model
+         ORDER BY COUNT(*) DESC",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+
+    let rows_json: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "provider": r.get::<Option<String>, _>(0),
+                "model": r.get::<Option<String>, _>(1),
+                "requests": r.get::<i64, _>(2),
+                "promptTokens": r.get::<i64, _>(3),
+                "completionTokens": r.get::<i64, _>(4),
+                "errors": r.get::<i64, _>(5),
+            })
+        })
+        .collect();
+
+    let total = |k: &str| rows_json.iter().filter_map(|r| r[k].as_i64()).sum::<i64>();
     Ok(serde_json::json!({
         "since": since,
         "totalRequests": total("requests"),
         "totalPromptTokens": total("promptTokens"),
         "totalCompletionTokens": total("completionTokens"),
         "totalErrors": total("errors"),
-        "byModel": rows,
+        "byModel": rows_json,
     }))
 }
 
@@ -386,9 +684,14 @@ fn default_settings() -> serde_json::Value {
 /// (`outboundProxyEnabled` turns on when a proxy URL is already stored).
 fn merge_with_defaults(stored: serde_json::Value) -> serde_json::Value {
     let mut merged = default_settings();
-    let (Some(m), Some(raw)) = (merged.as_object_mut(), stored.as_object()) else { return stored };
+    let (Some(m), Some(raw)) = (merged.as_object_mut(), stored.as_object()) else {
+        return stored;
+    };
     if !raw.contains_key("outboundProxyEnabled")
-        && raw.get("outboundProxyUrl").and_then(|v| v.as_str()).is_some_and(|u| !u.trim().is_empty())
+        && raw
+            .get("outboundProxyUrl")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| !u.trim().is_empty())
     {
         m.insert("outboundProxyEnabled".into(), serde_json::json!(true));
     }
@@ -398,108 +701,234 @@ fn merge_with_defaults(stored: serde_json::Value) -> serde_json::Value {
     merged
 }
 
-#[test]
-fn settings_defaults_fill_missing_keys_only() {
-    let m = merge_with_defaults(serde_json::json!({"cavemanEnabled": true, "lastBackupAt": null, "outboundProxyUrl": "http://p:1"}));
-    assert_eq!(m["rtkEnabled"], true);
-    assert_eq!(m["cavemanEnabled"], true);
-    assert_eq!(m["cavemanLevel"], "full");
-    assert!(m["lastBackupAt"].is_null());
-    assert_eq!(m["outboundProxyEnabled"], true);
-    assert_eq!(merge_with_defaults(serde_json::json!({"rtkEnabled": false}))["rtkEnabled"], false);
-}
-
-pub fn key_usage_in_window(conn: &Connection, raw_key: &str, window_secs: i64) -> i64 {
-    let modifier = format!("-{window_secs} seconds");
-    conn.query_row(
-        "SELECT COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)
-         FROM usageHistory WHERE apiKey IN (?1, (SELECT id FROM apiKeys WHERE key = ?1))
-         AND timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)",
-        params![raw_key, modifier],
-        |r| r.get(0),
+pub async fn key_usage_in_window(pool: &PgPool, raw_key: &str, window_secs: i64) -> i64 {
+    let cutoff = iso_offset_secs(-window_secs);
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)::bigint
+         FROM usageHistory
+         WHERE apiKey IN ($1, (SELECT id FROM apiKeys WHERE key = $1 LIMIT 1))
+           AND timestamp >= $2",
     )
+    .bind(raw_key)
+    .bind(&cutoff)
+    .fetch_one(pool)
+    .await
     .unwrap_or(0)
 }
 
 /// Settings row `id = 1`, merged over the upstream defaults. Missing row reads as the defaults.
-pub fn settings_get(conn: &Connection) -> Result<serde_json::Value> {
-    Ok(merge_with_defaults(settings_get_raw(conn)?))
+pub async fn settings_get(pool: &PgPool) -> Result<serde_json::Value> {
+    Ok(merge_with_defaults(settings_get_raw(pool).await?))
+}
+
+pub async fn settings_get_tx(tx: &mut Transaction<'_, Postgres>) -> Result<serde_json::Value> {
+    Ok(merge_with_defaults(settings_get_raw_tx(tx).await?))
 }
 
 /// Stored settings only (no defaults). Upstream updateSettings writes `{...current, ...updates}`,
 /// so write paths must start from this, never from the merged view.
-pub fn settings_get_raw(conn: &Connection) -> Result<serde_json::Value> {
-    let data: Option<String> = conn
-        .query_row("SELECT data FROM settings WHERE id = 1", [], |r| r.get(0))
-        .optional()?;
+pub async fn settings_get_raw(pool: &PgPool) -> Result<serde_json::Value> {
+    let data: Option<String> = sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+        .fetch_optional(pool)
+        .await?;
     Ok(match data {
         Some(d) => serde_json::from_str(&d).unwrap_or_else(|_| serde_json::json!({})),
         None => serde_json::json!({}),
     })
 }
 
-pub fn settings_put(conn: &Connection, value: &serde_json::Value) -> Result<()> {
-    conn.execute(
-        "INSERT INTO settings(id, data) VALUES(1, ?1)
+pub async fn settings_get_raw_tx(tx: &mut Transaction<'_, Postgres>) -> Result<serde_json::Value> {
+    let data: Option<String> = sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(match data {
+        Some(d) => serde_json::from_str(&d).unwrap_or_else(|_| serde_json::json!({})),
+        None => serde_json::json!({}),
+    })
+}
+
+pub async fn settings_put(pool: &PgPool, value: &serde_json::Value) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO settings(id, data) VALUES(1, $1)
          ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-        params![value.to_string()],
-    )?;
+    )
+    .bind(value.to_string())
+    .execute(pool)
+    .await?;
     Ok(())
+}
+
+pub async fn settings_put_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    value: &serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO settings(id, data) VALUES(1, $1)
+         ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+    )
+    .bind(value.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+// ---- Test Helper ----
+
+#[cfg(test)]
+static TEST_SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn test_database_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .or_else(|| std::env::var("DATABASE_URL").ok())
+        .or_else(|| std::env::var("POLARIS_DATABASE_URL").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "postgres://localhost/polaris_test".to_string())
+}
+
+/// Allocates an isolated PostgreSQL schema per test and returns a migrated `PgPool`.
+#[cfg(test)]
+pub async fn test_pool() -> PgPool {
+    let raw = test_pool_unmigrated().await;
+    migrate(&raw).await.expect("migrate test schema");
+    raw
+}
+
+/// Allocates an isolated empty PostgreSQL schema (no tables yet) for migration tests.
+#[cfg(test)]
+pub async fn test_pool_unmigrated() -> PgPool {
+    static DB_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    let base_url = test_database_url();
+
+    DB_INIT
+        .get_or_init(|| async {
+            let Ok(opts) = PgConnectOptions::from_str(&base_url) else {
+                return;
+            };
+            let db_name = opts.get_database().unwrap_or("polaris_test").to_string();
+            let maint = opts.clone().database("postgres");
+            if let Ok(mp) = PgPoolOptions::new().max_connections(1).connect_with(maint).await {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)",
+                )
+                .bind(&db_name)
+                .fetch_one(&mp)
+                .await
+                .unwrap_or(false);
+                if !exists {
+                    let _ = sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+                        .execute(&mp)
+                        .await;
+                }
+                mp.close().await;
+            }
+        })
+        .await;
+
+    let seq = TEST_SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+    let schema = format!("t_{}_{}", std::process::id(), seq);
+
+    let opts = PgConnectOptions::from_str(&base_url).expect("valid test postgres URL");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts.clone())
+        .await
+        .expect("connect test postgres");
+    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
+        .execute(&admin)
+        .await
+        .expect("create test schema");
+    admin.close().await;
+
+    let schema_for_conn = schema.clone();
+    PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _meta| {
+            let s = schema_for_conn.clone();
+            Box::pin(async move {
+                sqlx::query(&format!("SET search_path TO \"{s}\""))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts)
+        .await
+        .expect("connect isolated test pool")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mem() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(PRAGMAS).unwrap();
-        migrate(&c).unwrap();
-        c
-    }
-
     #[test]
-    fn migrations_idempotent_and_versioned() {
-        let c = mem();
-        assert_eq!(schema_version(&c).unwrap(), MIGRATION_VERSION);
-        migrate(&c).unwrap();
-        assert_eq!(schema_version(&c).unwrap(), MIGRATION_VERSION);
-    }
-
-    #[test]
-    fn schema_covers_upstream_and_upgrades_existing_tables() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL); INSERT INTO apiKeys (id, key, createdAt) VALUES ('1', 'secret', 'now');").unwrap();
-        migrate(&c).unwrap();
-        let schema: serde_json::Value =
-            serde_json::from_str(include_str!("providers/schema.json")).unwrap();
-        for (table, def) in schema.as_object().unwrap() {
-            let mut stmt = c
-                .prepare(&format!("PRAGMA table_info(\"{table}\")"))
-                .unwrap();
-            let names: Vec<String> = stmt
-                .query_map([], |row| row.get(1))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            for column in def["columns"].as_object().unwrap().keys() {
-                assert!(names.contains(column), "missing {table}.{column}");
-            }
-        }
+    fn settings_defaults_fill_missing_keys_only() {
+        let m = merge_with_defaults(serde_json::json!({
+            "cavemanEnabled": true, "lastBackupAt": null, "outboundProxyUrl": "http://p:1"
+        }));
+        assert_eq!(m["rtkEnabled"], true);
+        assert_eq!(m["cavemanEnabled"], true);
+        assert_eq!(m["cavemanLevel"], "full");
+        assert!(m["lastBackupAt"].is_null());
+        assert_eq!(m["outboundProxyEnabled"], true);
         assert_eq!(
-            c.query_row(
-                "SELECT accessRestricted FROM apiKeys WHERE id='1'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
+            merge_with_defaults(serde_json::json!({"rtkEnabled": false}))["rtkEnabled"],
+            false
         );
     }
 
-    #[test]
-    fn usage_insert_and_summary() {
-        let c = mem();
+    #[tokio::test]
+    async fn migrations_idempotent_and_versioned() {
+        let pool = test_pool().await;
+        assert_eq!(schema_version(&pool).await.unwrap(), MIGRATION_VERSION);
+        migrate(&pool).await.unwrap();
+        assert_eq!(schema_version(&pool).await.unwrap(), MIGRATION_VERSION);
+    }
+
+    #[tokio::test]
+    async fn schema_covers_upstream_and_upgrades_existing_tables() {
+        let pool = test_pool_unmigrated().await;
+        sqlx::query("CREATE TABLE apikeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineid TEXT, isactive BIGINT DEFAULT 1, createdat TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO apikeys (id, key, createdat) VALUES ('1', 'secret', 'now')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+
+        let schema: Value = serde_json::from_str(include_str!("providers/schema.json")).unwrap();
+        for (table, def) in schema.as_object().unwrap() {
+            let table_lower = table.to_ascii_lowercase();
+            let names: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name::text FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = $1",
+            )
+            .bind(&table_lower)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            for column in def["columns"].as_object().unwrap().keys() {
+                assert!(
+                    names.contains(&column.to_ascii_lowercase()),
+                    "missing {table}.{column}"
+                );
+            }
+        }
+        let restricted: i64 = sqlx::query_scalar("SELECT accessRestricted FROM apiKeys WHERE id = '1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(restricted, 0);
+    }
+
+    #[tokio::test]
+    async fn usage_insert_and_summary() {
+        let pool = test_pool().await;
         let row = |model: &str, status: i64| UsageRow {
             timestamp: "2026-11-13T00:00:00.000Z".into(),
             provider: "openai".into(),
@@ -511,21 +940,44 @@ mod tests {
             request_id: format!("r-{status}"),
             ..Default::default()
         };
-        usage_record(&c, &row("gpt", 200), &crate::services::pricing::TokenCounts { prompt_tokens: 10, completion_tokens: 4, ..Default::default() }, None).unwrap();
-        usage_record(&c, &row("gpt", 502), &crate::services::pricing::TokenCounts { prompt_tokens: 10, completion_tokens: 4, ..Default::default() }, None).unwrap();
-        let s = usage_summary(&c, "2026-01-01T00:00:00.000Z").unwrap();
+        usage_record(
+            &pool,
+            &row("gpt", 200),
+            &crate::services::pricing::TokenCounts {
+                prompt_tokens: 10,
+                completion_tokens: 4,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        usage_record(
+            &pool,
+            &row("gpt", 502),
+            &crate::services::pricing::TokenCounts {
+                prompt_tokens: 10,
+                completion_tokens: 4,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let s = usage_summary(&pool, "2026-01-01T00:00:00.000Z").await.unwrap();
         assert_eq!(s["totalRequests"], 2);
         assert_eq!(s["totalPromptTokens"], 20);
         assert_eq!(s["totalCompletionTokens"], 8);
         assert_eq!(s["totalErrors"], 1);
-        assert_eq!(usage_summary(&c, "2027-01-01T00:00:00.000Z").unwrap()["totalRequests"], 0);
+        assert_eq!(
+            usage_summary(&pool, "2027-01-01T00:00:00.000Z").await.unwrap()["totalRequests"],
+            0
+        );
     }
 
-    // Upstream saveRequestUsage: usageDaily totals + byProvider/byModel/byApiKey buckets
-    // and the totalRequestsLifetime counter all move together, cost included.
-    #[test]
-    fn usage_record_rolls_up_daily_and_lifetime_like_upstream() {
-        let c = mem();
+    #[tokio::test]
+    async fn usage_record_rolls_up_daily_and_lifetime_like_upstream() {
+        let pool = test_pool().await;
         let row = UsageRow {
             timestamp: "2026-11-13T00:00:00.000Z".into(),
             provider: "openai".into(),
@@ -536,95 +988,84 @@ mod tests {
             status: 200,
             ..Default::default()
         };
-        let t = crate::services::pricing::TokenCounts { prompt_tokens: 1000, completion_tokens: 500, ..Default::default() };
-        assert!(usage_record(&c, &row, &t, None).unwrap());
-        // Same requestId is a duplicate: nothing moves.
-        assert!(!usage_record(&c, &row, &t, None).unwrap());
-        let (day_json, day_key): (String, String) = c.query_row("SELECT data, dateKey FROM usageDaily", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        let day: serde_json::Value = serde_json::from_str(&day_json).unwrap();
-        assert_eq!(day_key, "2026-11-13");
+        let t = crate::services::pricing::TokenCounts {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            ..Default::default()
+        };
+        assert!(usage_record(&pool, &row, &t, None).await.unwrap());
+        assert!(!usage_record(&pool, &row, &t, None).await.unwrap());
+        let (day_json, day_key): (String, String) =
+            sqlx::query_as("SELECT data, dateKey FROM usageDaily")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let day: Value = serde_json::from_str(&day_json).unwrap();
+        assert_eq!(day_key, local_date_of(Some("2026-11-13T00:00:00.000Z")));
         assert_eq!(day["requests"], 1.0);
         assert!((day["cost"].as_f64().unwrap() - 0.0075).abs() < 1e-12);
         assert_eq!(day["byProvider"]["openai"]["requests"], 1.0);
         assert!((day["byModel"]["gpt-4o|openai"]["cost"].as_f64().unwrap() - 0.0075).abs() < 1e-12);
-        // Raw key never lands in the rollup; only the masked bucket key.
         let ak = day["byApiKey"].as_object().unwrap().keys().next().unwrap().clone();
         assert!(ak.starts_with("sk-abcde***mnop#") && !ak.contains("sk-abcdefghijklmnop"), "{ak}");
-        assert_eq!(c.query_row("SELECT value FROM _meta WHERE key='totalRequestsLifetime'", [], |r| r.get::<_, String>(0)).unwrap(), "1");
-        let cost: f64 = c.query_row("SELECT cost FROM usageHistory", [], |r| r.get(0)).unwrap();
+        let lifetime: String =
+            sqlx::query_scalar("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lifetime, "1");
+        let cost: f64 = sqlx::query_scalar("SELECT cost FROM usageHistory")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert!((cost - 0.0075).abs() < 1e-12);
     }
 
-    #[test]
-    fn settings_roundtrip_and_default() {
-        let c = mem();
-        assert_eq!(settings_get(&c).unwrap(), default_settings());
-        settings_put(&c, &serde_json::json!({"a": 1})).unwrap();
-        settings_put(&c, &serde_json::json!({"a": 2})).unwrap();
-        assert_eq!(settings_get_raw(&c).unwrap(), serde_json::json!({"a": 2}));
-        assert_eq!(settings_get(&c).unwrap()["a"], 2);
+    #[tokio::test]
+    async fn settings_roundtrip_and_default() {
+        let pool = test_pool().await;
+        assert_eq!(settings_get(&pool).await.unwrap(), default_settings());
+        settings_put(&pool, &serde_json::json!({"a": 1})).await.unwrap();
+        settings_put(&pool, &serde_json::json!({"a": 2})).await.unwrap();
+        assert_eq!(settings_get_raw(&pool).await.unwrap(), serde_json::json!({"a": 2}));
+        assert_eq!(settings_get(&pool).await.unwrap()["a"], 2);
     }
 
-    #[test]
-    fn upstream_production_meta_is_accepted() {
-        // Real 9router-pro 0.5.109 DB: schemaVersion=1 (migration), backupSchemaVersion=6.
-        let dir = std::env::temp_dir().join(format!("nr-up-{}-{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("data.sqlite");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(PRAGMAS).unwrap();
-            migrate(&c).unwrap();
-            c.execute_batch("UPDATE _meta SET value='1' WHERE key='schemaVersion'; UPDATE _meta SET value='6' WHERE key='backupSchemaVersion'; INSERT INTO apiKeys(id,key,createdAt) VALUES('k','s','now');").unwrap();
-        }
-        let c = open(&path).unwrap();
-        assert_eq!(schema_version(&c).unwrap(), 1);
-        drop(c);
-        // A newer upstream schema is still refused.
-        Connection::open(&path).unwrap().execute_batch("UPDATE _meta SET value='7' WHERE key='backupSchemaVersion'").unwrap();
-        assert!(open(&path).unwrap_err().to_string().contains("refusing to migrate"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn legacy_db_with_unknown_schema_is_refused_untouched() {
-        let dir = std::env::temp_dir().join(format!("nr-guard-{}-{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("data.sqlite");
-        {
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch("CREATE TABLE apiKeys (id TEXT PRIMARY KEY, key TEXT); INSERT INTO apiKeys VALUES ('1','secret');").unwrap();
-        }
-        let before = std::fs::read(&path).unwrap();
-        let err = open(&path).unwrap_err().to_string();
+    #[tokio::test]
+    async fn legacy_db_with_unknown_schema_is_refused() {
+        let pool = test_pool_unmigrated().await;
+        sqlx::query("CREATE TABLE apiKeys (id TEXT PRIMARY KEY, key TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = guard_schema(&pool).await.unwrap_err().to_string();
         assert!(err.contains("refusing to migrate"), "{err}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn fresh_and_current_db_open() {
-        let dir = std::env::temp_dir().join(format!("nr-fresh-{}-{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("data.sqlite");
-        drop(open(&path).unwrap());
-        drop(open(&path).unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
+    #[tokio::test]
+    async fn kv_roundtrip() {
+        let pool = test_pool().await;
+        assert_eq!(kv_get(&pool, "s", "k").await.unwrap(), None);
+        kv_set(&pool, "s", "k", "v1").await.unwrap();
+        kv_set(&pool, "s", "k", "v2").await.unwrap();
+        assert_eq!(kv_get(&pool, "s", "k").await.unwrap().as_deref(), Some("v2"));
     }
 
-    #[test]
-    fn kv_roundtrip() {
-        let c = mem();
-        assert_eq!(kv_get(&c, "s", "k").unwrap(), None);
-        kv_set(&c, "s", "k", "v1").unwrap();
-        kv_set(&c, "s", "k", "v2").unwrap();
-        assert_eq!(kv_get(&c, "s", "k").unwrap().as_deref(), Some("v2"));
-    }
-
-    #[test]
-    fn combo_name_case_insensitive_unique() {
-        let c = mem();
-        c.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES(?1,?2,'[]','t','t')", params!["1", "Fast"]).unwrap();
-        assert!(c.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES(?1,?2,'[]','t','t')", params!["2", "fast"]).is_err());
+    #[tokio::test]
+    async fn combo_name_case_insensitive_unique() {
+        let pool = test_pool().await;
+        sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES($1,$2,'[]','t','t')")
+            .bind("1")
+            .bind("Fast")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES($1,$2,'[]','t','t')")
+            .bind("2")
+            .bind("fast")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(is_unique_violation(&err));
     }
 }

@@ -6,8 +6,8 @@ use axum::{
     routing::get,
 };
 use ring::digest::{Context, SHA256};
-use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
+use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
@@ -223,15 +223,19 @@ fn clean_variant_map(raw: Option<&Value>) -> Map<String, Value> {
     out
 }
 
-fn read_json_kv(conn: &Connection, scope: &str, key: &str) -> Option<Value> {
+async fn read_json_kv(conn: &PgPool, scope: &str, key: &str) -> Option<Value> {
     kv_get(conn, scope, key)
+        .await
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
 }
 
-fn read_key_model_map(conn: &Connection) -> Map<String, Value> {
-    let Some(obj) = read_json_kv(conn, SCOPE_INJECT, "byKeyModel").and_then(|v| v.as_object().cloned()) else {
+async fn read_key_model_map(conn: &PgPool) -> Map<String, Value> {
+    let Some(obj) = read_json_kv(conn, SCOPE_INJECT, "byKeyModel")
+        .await
+        .and_then(|v| v.as_object().cloned())
+    else {
         return Map::new();
     };
     let mut out = Map::new();
@@ -244,8 +248,11 @@ fn read_key_model_map(conn: &Connection) -> Map<String, Value> {
     out
 }
 
-fn read_templates(conn: &Connection) -> Vec<Value> {
-    let Some(arr) = read_json_kv(conn, SCOPE_TEMPLATES, "list").and_then(|v| v.as_array().cloned()) else {
+async fn read_templates(conn: &PgPool) -> Vec<Value> {
+    let Some(arr) = read_json_kv(conn, SCOPE_TEMPLATES, "list")
+        .await
+        .and_then(|v| v.as_array().cloned())
+    else {
         return vec![];
     };
     let mut out = Vec::new();
@@ -366,13 +373,14 @@ async fn get_injections(
     State(s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let db = s.db.lock().unwrap();
-    let global = read_json_kv(&db, SCOPE_INJECT, "global").and_then(|v| clean_entry(&v, false));
-    let user_prompts = clean_map(read_json_kv(&db, SCOPE_INJECT, "byKey").as_ref());
-    let prompts = clean_map(read_json_kv(&db, SCOPE_INJECT, "prompts").as_ref());
-    let key_model_prompts = read_key_model_map(&db);
-    let variants = clean_variant_map(read_json_kv(&db, SCOPE_INJECT, "variants").as_ref());
-    let templates = read_templates(&db);
+    let global = read_json_kv(&s.db, SCOPE_INJECT, "global")
+        .await
+        .and_then(|v| clean_entry(&v, false));
+    let user_prompts = clean_map(read_json_kv(&s.db, SCOPE_INJECT, "byKey").await.as_ref());
+    let prompts = clean_map(read_json_kv(&s.db, SCOPE_INJECT, "prompts").await.as_ref());
+    let key_model_prompts = read_key_model_map(&s.db).await;
+    let variants = clean_variant_map(read_json_kv(&s.db, SCOPE_INJECT, "variants").await.as_ref());
+    let templates = read_templates(&s.db).await;
 
     if params.get("preview").is_some_and(|v| !v.is_empty()) {
         let model = params.get("model").map(String::as_str).unwrap_or("");
@@ -417,12 +425,11 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
             "Provide global, template, keyId, or variant",
         );
     };
-    let db = s.db.lock().unwrap();
 
     if let Some(g) = obj.get("global") {
         let entry = clean_entry(g, true);
         let val = entry.clone().unwrap_or(Value::Null);
-        if kv_set(&db, SCOPE_INJECT, "global", &val.to_string()).is_err() {
+        if kv_set(&s.db, SCOPE_INJECT, "global", &val.to_string()).await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save global");
         }
         return Json(json!({ "global": entry })).into_response();
@@ -453,13 +460,13 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
             m.insert("id".into(), Value::String(id.clone()));
             m.insert("name".into(), Value::String(name.chars().take(80).collect()));
         }
-        let mut list = read_templates(&db);
+        let mut list = read_templates(&s.db).await;
         if let Some(pos) = list.iter().position(|t| t["id"].as_str() == Some(&id)) {
             list[pos] = entry.clone();
         } else {
             list.push(entry.clone());
         }
-        if kv_set(&db, SCOPE_TEMPLATES, "list", &Value::Array(list).to_string()).is_err() {
+        if kv_set(&s.db, SCOPE_TEMPLATES, "list", &Value::Array(list).to_string()).await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save template");
         }
         return Json(json!({ "template": entry })).into_response();
@@ -486,12 +493,14 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
                 "Variant needs a backing provider/model",
             );
         }
-        let mut variants = clean_variant_map(read_json_kv(&db, SCOPE_INJECT, "variants").as_ref());
+        let mut variants =
+            clean_variant_map(read_json_kv(&s.db, SCOPE_INJECT, "variants").await.as_ref());
         let is_new = !variants.contains_key(name);
         if is_new {
-            let combo_exists: Option<i64> = db
-                .query_row("SELECT 1 FROM combos WHERE name = ?1", [name], |r| r.get(0))
-                .optional()
+            let combo_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM combos WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&s.db)
+                .await
                 .ok()
                 .flatten();
             if combo_exists.is_some() {
@@ -500,7 +509,10 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
                     &format!("Name \"{name}\" is already used by a combo — pick another name"),
                 );
             }
-            if let Some(aliases) = read_json_kv(&db, "modelAliases", "aliases").and_then(|a| a.as_object().cloned()) {
+            if let Some(aliases) = read_json_kv(&s.db, "modelAliases", "aliases")
+                .await
+                .and_then(|a| a.as_object().cloned())
+            {
                 if aliases.contains_key(name) {
                     return err(
                         StatusCode::BAD_REQUEST,
@@ -513,16 +525,17 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
             return err(StatusCode::BAD_REQUEST, "Failed to save variant");
         };
         variants.insert(name.to_owned(), saved.clone());
-        if kv_set(&db, SCOPE_INJECT, "variants", &Value::Object(variants).to_string()).is_err() {
+        if kv_set(&s.db, SCOPE_INJECT, "variants", &Value::Object(variants).to_string()).await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save variant");
         }
         return Json(json!({ "variant": saved })).into_response();
     }
 
     if let Some(combo) = obj.get("comboName").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        let combo_exists: Option<i64> = db
-            .query_row("SELECT 1 FROM combos WHERE name = ?1", [combo], |r| r.get(0))
-            .optional()
+        let combo_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM combos WHERE name = $1")
+            .bind(combo)
+            .fetch_optional(&s.db)
+            .await
             .ok()
             .flatten();
         if combo_exists.is_none() {
@@ -531,9 +544,9 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
         let Some(saved) = clean_entry(&body, true) else {
             return err(StatusCode::BAD_REQUEST, "Injection needs a non-empty prompt");
         };
-        let mut map = clean_map(read_json_kv(&db, SCOPE_INJECT, "prompts").as_ref());
+        let mut map = clean_map(read_json_kv(&s.db, SCOPE_INJECT, "prompts").await.as_ref());
         map.insert(combo.to_owned(), saved.clone());
-        if kv_set(&db, SCOPE_INJECT, "prompts", &Value::Object(map).to_string()).is_err() {
+        if kv_set(&s.db, SCOPE_INJECT, "prompts", &Value::Object(map).to_string()).await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save prompt injection");
         }
         return Json(json!({ "comboName": combo, "entry": saved })).into_response();
@@ -549,7 +562,7 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
         );
     }
     if let (Some(kid), Some(m)) = (key_id, model) {
-        let mut all = read_key_model_map(&db);
+        let mut all = read_key_model_map(&s.db).await;
         let saved = clean_entry(&body, true);
         let mut scoped = all
             .get(kid)
@@ -566,20 +579,20 @@ async fn put_injection(State(s): State<AppState>, Json(body): Json<Value>) -> Re
         } else {
             all.insert(kid.to_owned(), Value::Object(scoped));
         }
-        if kv_set(&db, SCOPE_INJECT, "byKeyModel", &Value::Object(all).to_string()).is_err() {
+        if kv_set(&s.db, SCOPE_INJECT, "byKeyModel", &Value::Object(all).to_string()).await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save prompt injection");
         }
         return Json(json!({ "keyId": kid, "model": m, "entry": saved })).into_response();
     }
     if let Some(kid) = key_id {
-        let mut map = clean_map(read_json_kv(&db, SCOPE_INJECT, "byKey").as_ref());
+        let mut map = clean_map(read_json_kv(&s.db, SCOPE_INJECT, "byKey").await.as_ref());
         let saved = clean_entry(&body, true);
         if let Some(ref e) = saved {
             map.insert(kid.to_owned(), e.clone());
         } else {
             map.remove(kid);
         }
-        if kv_set(&db, SCOPE_INJECT, "byKey", &Value::Object(map).to_string()).is_err() {
+        if kv_set(&s.db, SCOPE_INJECT, "byKey", &Value::Object(map).to_string()).await.is_err() {
             return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save prompt injection");
         }
         return Json(json!({ "keyId": kid, "entry": saved })).into_response();
@@ -595,27 +608,27 @@ async fn delete_injection(
     State(s): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let db = s.db.lock().unwrap();
     if let Some(tid) = params.get("templateId").filter(|s| !s.is_empty()) {
-        let list = read_templates(&db);
+        let list = read_templates(&s.db).await;
         let next: Vec<Value> = list
             .into_iter()
             .filter(|t| t["id"].as_str() != Some(tid.as_str()))
             .collect();
-        let deleted = kv_set(&db, SCOPE_TEMPLATES, "list", &Value::Array(next).to_string()).is_ok();
+        let deleted = kv_set(&s.db, SCOPE_TEMPLATES, "list", &Value::Array(next).to_string()).await.is_ok();
         return Json(json!({ "deleted": deleted })).into_response();
     }
     if let Some(v) = params.get("variant").filter(|s| !s.is_empty()) {
-        let mut map = clean_variant_map(read_json_kv(&db, SCOPE_INJECT, "variants").as_ref());
+        let mut map =
+            clean_variant_map(read_json_kv(&s.db, SCOPE_INJECT, "variants").await.as_ref());
         let deleted = map.remove(v).is_some()
-            && kv_set(&db, SCOPE_INJECT, "variants", &Value::Object(map).to_string()).is_ok();
+            && kv_set(&s.db, SCOPE_INJECT, "variants", &Value::Object(map).to_string()).await.is_ok();
         return Json(json!({ "deleted": deleted })).into_response();
     }
     if let (Some(m), Some(kid)) = (
         params.get("model").filter(|s| !s.is_empty()),
         params.get("keyId").filter(|s| !s.is_empty()),
     ) {
-        let mut all = read_key_model_map(&db);
+        let mut all = read_key_model_map(&s.db).await;
         let mut deleted = false;
         if let Some(scoped) = all.get_mut(kid).and_then(|v| v.as_object_mut()) {
             deleted = scoped.remove(m).is_some();
@@ -624,20 +637,20 @@ async fn delete_injection(
             }
         }
         if deleted {
-            let _ = kv_set(&db, SCOPE_INJECT, "byKeyModel", &Value::Object(all).to_string());
+            let _ = kv_set(&s.db, SCOPE_INJECT, "byKeyModel", &Value::Object(all).to_string()).await;
         }
         return Json(json!({ "deleted": deleted })).into_response();
     }
     if let Some(m) = params.get("model").filter(|s| !s.is_empty()) {
-        let mut map = clean_map(read_json_kv(&db, SCOPE_INJECT, "prompts").as_ref());
+        let mut map = clean_map(read_json_kv(&s.db, SCOPE_INJECT, "prompts").await.as_ref());
         let deleted = map.remove(m).is_some()
-            && kv_set(&db, SCOPE_INJECT, "prompts", &Value::Object(map).to_string()).is_ok();
+            && kv_set(&s.db, SCOPE_INJECT, "prompts", &Value::Object(map).to_string()).await.is_ok();
         return Json(json!({ "deleted": deleted })).into_response();
     }
     if let Some(kid) = params.get("keyId").filter(|s| !s.is_empty()) {
-        let mut map = clean_map(read_json_kv(&db, SCOPE_INJECT, "byKey").as_ref());
+        let mut map = clean_map(read_json_kv(&s.db, SCOPE_INJECT, "byKey").await.as_ref());
         let deleted = map.remove(kid).is_some()
-            && kv_set(&db, SCOPE_INJECT, "byKey", &Value::Object(map).to_string()).is_ok();
+            && kv_set(&s.db, SCOPE_INJECT, "byKey", &Value::Object(map).to_string()).await.is_ok();
         return Json(json!({ "deleted": deleted })).into_response();
     }
     err(
@@ -660,7 +673,6 @@ async fn get_stats(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let db = s.db.lock().unwrap();
     let mut out_days = Vec::with_capacity(days as usize);
     let mut total_requests: i64 = 0;
     let mut by_scope: HashMap<String, i64> = HashMap::new();
@@ -668,7 +680,8 @@ async fn get_stats(
 
     for i in (0..days).rev() {
         let key = utc_day_key(now_secs - i * 86_400);
-        let day = read_json_kv(&db, SCOPE_STATS, &key)
+        let day = read_json_kv(&s.db, SCOPE_STATS, &key)
+            .await
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({ "requests": 0, "byScope": {}, "byName": {} }));
         total_requests += day["requests"].as_i64().unwrap_or(0);
@@ -712,19 +725,22 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn prompt_injection_variant_preview_delete() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()
@@ -770,10 +786,16 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_injection_targets_combo_name() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('c','fallback-combo','[]','now','now')", []).unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let db = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO combos(id,name,models,createdAt,updatedAt) VALUES('c','fallback-combo','[]','now','now')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = router().with_state(state);
 
         let r = app
@@ -803,7 +825,7 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_injection_stats_returns_days() {
-        let app = test_app();
+        let app = test_app().await;
         let r = app
             .oneshot(
                 Request::get("/api/prompt-injection/stats?days=5")

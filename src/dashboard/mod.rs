@@ -3,8 +3,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::Connection;
 use serde_json::Value;
+use sqlx::PgPool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOGIN_HTML: &str = include_str!("login.html");
@@ -226,36 +226,35 @@ pub fn issue_auth_token(secret: &[u8]) -> String {
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
 }
 
-pub fn verify_password(db: &Connection, candidate: &str) -> bool {
-    let expected = std::env::var("DASHBOARD_PASSWORD")
+pub async fn verify_password(pool: &PgPool, candidate: &str) -> bool {
+    let mut expected = std::env::var("DASHBOARD_PASSWORD")
         .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            crate::db::kv_get(db, "settings", "password")
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            crate::db::kv_get(db, "settings", "data")
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| {
-                    v.get("password")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .filter(|s| !s.is_empty())
-        })
-        // Upstream login/route.js reads settings.password from the settings table;
-        // that is where a production 9router-pro DB keeps the bcrypt hash.
-        .or_else(|| {
-            crate::db::settings_get(db)
-                .ok()
-                .and_then(|v| v.get("password").and_then(Value::as_str).map(str::to_owned))
-                .filter(|s| !s.is_empty())
-        });
+        .filter(|s| !s.is_empty());
+    if expected.is_none() {
+        expected = crate::db::kv_get(pool, "settings", "password")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+    }
+    if expected.is_none() {
+        expected = crate::db::kv_get(pool, "settings", "data")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("password").and_then(Value::as_str).map(str::to_owned))
+            .filter(|s| !s.is_empty());
+    }
+    // Upstream login/route.js reads settings.password from the settings table;
+    // that is where a production 9router-pro DB keeps the bcrypt hash.
+    if expected.is_none() {
+        expected = crate::db::settings_get(pool)
+            .await
+            .ok()
+            .and_then(|v| v.get("password").and_then(Value::as_str).map(str::to_owned))
+            .filter(|s| !s.is_empty());
+    }
     let Some(expected) = expected else {
         return false;
     };
@@ -281,24 +280,22 @@ pub fn clear_auth_cookie_header() -> &'static str {
 
 #[cfg(test)]
 mod bcrypt_tests {
-    #[test]
-    fn verifies_upstream_bcrypt_hash() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+    #[tokio::test]
+    async fn verifies_upstream_bcrypt_hash() {
+        let pool = crate::db::test_pool().await;
         let hash = bcrypt::hash("s3cret", 4).unwrap();
-        crate::db::kv_set(&db, "settings", "password", &hash).unwrap();
-        assert!(super::verify_password(&db, "s3cret"));
-        assert!(!super::verify_password(&db, "wrong"));
+        crate::db::kv_set(&pool, "settings", "password", &hash).await.unwrap();
+        assert!(super::verify_password(&pool, "s3cret").await);
+        assert!(!super::verify_password(&pool, "wrong").await);
     }
 
-    #[test]
-    fn production_settings_table_password_logs_in() {
+    #[tokio::test]
+    async fn production_settings_table_password_logs_in() {
         // 9router-pro keeps the bcrypt hash in settings.data.password (settings table).
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
+        let pool = crate::db::test_pool().await;
         let hash = bcrypt::hash("prod-pass", 4).unwrap();
-        crate::db::settings_put(&db, &serde_json::json!({"password": hash, "cavemanEnabled": true})).unwrap();
-        assert!(super::verify_password(&db, "prod-pass"));
-        assert!(!super::verify_password(&db, "wrong"));
+        crate::db::settings_put(&pool, &serde_json::json!({"password": hash, "cavemanEnabled": true})).await.unwrap();
+        assert!(super::verify_password(&pool, "prod-pass").await);
+        assert!(!super::verify_password(&pool, "wrong").await);
     }
 }

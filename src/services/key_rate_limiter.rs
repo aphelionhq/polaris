@@ -1,4 +1,3 @@
-use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -144,8 +143,8 @@ pub fn limiter() -> &'static KeyRateLimiter {
 // Reads the per-key config stored at kv scope "keyLimits". Returns None when
 // no field is set, so unlimited keys skip the limiter entirely. Lookup errors
 // fail open.
-pub fn load_limits(conn: &Connection, key_id: &str) -> Option<Limits> {
-    let raw = crate::db::kv_get(conn, "keyLimits", key_id).ok().flatten()?;
+pub async fn load_limits(pool: &sqlx::PgPool, key_id: &str) -> Option<Limits> {
+    let raw = crate::db::kv_get(pool, "keyLimits", key_id).await.ok().flatten()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let field = |name: &str| {
         v[name]

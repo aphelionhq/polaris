@@ -154,17 +154,18 @@ pub async fn create_embeddings(State(state): State<AppState>, headers: HeaderMap
                         Ok(res) if res.status().is_success() => {
                             let data = read_json(res).await.unwrap_or(Value::Null);
                             let (prompt, completion) = crate::services::modality_usage::reported_tokens(&data["usage"]);
+                            let key_id = crate::server::api_key_id(state, headers).await;
                             crate::services::modality_usage::record_modality_usage(
                                 state,
                                 provider,
                                 model,
                                 creds.as_ref().map(|c| c.connection_id.as_str()),
-                                crate::server::api_key_id(state, headers).as_deref(),
+                                key_id.as_deref(),
                                 "/v1/embeddings",
                                 prompt,
                                 completion,
                                 "reported",
-                            );
+                            ).await;
                             if data["object"] == "list" && data["data"].is_array() {
                                 return AttemptOutcome::Success((StatusCode::OK, Json(data)).into_response());
                             }
@@ -254,17 +255,18 @@ pub async fn create_embeddings(State(state): State<AppState>, headers: HeaderMap
                     Ok(res) if res.status().is_success() => match read_json(res).await {
                         Ok(data) => {
                             let (prompt, completion) = crate::services::modality_usage::reported_tokens(&data["usage"]);
+                            let key_id = crate::server::api_key_id(state, headers).await;
                             crate::services::modality_usage::record_modality_usage(
                                 state,
                                 provider,
                                 model,
                                 creds.as_ref().map(|c| c.connection_id.as_str()),
-                                crate::server::api_key_id(state, headers).as_deref(),
+                                key_id.as_deref(),
                                 "/v1/embeddings",
                                 prompt,
                                 completion,
                                 "reported",
-                            );
+                            ).await;
                             AttemptOutcome::Success(
                                 (StatusCode::OK, [("Access-Control-Allow-Origin", "*")], Json(data))
                                     .into_response(),

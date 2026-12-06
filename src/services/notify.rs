@@ -82,8 +82,8 @@ pub fn webhook_headers(secret: &str, body: &str) -> Vec<(&'static str, String)> 
     headers
 }
 
-pub fn read_config(db: &rusqlite::Connection) -> Value {
-    let raw = crate::db::kv_get(db, "notify", "config").ok().flatten()
+pub async fn read_config(pool: &sqlx::PgPool) -> Value {
+    let raw = crate::db::kv_get(pool, "notify", "config").await.ok().flatten()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(default_notify_config);
     normalize_notify_config(&raw)
 }
@@ -130,9 +130,9 @@ pub async fn send_notification(client: &reqwest::Client, cfg: &Value, event: &st
     results
 }
 
-pub fn emit(db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>, event: &'static str, data: Value) {
+pub fn emit(pool: sqlx::PgPool, event: &'static str, data: Value) {
     tokio::spawn(async move {
-        let cfg = match db.lock() { Ok(db) => read_config(&db), Err(_) => return };
+        let cfg = read_config(&pool).await;
         let wh = &cfg["webhook"];
         let url = wh["url"].as_str().unwrap_or("");
         if wh["enabled"] != true || url.is_empty() || cfg["webhookEvents"][event] != true { return; }
@@ -155,11 +155,10 @@ mod delivery_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE kv(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key));").unwrap();
+        let pool = crate::db::test_pool().await;
         let cfg = json!({"webhook":{"enabled":true,"url":format!("http://{addr}/"),"secret":"key"},"webhookEvents":{"usage":true}});
-        crate::db::kv_set(&db, "notify", "config", &cfg.to_string()).unwrap();
-        emit(Arc::new(Mutex::new(db)), "usage", json!({"apiKey":"private","model":"x"}));
+        crate::db::kv_set(&pool, "notify", "config", &cfg.to_string()).await.unwrap();
+        emit(pool, "usage", json!({"apiKey":"private","model":"x"}));
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop { if received.lock().unwrap().is_some() { break; } tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
         }).await.unwrap();

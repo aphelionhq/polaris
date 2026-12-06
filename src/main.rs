@@ -20,11 +20,11 @@ mod translator;
 mod ui;
 
 const USAGE: &str = "\
-usage: polaris [serve] [--port N] [--data-dir P] [--host H]
+usage: polaris [serve] [--port N] [--data-dir P] [--host H] [--database-url URL]
        polaris --version
        polaris --help
 
-Flags override PORT, DATA_DIR and HOST. Defaults: port 20127, host 127.0.0.1.";
+Flags override PORT, DATA_DIR, HOST and DATABASE_URL. Defaults: port 20127, host 127.0.0.1.";
 
 /// Parsed command line. Flags are applied to the environment before startup.
 #[derive(Debug, PartialEq)]
@@ -50,6 +50,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "--port" => unsafe_set("PORT", &value("--port", &mut iter)?)?,
             "--data-dir" => unsafe_set("DATA_DIR", &value("--data-dir", &mut iter)?)?,
             "--host" => unsafe_set("HOST", &value("--host", &mut iter)?)?,
+            "--database-url" => unsafe_set("DATABASE_URL", &value("--database-url", &mut iter)?)?,
             other => return Err(format!("unknown argument: {other}")),
         }
         first = false;
@@ -73,7 +74,7 @@ fn worker_threads() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(2)
+        .unwrap_or(4)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -107,13 +108,14 @@ async fn serve() -> anyhow::Result<()> {
         )
         .init();
 
-    let path = db::data_file()?;
-    let conn = db::open(&path)?;
-    oauth::start_background_refresh(path);
+    let url = db::database_url()?;
+    let pool = db::open(&url).await?;
+    services::thought_signature_store::init(pool.clone()).await;
+    oauth::start_background_refresh(pool.clone());
 
     let listener = tokio::net::TcpListener::bind((config::host().as_str(), config::port())).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, server::router(conn).into_make_service_with_connect_info::<std::net::SocketAddr>())
+    axum::serve(listener, server::router(pool).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(server::shutdown_notify().notified())
         .await?;
     Ok(())
@@ -146,16 +148,16 @@ mod tests {
     }
 
     #[test]
-    fn worker_threads_defaults_to_two_and_accepts_override() {
+    fn worker_threads_defaults_to_four_and_accepts_override() {
         // SAFETY: test-only env mutation; no other test reads POLARIS_WORKERS.
         unsafe { std::env::remove_var("POLARIS_WORKERS") };
-        assert_eq!(worker_threads(), 2);
+        assert_eq!(worker_threads(), 4);
         // SAFETY: single-test env check for POLARIS_WORKERS.
         unsafe { std::env::set_var("POLARIS_WORKERS", "0") };
-        assert_eq!(worker_threads(), 2);
-        // SAFETY: single-test env check for POLARIS_WORKERS.
-        unsafe { std::env::set_var("POLARIS_WORKERS", "4") };
         assert_eq!(worker_threads(), 4);
+        // SAFETY: single-test env check for POLARIS_WORKERS.
+        unsafe { std::env::set_var("POLARIS_WORKERS", "8") };
+        assert_eq!(worker_threads(), 8);
         // SAFETY: cleanup POLARIS_WORKERS after test.
         unsafe { std::env::remove_var("POLARIS_WORKERS") };
     }

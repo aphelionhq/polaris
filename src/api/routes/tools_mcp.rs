@@ -520,19 +520,19 @@ async fn gateway_get() -> Response {
     .into_response()
 }
 
-fn is_authorized(db: &rusqlite::Connection, headers: &HeaderMap) -> bool {
+async fn is_authorized(db: &sqlx::PgPool, headers: &HeaderMap) -> bool {
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if let Some(bearer) = auth.strip_prefix("Bearer ") {
-        let ok: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM apiKeys WHERE key = ?1 AND (isActive IS NULL OR isActive != 0))",
-                [bearer],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM apiKeys WHERE key = $1 AND (isActive IS NULL OR isActive != 0))",
+        )
+        .bind(bearer)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false);
         if ok {
             return true;
         }
@@ -540,39 +540,37 @@ fn is_authorized(db: &rusqlite::Connection, headers: &HeaderMap) -> bool {
     false
 }
 
-fn run_tool(db: &rusqlite::Connection, name: &str, args: &Value) -> Result<Value, String> {
+async fn run_tool(db: &sqlx::PgPool, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "list_providers" => {
             let active_only = args["activeOnly"].as_bool().unwrap_or(false);
-            let mut stmt = db
-                .prepare("SELECT id, provider, authType, name, isActive, providerSpecificData FROM providerConnections")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let id: String = row.get(0)?;
-                    let provider: String = row.get(1)?;
-                    let auth_type: Option<String> = row.get(2)?;
-                    let name: Option<String> = row.get(3)?;
-                    let is_active: Option<i64> = row.get(4)?;
-                    let extra_raw: Option<String> = row.get(5)?;
-                    Ok((id, provider, auth_type, name, is_active, extra_raw))
-                })
+            let rows: Vec<(String, String, Option<String>, Option<String>, Option<i64>, String)> =
+                sqlx::query_as(
+                    "SELECT id, provider, authType, name, isActive, data FROM providerConnections",
+                )
+                .fetch_all(db)
+                .await
                 .map_err(|e| e.to_string())?;
             let mut list = Vec::new();
-            for r in rows.flatten() {
-                let active = r.4.unwrap_or(1) != 0;
+            for (id, provider, auth_type, cname, is_active, raw_data) in rows {
+                let active = is_active.unwrap_or(1) != 0;
                 if active_only && !active {
                     continue;
                 }
-                let test_status = r
-                    .5
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|v| v["testStatus"].as_str().map(str::to_owned));
+                let parsed = serde_json::from_str::<Value>(&raw_data).ok();
+                let test_status = parsed
+                    .as_ref()
+                    .and_then(|v| {
+                        v["testStatus"]
+                            .as_str()
+                            .or_else(|| v["providerSpecificData"]["testStatus"].as_str())
+                            .map(str::to_owned)
+                    });
                 list.push(json!({
-                    "id": r.0,
-                    "provider": r.1,
-                    "authType": r.2,
-                    "name": r.3,
+                    "id": id,
+                    "provider": provider,
+                    "authType": auth_type,
+                    "name": cname,
                     "isActive": active,
                     "testStatus": test_status,
                 }));
@@ -580,55 +578,44 @@ fn run_tool(db: &rusqlite::Connection, name: &str, args: &Value) -> Result<Value
             Ok(json!({ "count": list.len(), "providers": list }))
         }
         "list_combos" => {
-            let mut stmt = db
-                .prepare("SELECT id, name, kind, models FROM combos")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let id: String = row.get(0)?;
-                    let name: String = row.get(1)?;
-                    let kind: Option<String> = row.get(2)?;
-                    let models_raw: Option<String> = row.get(3)?;
-                    Ok((id, name, kind, models_raw))
-                })
-                .map_err(|e| e.to_string())?;
+            let rows: Vec<(String, String, Option<String>, Option<String>)> =
+                sqlx::query_as("SELECT id, name, kind, models FROM combos")
+                    .fetch_all(db)
+                    .await
+                    .map_err(|e| e.to_string())?;
             let mut combos = Vec::new();
-            for r in rows.flatten() {
-                let models: Value = r
-                    .3
+            for (id, cname, kind, models_raw) in rows {
+                let models: Value = models_raw
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!([]));
                 combos.push(json!({
-                    "id": r.0,
-                    "name": r.1,
-                    "kind": r.2,
+                    "id": id,
+                    "name": cname,
+                    "kind": kind,
                     "models": models,
                 }));
             }
             Ok(json!({ "count": combos.len(), "combos": combos }))
         }
         "health_summary" => {
-            let mut stmt = db
-                .prepare("SELECT provider, authType, isActive, lastError FROM providerConnections")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
+            let rows: Vec<(String, Option<String>, Option<i64>, String)> = sqlx::query_as(
+                "SELECT provider, authType, isActive, data FROM providerConnections",
+            )
+            .fetch_all(db)
+            .await
+            .map_err(|e| e.to_string())?;
             let mut map: HashMap<(String, Option<String>), (i64, i64, i64)> = HashMap::new();
-            for (provider, auth_type, is_active, last_err) in rows.flatten() {
+            for (provider, auth_type, is_active, raw_data) in rows {
                 let entry = map.entry((provider, auth_type)).or_insert((0, 0, 0));
                 entry.0 += 1;
                 if is_active.unwrap_or(1) != 0 {
                     entry.1 += 1;
                 }
-                if last_err.is_some_and(|e| !e.is_empty()) {
+                let has_err = serde_json::from_str::<Value>(&raw_data)
+                    .ok()
+                    .and_then(|v| v["lastError"].as_str().map(|s| !s.is_empty()))
+                    .unwrap_or(false);
+                if has_err {
                     entry.2 += 1;
                 }
             }
@@ -659,8 +646,7 @@ async fn gateway_post(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let db = s.db.lock().unwrap();
-    if !is_authorized(&db, &headers) {
+    if !is_authorized(&s.db, &headers).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -721,7 +707,7 @@ async fn gateway_post(
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");
             let args = &req["params"]["arguments"];
-            match run_tool(&db, name, args) {
+            match run_tool(&s.db, name, args).await {
                 Ok(result) => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -754,25 +740,28 @@ mod tests {
     use crate::api::executor::HttpExecutor;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use rusqlite::Connection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_app() -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&db).unwrap();
-        db.execute(
+    async fn test_app() -> Router {
+        let db = crate::db::test_pool().await;
+        sqlx::query(
             "INSERT INTO apiKeys (id, name, key, isActive, createdAt) VALUES ('k1', 'test', 'sk-test-123', 1, '2026-01-01T00:00:00Z')",
-            [],
         )
+        .execute(&db)
+        .await
         .unwrap();
-        let state = AppState::new(Arc::new(Mutex::new(db)), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+        let state = AppState::new(
+            db,
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         router().with_state(state)
     }
 
     #[tokio::test]
     async fn gateway_auth_and_tools_work() {
-        let app = test_app();
+        let app = test_app().await;
 
         let r = app
             .clone()
@@ -820,7 +809,7 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_unknown_returns_404() {
-        let app = test_app();
+        let app = test_app().await;
         let r = app
             .clone()
             .oneshot(Request::get("/api/mcp/unknown/sse").body(Body::empty()).unwrap())
@@ -847,7 +836,7 @@ mod tests {
             args: &[],
         });
 
-        let app = test_app();
+        let app = test_app().await;
         let res = app
             .clone()
             .oneshot(Request::get("/api/mcp/echo/sse").body(Body::empty()).unwrap())

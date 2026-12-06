@@ -11,9 +11,9 @@ use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -64,13 +64,6 @@ fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref())
 }
 
-fn now_iso(db: &Connection) -> String {
-    db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
-        r.get(0)
-    })
-    .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".to_string())
-}
-
 fn store_session(state: String, session: OAuthSession) {
     if let Ok(mut map) = sessions().lock() {
         map.retain(|_, s| s.created_at.elapsed() < Duration::from_secs(900));
@@ -91,16 +84,21 @@ fn canonical_oauth_provider(provider: &str) -> &str {
     if provider == "kimi-coding" { "kimi" } else { provider }
 }
 
-fn reconnect_lookup_error(db: &Connection, provider: &str, reconnect_id: Option<&str>) -> Option<Response> {
+async fn reconnect_lookup_error(
+    db: &PgPool,
+    provider: &str,
+    reconnect_id: Option<&str>,
+) -> Option<Response> {
     let target_id = reconnect_id?;
     let expected = canonical_oauth_provider(provider);
-    let found = db
-        .query_row(
-            "SELECT provider FROM providerConnections WHERE id=?1",
-            [target_id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok();
+    let found = sqlx::query_scalar::<_, String>(
+        "SELECT provider FROM providerConnections WHERE id = $1",
+    )
+    .bind(target_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
     if found.as_deref() == Some(expected) {
         None
     } else {
@@ -115,8 +113,8 @@ fn reconnect_lookup_error(db: &Connection, provider: &str, reconnect_id: Option<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reconnect_oauth_connection(
-    db: &Connection,
+async fn reconnect_oauth_connection(
+    db: &PgPool,
     connection_id: &str,
     provider: &str,
     access_token: Option<&str>,
@@ -125,29 +123,21 @@ fn reconnect_oauth_connection(
     email: Option<&str>,
     display_name: Option<&str>,
     provider_specific: Value,
-) -> rusqlite::Result<Value> {
+) -> sqlx::Result<Value> {
     let canonical = canonical_oauth_provider(provider);
-    let (row_provider, raw_data, row_email): (String, String, Option<String>) = db.query_row(
-        "SELECT provider, data, email FROM providerConnections WHERE id=?1",
-        [connection_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let (row_provider, raw_data, row_email): (String, String, Option<String>) =
+        sqlx::query_as("SELECT provider, data, email FROM providerConnections WHERE id = $1")
+            .bind(connection_id)
+            .fetch_one(db)
+            .await?;
     if row_provider != canonical {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+        return Err(sqlx::Error::RowNotFound);
     }
-    let now = now_iso(db);
-    let expires_at = expires_in.and_then(|secs| {
-        db.query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('%+d seconds',?1))",
-            [secs],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
-    });
+    let now = crate::db::now_iso();
+    let expires_at = expires_in.map(crate::db::iso_offset_secs);
     let mut data = crate::crypto::parse_data(&raw_data).unwrap_or_else(|| json!({}));
     let Some(obj) = data.as_object_mut() else {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(sqlx::Error::Protocol("invalid connection data".into()));
     };
     obj.retain(|k, _| !k.starts_with("modelLock_"));
     for k in ["lastError", "errorCode", "lastErrorAt", "rateLimitedUntil", "quarantinedAt", "quarantineReason"] {
@@ -197,10 +187,13 @@ fn reconnect_oauth_connection(
         .map(str::to_owned);
     let mut stored = data;
     crate::crypto::encrypt_fields(&mut stored);
-    db.execute(
-        "UPDATE providerConnections SET email=?1, updatedAt=?2, data=?3 WHERE id=?4",
-        params![final_email, now, stored.to_string(), connection_id],
-    )?;
+    sqlx::query("UPDATE providerConnections SET email = $1, updatedAt = $2, data = $3 WHERE id = $4")
+        .bind(&final_email)
+        .bind(&now)
+        .bind(stored.to_string())
+        .bind(connection_id)
+        .execute(db)
+        .await?;
     Ok(json!({
         "id": connection_id,
         "provider": canonical,
@@ -209,8 +202,9 @@ fn reconnect_oauth_connection(
     }))
 }
 
-pub(crate) fn save_oauth_connection(
-    db: &Connection,
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_oauth_connection(
+    db: &PgPool,
     provider: &str,
     auth_type: &str,
     access_token: Option<&str>,
@@ -219,23 +213,16 @@ pub(crate) fn save_oauth_connection(
     email: Option<&str>,
     display_name: Option<&str>,
     provider_specific: Value,
-) -> rusqlite::Result<Value> {
+) -> sqlx::Result<Value> {
     let id = format!("conn-{}", random_b64(9));
-    let now = now_iso(db);
-    let expires_at = expires_in.and_then(|secs| {
-        db.query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',printf('%+d seconds',?1))",
-            [secs],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
-    });
-    let pool_size: i64 = db.query_row(
-        "SELECT COUNT(*) FROM providerConnections WHERE provider=?1",
-        [provider],
-        |r| r.get(0),
-    )?;
+    let now = crate::db::now_iso();
+    let expires_at = expires_in.map(crate::db::iso_offset_secs);
+    let pool_size: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM providerConnections WHERE provider = $1",
+    )
+    .bind(provider)
+    .fetch_one(db)
+    .await?;
     let fallback_name = format!("Account {}", pool_size + 1);
     let name = if provider == "github" {
         provider_specific["githubLogin"]
@@ -247,11 +234,12 @@ pub(crate) fn save_oauth_connection(
     }
     .filter(|s| !s.is_empty())
     .unwrap_or(&fallback_name);
-    let priority: i64 = db.query_row(
-        "SELECT COALESCE(MAX(priority),0)+1 FROM providerConnections WHERE provider=?1",
-        [provider],
-        |r| r.get(0),
-    )?;
+    let priority: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(priority), 0)::bigint + 1 FROM providerConnections WHERE provider = $1",
+    )
+    .bind(provider)
+    .fetch_one(db)
+    .await?;
     let mut data = json!({
         "id": id,
         "provider": provider,
@@ -279,20 +267,20 @@ pub(crate) fn save_oauth_connection(
     }
 
     crate::crypto::encrypt_fields(&mut data);
-    db.execute(
+    sqlx::query(
         "INSERT INTO providerConnections(id, provider, authType, name, email, isActive, createdAt, updatedAt, data, priority)
-         VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, ?7, ?8)",
-        params![
-            id,
-            provider,
-            auth_type,
-            name,
-            email,
-            now,
-            data.to_string(),
-            priority
-        ],
-    )?;
+         VALUES($1, $2, $3, $4, $5, 1, $6, $6, $7, $8)",
+    )
+    .bind(&id)
+    .bind(provider)
+    .bind(auth_type)
+    .bind(name)
+    .bind(email)
+    .bind(&now)
+    .bind(data.to_string())
+    .bind(priority)
+    .execute(db)
+    .await?;
 
     Ok(json!({
         "id": id,
@@ -535,11 +523,11 @@ fn decode_jwt_payload(jwt: &str) -> Option<Value> {
 }
 
 #[cfg(test)]
-fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
-    save_device_result_with_reconnect(app, provider, v, None)
+async fn save_device_result(app: &AppState, provider: &str, v: Value) -> Response {
+    save_device_result_with_reconnect(app, provider, v, None).await
 }
 
-fn save_device_result_with_reconnect(
+async fn save_device_result_with_reconnect(
     app: &AppState,
     provider: &str,
     v: Value,
@@ -552,45 +540,51 @@ fn save_device_result_with_reconnect(
         return Json(json!({"success":false,"error":"no_access_token","pending":false}))
             .into_response();
     };
-    let db = app.db.lock().unwrap();
     let pid = canonical_oauth_provider(provider);
     let psd = v["providerSpecificData"]
         .as_object()
         .map(|m| Value::Object(m.clone()))
         .unwrap_or(json!({}));
     let save_res = match reconnect_id {
-        Some(target_id) => reconnect_oauth_connection(
-            &db,
-            target_id,
-            pid,
-            Some(access),
-            v["refresh_token"].as_str(),
-            v["expires_in"].as_i64(),
-            v["email"].as_str().filter(|s| !s.is_empty()),
-            v["displayName"].as_str().filter(|s| !s.is_empty()),
-            psd,
-        ),
-        None => save_oauth_connection(
-            &db,
-            pid,
-            "oauth",
-            Some(access),
-            v["refresh_token"].as_str(),
-            v["expires_in"].as_i64(),
-            v["email"].as_str().filter(|s| !s.is_empty()),
-            v["displayName"].as_str().filter(|s| !s.is_empty()),
-            psd,
-        ),
+        Some(target_id) => {
+            reconnect_oauth_connection(
+                &app.db,
+                target_id,
+                pid,
+                Some(access),
+                v["refresh_token"].as_str(),
+                v["expires_in"].as_i64(),
+                v["email"].as_str().filter(|s| !s.is_empty()),
+                v["displayName"].as_str().filter(|s| !s.is_empty()),
+                psd,
+            )
+            .await
+        }
+        None => {
+            save_oauth_connection(
+                &app.db,
+                pid,
+                "oauth",
+                Some(access),
+                v["refresh_token"].as_str(),
+                v["expires_in"].as_i64(),
+                v["email"].as_str().filter(|s| !s.is_empty()),
+                v["displayName"].as_str().filter(|s| !s.is_empty()),
+                psd,
+            )
+            .await
+        }
     };
     match save_res {
         Ok(connection) => {
-            let result = (|| -> rusqlite::Result<()> {
+            let result: sqlx::Result<()> = async {
                 let id = connection["id"].as_str().unwrap();
-                let raw: String = db.query_row(
-                    "SELECT data FROM providerConnections WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )?;
+                let raw: String = sqlx::query_scalar(
+                    "SELECT data FROM providerConnections WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&app.db)
+                .await?;
                 let mut data = crate::crypto::parse_data(&raw).unwrap_or(json!({}));
                 for (from, to) in [
                     ("projectId", "projectId"),
@@ -605,15 +599,17 @@ fn save_device_result_with_reconnect(
                     }
                 }
                 if pid == "codex" {
-                    data["lastRefreshAt"] = json!(now_iso(&db));
+                    data["lastRefreshAt"] = json!(crate::db::now_iso());
                 }
                 crate::crypto::encrypt_fields(&mut data);
-                db.execute(
-                    "UPDATE providerConnections SET data=?1 WHERE id=?2",
-                    params![data.to_string(), id],
-                )?;
+                sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2")
+                    .bind(data.to_string())
+                    .bind(id)
+                    .execute(&app.db)
+                    .await?;
                 Ok(())
-            })();
+            }
+            .await;
             match result {
                 Ok(()) => Json(json!({"success":true,"connection":connection})).into_response(),
                 Err(_) => (
@@ -623,7 +619,7 @@ fn save_device_result_with_reconnect(
                     .into_response(),
             }
         }
-        Err(rusqlite::Error::QueryReturnedNoRows) => (
+        Err(sqlx::Error::RowNotFound) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error":"Connection to reconnect not found for this provider"})),
         )
@@ -647,10 +643,10 @@ async fn finish_tokens_with_reconnect(
     reconnect_id: Option<&str>,
 ) -> Response {
     if v["error"].is_string() {
-        return save_device_result_with_reconnect(app, provider, v, reconnect_id);
+        return save_device_result_with_reconnect(app, provider, v, reconnect_id).await;
     }
     match crate::oauth::identity::enrich(provider,v).await {
-        Ok(v) => save_device_result_with_reconnect(app, provider, v, reconnect_id),
+        Ok(v) => save_device_result_with_reconnect(app, provider, v, reconnect_id).await,
         Err(e) => (StatusCode::BAD_GATEWAY,Json(json!({"success":false,"error":"exchange_failed","errorDescription":e.to_string(),"fatal":true}))).into_response(),
     }
 }
@@ -677,10 +673,8 @@ async fn oauth_post(
     match action.as_str() {
         "exchange" => {
             if let Some(target_id) = reconnect_id
-                && let Some(err_resp) = {
-                    let db = state_app.db.lock().unwrap();
-                    reconnect_lookup_error(&db, &provider, Some(target_id))
-                }
+                && let Some(err_resp) =
+                    reconnect_lookup_error(&state_app.db, &provider, Some(target_id)).await
             {
                 return err_resp;
             }
@@ -695,36 +689,41 @@ async fn oauth_post(
                 if let Some(plan) = claims.get("plan_type").and_then(Value::as_str) {
                     psd["chatgptPlanType"] = json!(plan);
                 }
-                let db = state_app.db.lock().unwrap();
                 let res = match reconnect_id {
-                    Some(target_id) => reconnect_oauth_connection(
-                        &db,
-                        target_id,
-                        &provider,
-                        Some(code),
-                        None,
-                        None,
-                        email,
-                        None,
-                        psd,
-                    ),
-                    None => save_oauth_connection(
-                        &db,
-                        canonical_oauth_provider(&provider),
-                        "access_token",
-                        Some(code),
-                        None,
-                        None,
-                        email,
-                        None,
-                        psd,
-                    ),
+                    Some(target_id) => {
+                        reconnect_oauth_connection(
+                            &state_app.db,
+                            target_id,
+                            &provider,
+                            Some(code),
+                            None,
+                            None,
+                            email,
+                            None,
+                            psd,
+                        )
+                        .await
+                    }
+                    None => {
+                        save_oauth_connection(
+                            &state_app.db,
+                            canonical_oauth_provider(&provider),
+                            "access_token",
+                            Some(code),
+                            None,
+                            None,
+                            email,
+                            None,
+                            psd,
+                        )
+                        .await
+                    }
                 };
                 return match res {
                     Ok(conn) => {
                         Json(json!({ "success": true, "connection": conn })).into_response()
                     }
-                    Err(rusqlite::Error::QueryReturnedNoRows) => (
+                    Err(sqlx::Error::RowNotFound) => (
                         StatusCode::NOT_FOUND,
                         Json(json!({ "error": "Connection to reconnect not found for this provider" })),
                     )
@@ -816,7 +815,7 @@ async fn oauth_post(
                 )
                 .await
                 {
-                    Ok(v) => save_device_result_with_reconnect(&state_app, &provider, v, reconnect_id),
+                    Ok(v) => save_device_result_with_reconnect(&state_app, &provider, v, reconnect_id).await,
                     Err(e) => (
                         StatusCode::BAD_GATEWAY,
                         Json(json!({"error":e.to_string()})),
@@ -851,10 +850,8 @@ async fn oauth_post(
         }
         "poll" => {
             if let Some(target_id) = reconnect_id
-                && let Some(err_resp) = {
-                    let db = state_app.db.lock().unwrap();
-                    reconnect_lookup_error(&db, &provider, Some(target_id))
-                }
+                && let Some(err_resp) =
+                    reconnect_lookup_error(&state_app.db, &provider, Some(target_id)).await
             {
                 return err_resp;
             }
@@ -969,23 +966,21 @@ mod tests {
     use super::*;
     use crate::api::executor::HttpExecutor;
     use axum::{body::Body, body::to_bytes, http::Request};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn cline_exchange_survives_missing_session_and_keeps_identity() {
-        let (app, db) = test_app();
+        let (app, db) = test_app().await;
         let code = base64::engine::general_purpose::STANDARD.encode(r#"{"accessToken":"test-token","refreshToken":"test-refresh","email":"u@example.com","firstName":"User"}"#);
         let response = app.oneshot(Request::post("/api/oauth/cline/exchange").header("content-type","application/json").body(Body::from(json!({"code":code,"state":"session-lost-after-restart","redirectUri":"http://localhost/callback"}).to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let db = db.lock().unwrap();
-        let (name, email, priority, raw): (String, String, i64, String) = db
-            .query_row(
-                "SELECT name,email,priority,data FROM providerConnections",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
+        let (name, email, priority, raw): (String, String, i64, String) = sqlx::query_as(
+            "SELECT name, email, priority, data FROM providerConnections",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(name, "u@example.com");
         assert_eq!(email, "u@example.com");
         assert_eq!(priority, 1);
@@ -994,26 +989,29 @@ mod tests {
         assert!(data["expiresAt"].as_str().unwrap().contains('T'));
     }
 
-    #[test]
-    fn mapped_project_api_key_and_priority_are_persisted() {
-        let (_, db) = test_app();
-        let state = AppState::new(db.clone(), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    #[tokio::test]
+    async fn mapped_project_api_key_and_priority_are_persisted() {
+        let (_, db) = test_app().await;
+        let state = AppState::new(
+            db.clone(),
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         for _ in 0..2 {
             let response = save_device_result(
                 &state,
                 "antigravity",
                 json!({"access_token":"test-token","email":"u@example.com","projectId":"project","apiKey":"test-key","expires_in":3600,"scope":"scope","providerSpecificData":{"tierId":"tier"}}),
-            );
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::OK);
         }
-        let db = db.lock().unwrap();
-        let (priority, raw): (i64, String) = db
-            .query_row(
-                "SELECT priority,data FROM providerConnections ORDER BY priority DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (priority, raw): (i64, String) = sqlx::query_as(
+            "SELECT priority, data FROM providerConnections ORDER BY priority DESC LIMIT 1",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(priority, 2);
         let v = crate::crypto::parse_data(&raw).unwrap();
         assert_eq!(v["projectId"], "project");
@@ -1022,11 +1020,13 @@ mod tests {
         assert_eq!(v["providerSpecificData"]["tierId"], "tier");
     }
 
-    fn test_app() -> (Router, Arc<Mutex<Connection>>) {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::migrate(&conn).unwrap();
-        let db = Arc::new(Mutex::new(conn));
-        let state = AppState::new(Arc::clone(&db), Arc::new(HttpExecutor(reqwest::Client::new())), None);
+    async fn test_app() -> (Router, PgPool) {
+        let db = crate::db::test_pool().await;
+        let state = AppState::new(
+            db.clone(),
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
+            None,
+        );
         let app = Router::new()
             .merge(public_router())
             .merge(router())
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorize_generates_state_and_callback_rejects_mismatch() {
-        let (app, _db) = test_app();
+        let (app, _db) = test_app().await;
         let res = app
             .clone()
             .oneshot(
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[tokio::test]
     async fn exchange_jwt_creates_access_token_connection() {
-        let (app, db) = test_app();
+        let (app, db) = test_app().await;
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
         let payload = URL_SAFE_NO_PAD.encode(r#"{"email":"u@example.com","account_id":"acc-1"}"#);
         let jwt = format!("{header}.{payload}.sig");
@@ -1103,24 +1103,22 @@ mod tests {
         assert_eq!(v["success"], true);
         assert_eq!(v["connection"]["email"], "u@example.com");
 
-        let count: i64 = db
-            .lock()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM providerConnections", [], |r| r.get(0))
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM providerConnections")
+            .fetch_one(&db)
+            .await
             .unwrap();
         assert_eq!(count, 1);
     }
 
     #[tokio::test]
     async fn reconnect_updates_connection_in_place_and_rejects_cross_provider() {
-        let (app, db) = test_app();
+        let (app, db) = test_app().await;
         let state_app = AppState::new(
-            Arc::clone(&db),
-            Arc::new(crate::api::executor::HttpExecutor(reqwest::Client::new())),
+            db.clone(),
+            Arc::new(HttpExecutor::with_client(reqwest::Client::new())),
             None,
         );
         {
-            let conn = db.lock().unwrap();
             let seed = json!({
                 "id": "conn-keep-1",
                 "provider": "codex",
@@ -1136,11 +1134,13 @@ mod tests {
                 "providerSpecificData": { "proxyPoolId": "pool-a" }
             })
             .to_string();
-            conn.execute(
+            sqlx::query(
                 "INSERT INTO providerConnections(id,provider,authType,name,email,isActive,createdAt,updatedAt,data,priority)
-                 VALUES('conn-keep-1','codex','oauth','my-codex-main','old@example.com',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',?1,7)",
-                [seed],
+                 VALUES('conn-keep-1','codex','oauth','my-codex-main','old@example.com',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',$1,7)",
             )
+            .bind(seed)
+            .execute(&db)
+            .await
             .unwrap();
             let kimi_seed = json!({
                 "id": "conn-kimi-1",
@@ -1154,11 +1154,13 @@ mod tests {
                 "accessToken": "old-kimi"
             })
             .to_string();
-            conn.execute(
+            sqlx::query(
                 "INSERT INTO providerConnections(id,provider,authType,name,email,isActive,createdAt,updatedAt,data,priority)
-                 VALUES('conn-kimi-1','kimi','oauth','my-kimi','k@example.com',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',?1,2)",
-                [kimi_seed],
+                 VALUES('conn-kimi-1','kimi','oauth','my-kimi','k@example.com',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',$1,2)",
             )
+            .bind(kimi_seed)
+            .execute(&db)
+            .await
             .unwrap();
         }
 
@@ -1203,14 +1205,19 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         {
-            let conn = db.lock().unwrap();
-            let count: i64 = conn.query_row("SELECT COUNT(*) FROM providerConnections WHERE provider='codex'", [], |r| r.get(0)).unwrap();
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM providerConnections WHERE provider='codex'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
             assert_eq!(count, 1);
-            let (name, prio, raw): (String, i64, String) = conn.query_row(
+            let (name, prio, raw): (String, i64, String) = sqlx::query_as(
                 "SELECT name, priority, data FROM providerConnections WHERE id='conn-keep-1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            ).unwrap();
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
             assert_eq!(name, "my-codex-main");
             assert_eq!(prio, 7);
             let parsed = crate::crypto::parse_data(&raw).unwrap();
@@ -1227,13 +1234,15 @@ mod tests {
             "kimi-coding",
             json!({"access_token": "kimi-fresh", "refresh_token": "kimi-r2", "expires_in": 3600}),
             Some("conn-kimi-1"),
-        );
+        )
+        .await;
         assert_eq!(poll_resp.status(), StatusCode::OK);
-        let kimi_raw: String = db
-            .lock()
-            .unwrap()
-            .query_row("SELECT data FROM providerConnections WHERE id='conn-kimi-1'", [], |r| r.get(0))
-            .unwrap();
+        let kimi_raw: String = sqlx::query_scalar(
+            "SELECT data FROM providerConnections WHERE id='conn-kimi-1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         let kimi_parsed = crate::crypto::parse_data(&kimi_raw).unwrap();
         assert_eq!(kimi_parsed["accessToken"], "kimi-fresh");
         assert!(kimi_parsed.get("modelLock___all").is_none());

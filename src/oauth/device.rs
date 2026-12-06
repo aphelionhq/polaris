@@ -323,21 +323,10 @@ fn poll_request(c: &Client, p: &str, payload: &Value) -> Result<RequestBuilder> 
     }
 }
 fn qoder_expiry(v: &Value) -> i64 {
-    let db = rusqlite::Connection::open_in_memory().ok();
     let at = v["expires_at"]
         .as_f64()
         .or_else(|| v["expires_at"].as_str().and_then(|s| s.parse().ok()))
-        .or_else(|| {
-            db.and_then(|db| {
-                db.query_row(
-                    "SELECT (julianday(?1)-2440587.5)*86400000",
-                    [text(v, "expires_at")],
-                    |r| r.get::<_, Option<f64>>(0),
-                )
-                .ok()
-                .flatten()
-            })
-        });
+        .or_else(|| crate::db::unix_millis_of(text(v, "expires_at")));
     at.map(|ms| ((ms - crate::routing::classify::now_ms() as f64) / 1000.0).floor() as i64)
         .unwrap_or_else(|| v["expires_in"].as_i64().unwrap_or(30 * 86400))
         .max(86400)

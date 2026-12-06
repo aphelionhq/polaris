@@ -26,9 +26,8 @@ fn candidates<'a>(quotas: &'a Value, model: &str) -> Vec<&'a Value> {
     keys.into_iter().filter_map(|k| quotas.get(k)).collect()
 }
 fn active_exhausted(q: &Value) -> bool {
-    q["remainingPercentage"].as_f64().is_some_and(|n| n <= 0.0) && q["resetAt"].as_str().is_none_or(|s| {
-        rusqlite::Connection::open_in_memory().ok().and_then(|db| db.query_row("SELECT julianday(?1)>julianday('now')", [s], |r| r.get::<_, Option<bool>>(0)).ok().flatten()).unwrap_or(false)
-    })
+    q["remainingPercentage"].as_f64().is_some_and(|n| n <= 0.0)
+        && q["resetAt"].as_str().is_none_or(crate::db::is_future)
 }
 pub fn blocked(id: &str, model: &str) -> bool {
     let Ok(cache) = cache().lock() else { return false };
@@ -38,8 +37,14 @@ pub fn blocked(id: &str, model: &str) -> bool {
 pub fn reset_seconds(id: &str, model: &str) -> Option<u64> {
     let cache = cache().lock().ok()?;
     let e = cache.get(id)?;
-    let db = rusqlite::Connection::open_in_memory().ok()?;
-    candidates(&e.quotas, model).into_iter().filter(|q| active_exhausted(q)).filter_map(|q| q["resetAt"].as_str()).filter_map(|s| db.query_row("SELECT CAST((julianday(?1)-julianday('now'))*86400 AS INTEGER)", [s], |r| r.get::<_, Option<i64>>(0)).ok().flatten()).filter(|s| *s > 0).map(|s| s as u64 + 1).max()
+    candidates(&e.quotas, model)
+        .into_iter()
+        .filter(|q| active_exhausted(q))
+        .filter_map(|q| q["resetAt"].as_str())
+        .filter_map(crate::db::seconds_until)
+        .filter(|s| *s > 0.0)
+        .map(|s| (s as u64) + 1)
+        .max()
 }
 pub fn clear(id: &str, model: &str) {
     if let Ok(mut cache) = cache().lock() && let Some(e) = cache.get_mut(id) { e.strikes.remove(model); e.blocks.remove(model); }

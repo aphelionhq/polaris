@@ -47,25 +47,27 @@ fn distribution(values: &mut [f64]) -> Distribution {
         p95: percentile(values, 95.0),
     }
 }
-pub fn get_latency_stats(
-    db: &rusqlite::Connection,
+pub async fn get_latency_stats(
+    pool: &sqlx::PgPool,
     since: Option<&str>,
     limit: i64,
-) -> rusqlite::Result<LatencyStats> {
-    let sql = if since.is_some() {
-        "SELECT data FROM requestDetails WHERE timestamp >= ?1 ORDER BY timestamp DESC LIMIT ?2"
+) -> sqlx::Result<LatencyStats> {
+    let data_rows: Vec<String> = if let Some(since) = since {
+        sqlx::query_scalar(
+            "SELECT data FROM requestDetails WHERE timestamp >= $1 ORDER BY timestamp DESC LIMIT $2",
+        )
+        .bind(since)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
     } else {
-        "SELECT data FROM requestDetails ORDER BY timestamp DESC LIMIT ?1"
-    };
-    let mut statement = db.prepare(sql)?;
-    let mut query = if let Some(since) = since {
-        statement.query(rusqlite::params![since, limit])?
-    } else {
-        statement.query(rusqlite::params![limit])?
+        sqlx::query_scalar("SELECT data FROM requestDetails ORDER BY timestamp DESC LIMIT $1")
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
     };
     let mut rows = Vec::new();
-    while let Some(row) = query.next()? {
-        let data: String = row.get(0)?;
+    for data in data_rows {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
             let number = |v: &serde_json::Value| {
                 v.as_f64()
@@ -129,30 +131,33 @@ pub fn compute_latency_stats(rows: &[LatencyRow]) -> LatencyStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn database_filters_limits_and_skips_invalid_json() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE requestDetails (timestamp TEXT, data TEXT);")
-            .unwrap();
-        for (timestamp, data) in [
+    #[tokio::test]
+    async fn database_filters_limits_and_skips_invalid_json() {
+        let pool = crate::db::test_pool().await;
+        for (idx, (timestamp, data)) in [
             ("2026-01-01", r#"{"provider":"a","latency":{"total":100}}"#),
             ("2026-01-02", "invalid"),
             (
                 "2026-01-03",
                 r#"{"provider":"b","latency":{"total":"200","ttft":20}}"#,
             ),
-        ] {
-            db.execute(
-                "INSERT INTO requestDetails VALUES (?1, ?2)",
-                rusqlite::params![timestamp, data],
-            )
-            .unwrap();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query("INSERT INTO requestDetails (id, timestamp, data) VALUES ($1, $2, $3)")
+                .bind(format!("lat-{idx}"))
+                .bind(timestamp)
+                .bind(data)
+                .execute(&pool)
+                .await
+                .unwrap();
         }
-        let stats = get_latency_stats(&db, Some("2026-01-02"), 10).unwrap();
+        let stats = get_latency_stats(&pool, Some("2026-01-02"), 10).await.unwrap();
         assert_eq!(stats.samples, 1);
         assert_eq!(stats.by_provider["b"].total_p50, Some(200.0));
-        assert_eq!(get_latency_stats(&db, None, 1).unwrap().samples, 1);
-        assert_eq!(get_latency_stats(&db, None, 2).unwrap().samples, 1);
+        assert_eq!(get_latency_stats(&pool, None, 1).await.unwrap().samples, 1);
+        assert_eq!(get_latency_stats(&pool, None, 2).await.unwrap().samples, 1);
     }
     #[test]
     fn nearest_rank_and_aggregation() {

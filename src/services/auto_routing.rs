@@ -3,8 +3,8 @@
 //! A client sends `auto:<intent>` as the model. Candidates come from providers with at least one
 //! active connection, scored by health tier, capabilities, context size, latency and free-ness.
 //! Ties break alphabetically. Per-provider queues are interleaved so failover spans providers.
-use rusqlite::Connection;
 use serde_json::Value;
+use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -297,18 +297,29 @@ fn free_provider_ids() -> &'static HashSet<String> {
 }
 
 /// Loads inputs from the DB and ranks. Empty when nothing is routable.
-pub fn build_auto_candidates(db: &Connection, intent: &str) -> Vec<String> {
-    let Ok(mut stmt) = db.prepare("SELECT provider,data FROM providerConnections WHERE isActive=1") else { return vec![] };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else { return vec![] };
+pub async fn build_auto_candidates(pool: &PgPool, intent: &str) -> Vec<String> {
+    let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT provider, data FROM providerConnections WHERE isActive = 1",
+    )
+    .fetch_all(pool)
+    .await
+    else {
+        return vec![];
+    };
     let connections: Vec<Conn> = rows
-        .flatten()
+        .into_iter()
         .filter_map(|(provider, raw)| crate::crypto::parse_data(&raw).map(|data| Conn { provider, data }))
         .collect();
 
     let mut disabled: HashMap<String, Vec<String>> = HashMap::new();
     for p in crate::providers::all() {
         for key in [p.id.as_str(), p.alias.as_str()] {
-            if let Some(list) = crate::db::kv_get(db, "disabledModels", key).ok().flatten().and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()) {
+            if let Some(list) = crate::db::kv_get(pool, "disabledModels", key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            {
                 disabled.insert(key.to_owned(), list);
             }
         }
@@ -316,9 +327,11 @@ pub fn build_auto_candidates(db: &Connection, intent: &str) -> Vec<String> {
 
     let now_ms = now_millis();
     let since = iso_ms(now_ms - LATENCY_WINDOW_MS);
-    let latency_by_provider: HashMap<String, f64> = crate::services::latency_stats::get_latency_stats(db, Some(&since), LATENCY_ROWS)
-        .map(|s| s.by_provider.into_iter().filter_map(|(p, v)| v.total_p50.map(|x| (p, x))).collect())
-        .unwrap_or_default();
+    let latency_by_provider: HashMap<String, f64> =
+        crate::services::latency_stats::get_latency_stats(pool, Some(&since), LATENCY_ROWS)
+            .await
+            .map(|s| s.by_provider.into_iter().filter_map(|(p, v)| v.total_p50.map(|x| (p, x))).collect())
+            .unwrap_or_default();
 
     let inputs = Inputs { connections, disabled, latency_by_provider, free_providers: free_provider_ids().clone() };
     rank_candidates(intent, &inputs, now_ms, AUTO_EXPLORATION_SHARE, None)
