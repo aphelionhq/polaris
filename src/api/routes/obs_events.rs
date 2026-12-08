@@ -45,35 +45,129 @@ fn app_uptime_sec() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs()
 }
 
-fn get_disk() -> Value {
+struct DiskInfo {
+    mount: String,
+    fs: String,
+    total_bytes: u64,
+    used_bytes: u64,
+    avail_bytes: u64,
+}
+
+fn is_ignored_mount(mount: &str) -> bool {
+    const IGNORED_EXACT: &[&str] = &["/boot", "/dev", "/proc", "/sys", "/run", "/etc", "/sbin", "/snap"];
+    const IGNORED_PREFIXES: &[&str] = &[
+        "/boot/",
+        "/dev/",
+        "/proc/",
+        "/sys/",
+        "/run/",
+        "/etc/",
+        "/sbin/",
+        "/snap/",
+        "/var/lib/docker/",
+        "/var/lib/containerd/",
+        "/System/Volumes/",
+    ];
+    IGNORED_EXACT.contains(&mount) || IGNORED_PREFIXES.iter().any(|p| mount.starts_with(p))
+}
+
+fn is_real_fs(fs: &str, mount: &str) -> bool {
+    if mount == "/" {
+        return true;
+    }
+    fs.starts_with("/dev/")
+        && !fs.starts_with("/dev/loop")
+        && !fs.starts_with("/dev/sr")
+        && !is_ignored_mount(mount)
+}
+
+fn mount_rank(mount: &str) -> (usize, usize, &str) {
+    if mount == "/" {
+        (0, 0, mount)
+    } else {
+        (mount.matches('/').count(), mount.len(), mount)
+    }
+}
+
+fn parse_df_disks(text: &str) -> Vec<DiskInfo> {
+    let mut by_fs: HashMap<String, DiskInfo> = HashMap::new();
+    for line in text.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let fs = parts[0];
+        let (Ok(total_kb), Ok(used_kb), Ok(avail_kb)) = (
+            parts[1].parse::<u64>(),
+            parts[2].parse::<u64>(),
+            parts[3].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if total_kb == 0 {
+            continue;
+        }
+        let mount = parts[5..].join(" ");
+        if !is_real_fs(fs, &mount) {
+            continue;
+        }
+        let candidate = DiskInfo {
+            mount,
+            fs: fs.to_string(),
+            total_bytes: total_kb * 1024,
+            used_bytes: used_kb * 1024,
+            avail_bytes: avail_kb * 1024,
+        };
+        match by_fs.get(fs) {
+            Some(existing) if mount_rank(&existing.mount) <= mount_rank(&candidate.mount) => {}
+            _ => {
+                by_fs.insert(fs.to_string(), candidate);
+            }
+        }
+    }
+
+    let mut disks: Vec<DiskInfo> = by_fs.into_values().collect();
+    if let Some(root_tuple) = disks
+        .iter()
+        .find(|d| d.mount == "/" && !d.fs.starts_with("/dev/"))
+        .map(|d| (d.total_bytes, d.used_bytes, d.avail_bytes))
+    {
+        disks.retain(|d| d.mount == "/" || (d.total_bytes, d.used_bytes, d.avail_bytes) != root_tuple);
+    }
+
+    disks.sort_by(|a, b| {
+        let rank_a = if a.mount == "/" { 0 } else { 1 };
+        let rank_b = if b.mount == "/" { 0 } else { 1 };
+        rank_a.cmp(&rank_b).then_with(|| a.mount.cmp(&b.mount))
+    });
+    disks
+}
+
+fn get_disks() -> Vec<DiskInfo> {
+    if let Ok(out) = std::process::Command::new("df").args(["-kP"]).output()
+        && out.status.success()
+    {
+        let parsed = parse_df_disks(&String::from_utf8_lossy(&out.stdout));
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
     let Ok(out) = std::process::Command::new("df").args(["-k", "/"]).output() else {
-        return Value::Null;
+        return Vec::new();
     };
     if !out.status.success() {
-        return Value::Null;
+        return Vec::new();
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let Some(last) = text.trim().lines().last() else {
-        return Value::Null;
-    };
-    let parts: Vec<&str> = last.split_whitespace().collect();
-    if parts.len() < 4 {
-        return Value::Null;
-    }
-    let (Ok(total), Ok(used), Ok(avail)) = (
-        parts[1].parse::<u64>(),
-        parts[2].parse::<u64>(),
-        parts[3].parse::<u64>(),
-    ) else {
-        return Value::Null;
-    };
-    if total == 0 {
-        return Value::Null;
-    }
+    parse_df_disks(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn disk_to_json(d: &DiskInfo) -> Value {
     json!({
-        "totalBytes": total * 1024,
-        "usedBytes": used * 1024,
-        "availBytes": avail * 1024,
+        "mount": d.mount,
+        "fs": d.fs,
+        "totalBytes": d.total_bytes,
+        "usedBytes": d.used_bytes,
+        "availBytes": d.avail_bytes,
     })
 }
 
@@ -321,7 +415,14 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
     let proc = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let (meminfo, loadavg, uptime) = (proc("/proc/meminfo"), proc("/proc/loadavg"), proc("/proc/uptime"));
     let load: Vec<f64> = loadavg.split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
-    let disk = tokio::task::spawn_blocking(get_disk).await.unwrap_or(Value::Null);
+    let disks = tokio::task::spawn_blocking(get_disks).await.unwrap_or_default();
+    let disk = disks
+        .iter()
+        .find(|d| d.mount == "/")
+        .or_else(|| disks.first())
+        .map(disk_to_json)
+        .unwrap_or(Value::Null);
+    let disks_json: Vec<Value> = disks.iter().map(disk_to_json).collect();
     let system = json!({
         "cpuModel": cpu_model(&proc("/proc/cpuinfo")),
         "cpuCores": cpu_cores,
@@ -329,6 +430,7 @@ async fn monitoring(State(state): State<AppState>) -> impl IntoResponse {
         "memTotalBytes": meminfo_bytes(&meminfo, "MemTotal"),
         "memFreeBytes": meminfo_bytes(&meminfo, "MemAvailable"),
         "disk": disk,
+        "disks": disks_json,
         "uptimeSec": uptime.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).map(|s| s as u64),
         "appUptimeSec": app_uptime_sec(),
         "os": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -541,6 +643,36 @@ mod tests {
         assert_eq!(meminfo_bytes(mem, "MemAvailable"), Some(1973064 * 1024));
         assert_eq!(meminfo_bytes("", "MemTotal"), None);
         assert_eq!(cpu_model("processor\t: 0\nmodel name\t: Common KVM processor\n").as_deref(), Some("Common KVM processor"));
+    }
+
+    #[test]
+    fn parse_df_disks_handles_container_and_host_partitions() {
+        let container_df = "\
+Filesystem           1024-blocks    Used Available Capacity Mounted on
+overlay               60782776  26971644  33794748  44% /
+tmpfs                    65536         0     65536   0% /dev
+shm                      65536         0     65536   0% /dev/shm
+/dev/sda1             60782776  26971644  33794748  44% /sbin/docker-init
+/dev/sdb              61611820   1237504  57212204   2% /data
+/dev/sdb              61611820   1237504  57212204   2% /app/ui
+/dev/sdb              61611820   1237504  57212204   2% /app/polaris
+/dev/sda1             60782776  26971644  33794748  44% /etc/hosts
+";
+        let disks = parse_df_disks(container_df);
+        let mounts: Vec<&str> = disks.iter().map(|d| d.mount.as_str()).collect();
+        assert_eq!(mounts, vec!["/", "/data"]);
+
+        let host_df = "\
+Filesystem     1024-blocks     Used Available Capacity Mounted on
+tmpfs               812676     8484    804192       2% /run
+/dev/sda1         60782776 26971644  33794748      45% /
+/dev/sda15          107356     6216    101140       6% /boot/efi
+/dev/sdb          61611820  1237504  57212204       3% /data
+/dev/loop0           33280    33280         0     100% /snap/snapd/28332
+";
+        let host_disks = parse_df_disks(host_df);
+        let host_mounts: Vec<&str> = host_disks.iter().map(|d| d.mount.as_str()).collect();
+        assert_eq!(host_mounts, vec!["/", "/data"]);
     }
 
     async fn test_app() -> (Router, PgPool) {
