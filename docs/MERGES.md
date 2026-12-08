@@ -58,3 +58,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #54 | `PLS-054/feat-claude-pricing-capabilities-catalog` | feat(claude): port OAuth fingerprint, catalog v3, capabilities, and pricing updates | 2026-12-06 |
 | #55 | `PLS-055/fix-antigravity-gemini-codex-executors` | fix(executors): port antigravity, gemini, codex, azure, and codebuddy updates | 2026-12-06 |
 | #56 | `PLS-056/feat-oauth-reconnect-ssrf-search` | feat(oauth): add reconnect in place, kiro error tests, and ssrf trusted origins | 2026-12-06 |
+| #62 | `PLS-061/fix-polaris-branding-flash` | fix(ui): rewrite 9router branding server-side to stop refresh flash | 2026-12-08 |
