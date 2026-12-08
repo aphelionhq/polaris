@@ -3,7 +3,19 @@
 
   var REPO_URL = "https://github.com/aphelion31/polaris";
 
+  var applying = false;
+
   function applyBranding() {
+    if (applying) return;
+    applying = true;
+    try {
+      applyBrandingInner();
+    } finally {
+      applying = false;
+    }
+  }
+
+  function applyBrandingInner() {
     if (document.title && document.title.indexOf("9Router") !== -1) {
       document.title = document.title.replace(/9Router/g, "Polaris");
     }
@@ -20,7 +32,9 @@
     }
 
     // Sidebar brand logo + title
-    var brandLinks = document.querySelectorAll('aside a[href="/dashboard/"], aside a[href="/dashboard"]');
+    var brandLinks = document.querySelectorAll(
+      'aside a[href="/dashboard/"], aside a[href="/dashboard"], aside a[href$="/dashboard/"], aside a[href$="/dashboard"]'
+    );
     for (var j = 0; j < brandLinks.length; j++) {
       var link = brandLinks[j];
       var icons = link.querySelectorAll("span.material-symbols-outlined");
@@ -42,11 +56,17 @@
     }
 
     // Login page logo + title
-    if (window.location && window.location.pathname.indexOf("/login") === 0) {
+    if (
+      window.location &&
+      (window.location.pathname.indexOf("/login") === 0 || /\/login(?:\/|$)/.test(window.location.pathname))
+    ) {
       var h1s = document.querySelectorAll("h1");
       for (var m = 0; m < h1s.length; m++) {
-        if (h1s[m].textContent && h1s[m].textContent.trim() === "9Router") {
-          h1s[m].textContent = "Polaris";
+        var h1Text = h1s[m].textContent ? h1s[m].textContent.trim() : "";
+        if (h1Text === "9Router" || h1Text === "Polaris") {
+          if (h1Text === "9Router") {
+            h1s[m].textContent = "Polaris";
+          }
           var parent = h1s[m].parentElement;
           if (parent && !parent.querySelector("img[data-polaris-login-logo]")) {
             var img = document.createElement("img");
@@ -78,14 +98,8 @@
   function init() {
     applyBranding();
     if (!document.body || typeof MutationObserver === "undefined") return;
-    var scheduled = false;
     var observer = new MutationObserver(function () {
-      if (scheduled) return;
-      scheduled = true;
-      window.requestAnimationFrame(function () {
-        scheduled = false;
-        applyBranding();
-      });
+      applyBranding();
     });
     observer.observe(document.body, { childList: true, subtree: true });
   }
