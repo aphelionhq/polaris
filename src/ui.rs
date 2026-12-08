@@ -186,6 +186,10 @@ fn rewrite_branding_js(input: &str) -> String {
         ("alt:'9Router'", "alt:'Polaris'"),
         ("children:\"9Router\"", "children:\"Polaris\""),
         ("children:'9Router'", "children:'Polaris'"),
+        (
+            r###"(0,a.jsxs)("div",{className:"flex flex-col gap-1.5",children:[(0,a.jsxs)("div",{className:"flex justify-between text-xs text-text-muted",children:[(0,a.jsx)("span",{children:"Disk /"}),(0,a.jsx)("span",{children:y.disk?`${u(y.disk.usedBytes)} / ${u(y.disk.totalBytes)}${null!==$?` (${$.toFixed(0)}%)`:""}`:"—"})]}),(0,a.jsx)(f,{pct:$})]})"###,
+            r###"(0,a.jsx)(a.Fragment,{children:(Array.isArray(y?.disks)&&y.disks.length?y.disks:[{mount:"/",...(y?.disk||{})}]).map((e,t)=>{let s=e&&e.totalBytes?e.usedBytes/e.totalBytes*100:null;return(0,a.jsxs)("div",{className:"flex flex-col gap-1.5",children:[(0,a.jsxs)("div",{className:"flex justify-between text-xs text-text-muted",children:[(0,a.jsx)("span",{children:`Disk ${e.mount||"/"}`}),(0,a.jsx)("span",{children:e&&e.totalBytes?`${u(e.usedBytes)} / ${u(e.totalBytes)}${null!==s?` (${s.toFixed(0)}%)`:""}`:"—"})]}),(0,a.jsx)(f,{pct:s})]},e.mount||t)})})"###,
+        ),
     ];
     let out = apply_replacements(input, PAIRS);
     replace_version_after(&out, "Built with Rust\",version:\"", '"')
@@ -382,6 +386,28 @@ mod tests {
             clean_resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "public, max-age=31536000, immutable"
         );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn serve_rewrites_dashboard_disk_widget_for_multi_partitions() {
+        let root = std::env::temp_dir().join(format!("pls-ui-disks-{}", std::process::id()));
+        let chunk = root.join("_next/static/chunks/app/(dashboard)/dashboard/page-cbd9f375bbd9a68c.js");
+        std::fs::create_dir_all(chunk.parent().unwrap()).unwrap();
+        std::fs::write(
+            &chunk,
+            r###"x=y.disk,(0,a.jsxs)("div",{className:"flex flex-col gap-1.5",children:[(0,a.jsxs)("div",{className:"flex justify-between text-xs text-text-muted",children:[(0,a.jsx)("span",{children:"Disk /"}),(0,a.jsx)("span",{children:y.disk?`${u(y.disk.usedBytes)} / ${u(y.disk.totalBytes)}${null!==$?` (${$.toFixed(0)}%)`:""}`:"—"})]}),(0,a.jsx)(f,{pct:$})]})"###,
+        )
+        .unwrap();
+
+        let resp = serve(&root, "/_next/static/chunks/app/(dashboard)/dashboard/page-cbd9f375bbd9a68c.js", false).await;
+        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "public, no-cache");
+        let body = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+        let js = std::str::from_utf8(&body).unwrap();
+        assert!(js.contains("Array.isArray(y?.disks)"));
+        assert!(js.contains("Disk ${e.mount||\"/\"}"));
+        assert!(!js.contains("children:\"Disk /\""));
 
         std::fs::remove_dir_all(&root).ok();
     }
