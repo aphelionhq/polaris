@@ -1670,10 +1670,10 @@ mod header_tests {
                 );
                 let system = body["system"].as_array().unwrap();
                 assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
-                assert_eq!(system[1]["text"], caveman);
+                assert_eq!(system[1]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
+                assert_eq!(system[1]["cache_control"]["ttl"], "1h");
                 assert_eq!(system[2]["text"], ponytail);
-                assert_eq!(system[3]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
-                assert_eq!(system[3]["cache_control"]["ttl"], "1h");
+                assert_eq!(system[3]["text"], caveman);
                 assert_eq!(body["messages"][0], json!({"role":"user","content":"example question"}));
                 assert_eq!(body["messages"][1], json!({"role":"assistant","content":"example answer"}));
                 assert_eq!(body["messages"][2]["content"][0]["text"], "Reply with exactly: pong");
