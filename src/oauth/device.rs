@@ -24,6 +24,8 @@ pub fn supports(p: &str) -> bool {
                 | "minimax-code-global"
                 | "kimi"
                 | "kimi-coding"
+                | "opencode-go"
+                | "opencode-zen"
         )
 }
 fn client() -> Result<Client> {
@@ -144,6 +146,12 @@ fn start_request(c: &Client, p: &str, challenge: &str, device: &str) -> Result<R
             )?,
             device,
         )),
+        "opencode-go" | "opencode-zen" => Ok(c
+            .post("https://opencode.ai/console/auth/device/code")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "opencode/1.18.31")
+            .body(json!({"client_id": "opencode-cli", "supports_org_scope": true}).to_string())),
         _ => anyhow::bail!("unsupported device provider"),
     }
 }
@@ -224,6 +232,37 @@ fn normalize_start(p: &str, mut v: Value, device: &str) -> Result<Value> {
                 v["interval"] = json!(5);
             }
             v["_kimiDeviceId"] = json!(device);
+            Ok(v)
+        }
+        "opencode-go" | "opencode-zen" => {
+            ensure!(!text(&v, "device_code").is_empty(), "OpenCode device sign-in response is missing device_code");
+            let base = reqwest::Url::parse("https://opencode.ai/console/")?;
+            let abs = |raw: &str| -> String {
+                if raw.is_empty() {
+                    String::new()
+                } else {
+                    base.join(raw).map(|u| u.to_string()).unwrap_or_else(|_| raw.to_string())
+                }
+            };
+            let ver_uri = abs(text(&v, "verification_uri"));
+            let ver_complete_raw = text(&v, "verification_uri_complete");
+            let ver_complete = if ver_complete_raw.is_empty() {
+                ver_uri.clone()
+            } else {
+                abs(ver_complete_raw)
+            };
+            if !ver_uri.is_empty() {
+                v["verification_uri"] = json!(ver_uri);
+            }
+            if !ver_complete.is_empty() {
+                v["verification_uri_complete"] = json!(ver_complete);
+            }
+            if v["expires_in"].as_u64().unwrap_or(0) == 0 {
+                v["expires_in"] = json!(600);
+            }
+            if v["interval"].as_u64().unwrap_or(0) == 0 {
+                v["interval"] = json!(5);
+            }
             Ok(v)
         }
         _ => Ok(v),
@@ -319,6 +358,16 @@ fn poll_request(c: &Client, p: &str, payload: &Value) -> Result<RequestBuilder> 
             )?,
             text(extra, "_kimiDeviceId"),
         )),
+        "opencode-go" | "opencode-zen" => Ok(c
+            .post("https://opencode.ai/console/auth/device/token")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "opencode/1.18.31")
+            .body(json!({
+                "grant_type": GRANT,
+                "device_code": code,
+                "client_id": "opencode-cli"
+            }).to_string())),
         _ => anyhow::bail!("unsupported device provider"),
     }
 }
@@ -436,6 +485,60 @@ pub async fn poll(p: &str, payload: &Value) -> Result<Value> {
         }
         "kimi" | "kimi-coding" => {
             v["providerSpecificData"] = json!({"authMethod":"device_code","deviceId":payload["extraData"]["_kimiDeviceId"]});
+            Ok(v)
+        }
+        "opencode-go" | "opencode-zen" => {
+            let access = text(&v, "access_token").to_string();
+            ensure!(!access.is_empty(), "No access token received");
+            let server = "https://opencode.ai/console";
+            let (user_res, orgs_res) = tokio::join!(
+                send(
+                    c.get(format!("{server}/api/user"))
+                        .bearer_auth(&access)
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "opencode/1.18.31"),
+                    false
+                ),
+                send(
+                    c.get(format!("{server}/api/orgs"))
+                        .bearer_auth(&access)
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "opencode/1.18.31"),
+                    false
+                ),
+            );
+            let user = user_res.ok().map(|(_, u)| u).unwrap_or(json!({}));
+            let orgs = orgs_res.ok().map(|(_, o)| o).unwrap_or(json!([]));
+            let org_list = orgs.as_array().cloned().unwrap_or_default();
+            let preferred_org = text(&v, "org_id");
+            let org = if !preferred_org.is_empty() {
+                org_list.iter().find(|o| o["id"].as_str() == Some(preferred_org)).cloned()
+            } else {
+                let mut sorted = org_list;
+                sorted.sort_by(|a, b| {
+                    a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or(""))
+                        .then_with(|| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")))
+                });
+                sorted.into_iter().next()
+            };
+            let mut psd = serde_json::Map::new();
+            psd.insert("authMethod".into(), json!("oauth"));
+            psd.insert("server".into(), json!(server));
+            if let Some(acc) = user["id"].as_str().filter(|s| !s.is_empty()) {
+                psd.insert("accountId".into(), json!(acc));
+            }
+            if let Some(ref o) = org {
+                if let Some(oid) = o["id"].as_str().filter(|s| !s.is_empty()) {
+                    psd.insert("orgId".into(), json!(oid));
+                }
+                if let Some(oname) = o["name"].as_str().filter(|s| !s.is_empty()) {
+                    psd.insert("orgName".into(), json!(oname));
+                }
+            }
+            if let Some(email) = user["email"].as_str().filter(|s| !s.is_empty()) {
+                v["email"] = json!(email);
+            }
+            v["providerSpecificData"] = Value::Object(psd);
             Ok(v)
         }
         _ => Ok(v),

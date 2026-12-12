@@ -76,6 +76,12 @@ fn map_fields(data: &mut Value, f: &dyn Fn(&str) -> Option<String>) {
     walk(o);
     if let Some(Value::Object(spec)) = o.get_mut("providerSpecificData") {
         walk(spec);
+        if let Some(Value::Object(jwk)) = spec.get_mut("dpopJwk")
+            && let Some(Value::String(d)) = jwk.get_mut("d")
+            && let Some(next) = f(d)
+        {
+            *d = next;
+        }
     }
 }
 

@@ -828,7 +828,23 @@ async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> R
     }
 
     let live = live_models(provider, &conn, true).await;
-    if let Some(models) = live.filter(|m| !m.is_empty()) {
+    if let Some(mut models) = live.filter(|m| !m.is_empty()) {
+        if provider == "minimax" {
+            for m in &mut models {
+                if let Some(id) = m.get("id").and_then(Value::as_str).map(str::to_owned)
+                    && m.get("maxOutputTokens").is_none()
+                {
+                    let caps = crate::services::capabilities::get_capabilities_for_model(
+                        Some("minimax"),
+                        &id,
+                        Some("minimax"),
+                    );
+                    if caps.max_output > 0 {
+                        m["maxOutputTokens"] = json!(caps.max_output);
+                    }
+                }
+            }
+        }
         return Json(json!({ "provider": provider, "models": models })).into_response();
     }
     let models: Vec<Value> = crate::providers::lookup(provider)
@@ -836,19 +852,34 @@ async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> R
             p.models
                 .iter()
                 .map(|m| {
-                    json!({
+                    let mut v = json!({
                         "id": m.id,
                         "name": m.name.as_deref().unwrap_or(&m.id),
-                    })
+                    });
+                    if provider == "minimax" {
+                        let caps = crate::services::capabilities::get_capabilities_for_model(
+                            Some("minimax"),
+                            &m.id,
+                            Some("minimax"),
+                        );
+                        if caps.max_output > 0 {
+                            v["maxOutputTokens"] = json!(caps.max_output);
+                        }
+                    }
+                    v
                 })
                 .collect()
         })
         .unwrap_or_default();
-    Json(json!({ "provider": provider, "models": models })).into_response()
+    let mut out = json!({ "provider": provider, "models": models });
+    if provider == "minimax" {
+        out["warning"] = json!("Showing static MiniMax models because live model discovery failed or API key is missing.");
+    }
+    Json(out).into_response()
 }
 
 pub(crate) async fn live_models(provider: &str, conn: &Value, force: bool) -> Option<Vec<Value>> {
-    use crate::services::{clinepass_models, copilot_models, cursor_models, grok_cli_models, kimchi_models, kiro_models, qoder_models};
+    use crate::services::{clinepass_models, copilot_models, cursor_models, grok_cli_models, kimchi_models, kiro_models, minimax_models, qoder_models};
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().ok()?;
     let psd = &conn["providerSpecificData"];
     let access = conn["accessToken"].as_str().filter(|s| !s.is_empty()).unwrap_or("");
@@ -886,7 +917,16 @@ pub(crate) async fn live_models(provider: &str, conn: &Value, force: bool) -> Op
         }
         "cursor" => cursor_models::resolve_cursor_models(&client, conn, force).await?["models"].as_array().cloned(),
         "cline" | "clinepass" => clinepass_models::resolve_cline_models(&client, token, access.is_empty(), provider == "clinepass").await,
-        "kiro" => kiro_models::resolve_kiro_models(&client, psd["profileArn"].as_str().unwrap_or(""), access, conn["id"].as_str().unwrap_or(access), None).await,
+        "kiro" => kiro_models::resolve_kiro_models_with_auth(
+            &client,
+            psd["profileArn"].as_str().unwrap_or(""),
+            token,
+            conn["id"].as_str().unwrap_or(token),
+            None,
+            psd["authMethod"].as_str(),
+        )
+        .await,
+        "minimax" => minimax_models::resolve_minimax_models(&client, api_key).await,
         "grok-cli" => grok_cli_models::resolve_grok_cli_models(&client, access, None, conn["email"].as_str(), psd["userId"].as_str()).await,
         "github" => copilot_models::resolve_copilot_models(&client, psd["copilotToken"].as_str().unwrap_or(token), None).await,
         "kimchi" => kimchi_models::resolve_kimchi_models(&client, psd["endpoint"].as_str(), token).await,
@@ -1037,6 +1077,38 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_default();
+    if provider == "google-ai-plan" && conn["authType"].as_str() == Some("oauth") {
+        let tok = access_token.as_deref().unwrap_or("");
+        return match client
+            .get("https://generativelanguage.googleapis.com/v1alpha/models/gemini-4-hydrogen:getUsagePerUserQuota")
+            .bearer_auth(tok)
+            .header("Accept", "application/json")
+            .header("User-Agent", crate::oauth::google_ai_plan::GOOGLE_AI_PLAN_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => (true, None, "ok"),
+            Ok(r) if matches!(r.status().as_u16(), 401 | 403) => (false, Some("Authentication failed".to_string()), "auth"),
+            Ok(r) => (false, Some(format!("HTTP {}", r.status().as_u16())), "upstream"),
+            Err(e) => (false, Some(e.to_string()), "network"),
+        };
+    }
+    if matches!(provider, "opencode-go" | "opencode-zen") && conn["authType"].as_str() == Some("oauth") {
+        let tok = access_token.as_deref().unwrap_or("");
+        return match client
+            .get("https://opencode.ai/console/api/user")
+            .bearer_auth(tok)
+            .header("Accept", "application/json")
+            .header("User-Agent", "opencode/1.18.31")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => (true, None, "ok"),
+            Ok(r) if matches!(r.status().as_u16(), 401 | 403) => (false, Some("Authentication failed".to_string()), "auth"),
+            Ok(r) => (false, Some(format!("HTTP {}", r.status().as_u16())), "upstream"),
+            Err(e) => (false, Some(e.to_string()), "network"),
+        };
+    }
     if provider == "nous" && model_override.is_none() {
         let key = api_key.as_deref().filter(|s| !s.is_empty()).or(access_token.as_deref()).unwrap_or("");
         let (url, probe) = crate::services::nous::nous_api_key_probe(key);
@@ -2027,6 +2099,7 @@ async fn create_node(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
     {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create provider node");
     }
+    crate::services::custom_caps_override::reload_custom_caps(&s.db).await;
     match node(&s.db, &id).await {
         Ok(Some(v)) => (StatusCode::CREATED, Json(json!({"node":v}))).into_response(),
         _ => err(
@@ -2106,6 +2179,7 @@ async fn update_node(
             "Failed to update provider node",
         );
     }
+    crate::services::custom_caps_override::reload_custom_caps(&s.db).await;
     match node(&s.db, &id).await {
         Ok(Some(v)) => Json(json!({"node":v})).into_response(),
         _ => err(
@@ -2146,6 +2220,7 @@ async fn delete_node(State(s): State<AppState>, Path(id): Path<String>) -> Respo
         Ok(0) => err(StatusCode::NOT_FOUND, "Provider node not found"),
         Ok(_) => {
             if tx.commit().await.is_ok() {
+                crate::services::custom_caps_override::reload_custom_caps(&s.db).await;
                 Json(json!({"success":true})).into_response()
             } else {
                 err(

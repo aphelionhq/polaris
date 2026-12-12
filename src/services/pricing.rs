@@ -175,6 +175,12 @@ pub static PROVIDER_PRICING: &[(&str, &[(&str, Price)])] = &[
     ("gh", &[
         ("gpt-5.3-codex", Price { input: 1.75, output: 14.0, cached: Some(0.175), reasoning: Some(14.0), cache_creation: Some(1.75), cache_creation_1h: None, long_context: None }),
     ]),
+    ("minimax", &[
+        ("MiniMax-M4", Price { input: 0.80, output: 3.10, cached: Some(0.05), reasoning: Some(3.10), cache_creation: None, cache_creation_1h: None, long_context: None }),
+    ]),
+    ("minimax-cn", &[
+        ("MiniMax-M4", Price { input: 0.80, output: 3.10, cached: Some(0.05), reasoning: Some(3.10), cache_creation: None, cache_creation_1h: None, long_context: None }),
+    ]),
     ("tokenrouter", &[
         ("MiniMax-M3", Price { input: 0.3, output: 1.2, cached: Some(0.06), reasoning: Some(1.2), cache_creation: None, cache_creation_1h: None, long_context: None }),
         ("anthropic/claude-fable-5", Price { input: 10.0, output: 50.0, cached: Some(1.0), reasoning: Some(50.0), cache_creation: Some(12.5), cache_creation_1h: None, long_context: None }),

@@ -99,6 +99,7 @@ pub fn is_placeholder_signature(sig: &str) -> bool {
     trimmed.is_empty()
         || trimmed == defaults::DEFAULT_THINKING_AG_SIGNATURE
         || trimmed == defaults::DEFAULT_THINKING_GEMINI_CLI_SIGNATURE
+        || trimmed == defaults::DEFAULT_THINKING_VERTEX_SIGNATURE
 }
 
 fn is_compatible(entry_family: Option<&str>, target_family: Option<&str>) -> bool {

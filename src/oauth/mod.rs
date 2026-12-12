@@ -1,8 +1,9 @@
 //! OAuth authorization, device grants and persistent token refresh.
-pub mod device;
 pub mod authorize_custom;
-mod device_kiro_buddy;
+pub mod device;
 mod device_glm;
+mod device_kiro_buddy;
+pub mod google_ai_plan;
 pub mod identity;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,28 @@ pub fn provider(id: &str) -> Option<Config> {
             false,
             86400,
         ),
+        "google-ai-plan" => (
+            google_ai_plan::GOOGLE_AI_PLAN_CLIENT_ID,
+            Some(google_ai_plan::GOOGLE_AI_PLAN_CLIENT_SECRET),
+            google_ai_plan::GOOGLE_AI_PLAN_AUTHORIZE_URL,
+            google_ai_plan::GOOGLE_AI_PLAN_TOKEN_URL,
+            None,
+            "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+            true,
+            false,
+            300,
+        ),
+        "opencode-go" | "opencode-zen" => (
+            "opencode-cli",
+            None,
+            "",
+            "https://opencode.ai/console/auth/device/token",
+            Some("https://opencode.ai/console/auth/device/code"),
+            "",
+            false,
+            true,
+            300,
+        ),
         "gemini-cli" | "antigravity" => {
             // Credentials come from env so they never land in the public repo.
             let p = if id == "gemini-cli" { "GEMINI_CLI" } else { "ANTIGRAVITY" };
@@ -203,6 +226,11 @@ pub fn authorization_url(
         }
         if config.authorize_url == "https://accounts.google.com/o/oauth2/v2/auth" {
             q.append_pair("access_type","offline").append_pair("prompt","consent");
+            if config.client_id == google_ai_plan::GOOGLE_AI_PLAN_CLIENT_ID
+                && let Some(ch) = challenge.filter(|s| !s.is_empty())
+            {
+                q.append_pair("nonce", &google_ai_plan::nonce_from_challenge(ch));
+            }
         }
     }
     Ok(url.into())
@@ -487,7 +515,60 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
         .and_then(Value::as_str)
         .context("refresh token missing")?;
     let old_refresh = refresh.to_owned();
+    let mut gaip_psd: Option<Value> = None;
+    let mut opencode_org_id: Option<String> = None;
     let new = match conn.provider.as_str() {
+        "google-ai-plan" => {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            let res = google_ai_plan::refresh_token(&client, &config.token_url, &conn.data)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if let Some(p) = res.get("providerSpecificData").filter(|v| v.is_object()) {
+                gaip_psd = Some(p.clone());
+            }
+            Tokens {
+                access_token: res["accessToken"].as_str().unwrap_or_default().to_owned(),
+                refresh_token: res["refreshToken"].as_str().map(str::to_owned),
+                id_token: None,
+                expires_in: res["expiresIn"].as_i64(),
+                token_type: Some("Bearer".into()),
+                scope: None,
+            }
+        }
+        "opencode-go" | "opencode-zen" => {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            let resp = client
+                .post(&config.token_url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "opencode/1.18.31")
+                .body(json!({
+                    "grant_type": "refresh_token",
+                    "refresh_token": old_refresh,
+                    "client_id": config.client_id,
+                }).to_string())
+                .send()
+                .await?;
+            let status = resp.status();
+            let raw: Value = resp
+                .bytes()
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({}));
+            if status.as_u16() == 400 && raw["error"].as_str() == Some("invalid_grant") {
+                bail!("invalid_grant");
+            }
+            ensure!(status.is_success(), "opencode-console refresh failed ({status})");
+            opencode_org_id = raw["org_id"].as_str().map(str::to_owned);
+            tokens(raw)?
+        }
         "kiro" => refresh_kiro(config, &old_refresh, &conn.data["providerSpecificData"]).await?,
         "codex" | "claude" => refresh_json(config, &old_refresh).await?,
         "kimi" | "kimi-coding" => {
@@ -539,6 +620,22 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
     if conn.provider == "github" && let Some(specific) = data["providerSpecificData"].as_object_mut() {
         specific.remove("copilotToken");
         specific.remove("copilotTokenExpiresAt");
+    }
+    if let Some(p) = gaip_psd.and_then(|v| v.as_object().cloned()) {
+        if !data["providerSpecificData"].is_object() {
+            data["providerSpecificData"] = json!({});
+        }
+        if let Some(spec) = data["providerSpecificData"].as_object_mut() {
+            for (k, v) in p {
+                spec.insert(k, v);
+            }
+        }
+    }
+    if let Some(oid) = opencode_org_id.filter(|s| !s.is_empty()) {
+        if !data["providerSpecificData"].is_object() {
+            data["providerSpecificData"] = json!({});
+        }
+        data["providerSpecificData"]["orgId"] = json!(oid);
     }
     data["accessToken"] = json!(new.access_token);
     data["refreshToken"] = json!(new.refresh_token.as_deref().unwrap_or(&old_refresh));

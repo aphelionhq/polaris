@@ -469,7 +469,17 @@ async fn alias_delete(
 fn sanitize_caps(caps: &Value) -> Option<Map<String, Value>> {
     let obj = caps.as_object()?;
     let mut clean = Map::new();
-    for key in ["vision", "search", "reasoning"] {
+    for key in [
+        "vision",
+        "pdf",
+        "audioInput",
+        "videoInput",
+        "imageOutput",
+        "audioOutput",
+        "search",
+        "tools",
+        "reasoning",
+    ] {
         if let Some(b) = obj.get(key).and_then(Value::as_bool) {
             clean.insert(key.into(), json!(b));
         }
@@ -742,7 +752,10 @@ async fn custom_post(State(s): State<AppState>, Json(body): Json<Value>) -> Resp
     }
     let key = format!("{provider_alias}|{model_type}|{id}");
     match crate::db::kv_set(&s.db, "customModels", &key, &entry.to_string()).await {
-        Ok(()) => Json(json!({ "success": true, "added": entry })).into_response(),
+        Ok(()) => {
+            crate::services::custom_caps_override::reload_custom_caps(&s.db).await;
+            Json(json!({ "success": true, "added": entry })).into_response()
+        }
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to add custom model",
@@ -794,7 +807,10 @@ async fn custom_patch(State(s): State<AppState>, Json(body): Json<Value>) -> Res
         entry["capsOverride"] = Value::Object(ov);
     }
     match crate::db::kv_set(&s.db, "customModels", &key, &entry.to_string()).await {
-        Ok(()) => Json(json!({ "success": true, "added": entry })).into_response(),
+        Ok(()) => {
+            crate::services::custom_caps_override::reload_custom_caps(&s.db).await;
+            Json(json!({ "success": true, "added": entry })).into_response()
+        }
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to update custom model",
@@ -823,7 +839,10 @@ async fn custom_delete(
         .execute(&s.db)
         .await
     {
-        Ok(_) => Json(json!({ "success": true })).into_response(),
+        Ok(_) => {
+            crate::services::custom_caps_override::reload_custom_caps(&s.db).await;
+            Json(json!({ "success": true })).into_response()
+        }
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to delete custom model",

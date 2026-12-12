@@ -111,6 +111,7 @@ async fn serve() -> anyhow::Result<()> {
     let url = db::database_url()?;
     let pool = db::open(&url).await?;
     services::thought_signature_store::init(pool.clone()).await;
+    services::custom_caps_override::init(pool.clone());
     oauth::start_background_refresh(pool.clone());
 
     let listener = tokio::net::TcpListener::bind((config::host().as_str(), config::port())).await?;

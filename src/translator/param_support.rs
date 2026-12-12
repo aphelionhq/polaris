@@ -207,12 +207,28 @@ pub fn strip_unsupported_params(provider: &str, model: &str, body: &mut Value) {
             if lower_model.starts_with("deepseek") {
                 obj.remove("response_format");
             }
+            if is_muse_ember_11_free(&lower_model) {
+                obj.remove("stop");
+            }
         }
         "openai" => {
             rename_param(obj, "max_tokens", "max_completion_tokens");
         }
         _ => {}
     }
+}
+
+fn is_muse_ember_11_free(lower_model: &str) -> bool {
+    if lower_model == "muse-ember-1.1-free" {
+        return true;
+    }
+    let Some(rest) = lower_model.strip_prefix("muse-ember-1.1-free(") else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(')') else {
+        return false;
+    };
+    !inner.contains(['(', ')'])
 }
 
 #[cfg(test)]
@@ -266,5 +282,13 @@ mod tests {
         let mut ds_body = json!({ "response_format": { "type": "json_object" } });
         strip_unsupported_params("opencode-go", "deepseek-v4.1-flash", &mut ds_body);
         assert!(ds_body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn opencode_go_muse_ember_drops_stop() {
+        let mut body = json!({ "stop": ["END"], "temperature": 0.5 });
+        strip_unsupported_params("opencode-go", "muse-ember-1.1-free", &mut body);
+        assert!(body.get("stop").is_none());
+        assert_eq!(body["temperature"], 0.5);
     }
 }
