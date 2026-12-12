@@ -2139,6 +2139,6 @@ mod tests {
 
         let gaip = get_capabilities_for_model(Some("google-ai-plan"), "gemini-4-hydrogen", Some("google-ai-plan"));
         assert_eq!(gaip.thinking_format, Some("gemini-level"));
-        assert!(gaip.thinking_can_disable);
+        assert!(!gaip.thinking_can_disable);
     }
 }
