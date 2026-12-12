@@ -1109,6 +1109,39 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
             Err(e) => (false, Some(e.to_string()), "network"),
         };
     }
+    if provider == "desearch" {
+        let key = api_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(access_token.as_deref())
+            .unwrap_or("");
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| client.clone());
+        return match no_redirect
+            .get("https://api.desearch.ai/desearch/balance")
+            .header("Authorization", key)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => (true, None, "ok"),
+            Ok(r) if matches!(r.status().as_u16(), 401 | 403) => {
+                (false, Some("Invalid API key".to_string()), "auth")
+            }
+            Ok(r) => (
+                false,
+                Some(format!("Unable to verify API key (Desearch returned {})", r.status().as_u16())),
+                "upstream",
+            ),
+            Err(_) => (
+                false,
+                Some("Unable to reach Desearch to verify API key".to_string()),
+                "network",
+            ),
+        };
+    }
     if provider == "nous" && model_override.is_none() {
         let key = api_key.as_deref().filter(|s| !s.is_empty()).or(access_token.as_deref()).unwrap_or("");
         let (url, probe) = crate::services::nous::nous_api_key_probe(key);
@@ -1805,6 +1838,28 @@ async fn validate_provider(State(s): State<AppState>, Json(body): Json<Value>) -
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .unwrap_or_default();
+    if provider == "desearch" {
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .unwrap_or_default();
+        return match no_redirect
+            .get("https://api.desearch.ai/desearch/balance")
+            .header("Authorization", api_key)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => Json(json!({ "valid": true, "status": r.status().as_u16() })).into_response(),
+            Ok(r) if matches!(r.status().as_u16(), 401 | 403) => Json(json!({ "valid": false, "status": r.status().as_u16(), "error": "Invalid API key" })).into_response(),
+            Ok(r) => Json(json!({
+                "valid": false,
+                "status": r.status().as_u16(),
+                "error": format!("Unable to verify API key (Desearch returned {})", r.status().as_u16())
+            })).into_response(),
+            Err(_) => Json(json!({ "valid": false, "error": "Unable to reach Desearch to verify API key" })).into_response(),
+        };
+    }
     if provider == "nous" {
         let (url, probe) = crate::services::nous::nous_api_key_probe(api_key);
         return match client.post(url).bearer_auth(api_key).header("Content-Type", "application/json").body(probe["body"].to_string()).send().await {

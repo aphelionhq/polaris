@@ -23,6 +23,14 @@ impl MultipartForm {
             .and_then(|p| String::from_utf8(p.data.clone()).ok())
     }
 
+    pub fn get_all_text(&self, name: &str) -> Vec<String> {
+        self.parts
+            .iter()
+            .filter(|p| p.name == name && p.filename.is_none())
+            .filter_map(|p| String::from_utf8(p.data.clone()).ok())
+            .collect()
+    }
+
     pub fn get_file(&self, name: &str) -> Option<&MultipartPart> {
         self.parts
             .iter()
