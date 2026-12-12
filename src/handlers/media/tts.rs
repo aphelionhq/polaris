@@ -97,6 +97,7 @@ pub async fn synthesize_tts(
     response_format: &str,
     language: Option<&str>,
     style: Option<&str>,
+    body: Option<&Value>,
     creds: Option<&Credentials>,
 ) -> Result<TtsAudio, (StatusCode, String)> {
     let text = input.trim();
@@ -137,55 +138,122 @@ pub async fn synthesize_tts(
         }
         "openrouter" => {
             let key = api_key.ok_or((StatusCode::UNAUTHORIZED, "No OpenRouter API key configured".into()))?;
-            let (tts_model, v) = if let Some(vo) = voice {
-                (if model.is_empty() { "openai/gpt-4o-mini-tts" } else { model }, vo)
-            } else if let Some((m, vo)) = model.rsplit_once('/')
-                && m.contains('/')
-            {
-                (m, vo)
-            } else {
-                ("openai/gpt-4o-mini-tts", if model.is_empty() { "alloy" } else { model })
-            };
+            let (tts_model, parsed_voice) = parse_openrouter_tts_model(model);
+            let default_voice = get_tts_voices_for_model("openrouter", &tts_model)
+                .and_then(|vs| vs.first().map(|v| v.id))
+                .filter(|v| !v.is_empty());
+            let resolved_voice = parsed_voice
+                .as_deref()
+                .or(voice)
+                .or(default_voice);
+            let format = if response_format == "json" { "mp3" } else { response_format };
             let url = override_url
                 .as_deref()
-                .map(|b| format!("{b}/api/v1/chat/completions"))
-                .unwrap_or_else(|| "https://openrouter.ai/api/v1/chat/completions".to_owned());
+                .map(|b| format!("{b}/api/v1/audio/speech"))
+                .unwrap_or_else(|| "https://openrouter.ai/api/v1/audio/speech".to_owned());
+            let mut req_payload = json!({
+                "model": tts_model,
+                "input": text,
+                "response_format": format,
+            });
+            if let Some(v) = resolved_voice.filter(|s| !s.is_empty()) {
+                req_payload["voice"] = json!(v);
+            }
             let res = client
                 .post(url)
                 .bearer_auth(key)
-                .json_body(&json!({
-                    "model": tts_model,
-                    "modalities": ["text", "audio"],
-                    "audio": { "voice": v, "format": "wav" },
-                    "stream": true,
-                    "messages": [{ "role": "user", "content": text }]
-                }))
+                .header("HTTP-Referer", "https://polaris.circleit.dev")
+                .header("X-Title", "Polaris")
+                .json_body(&req_payload)
                 .send()
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
             if !res.status().is_success() {
                 return Err(upstream_err(res).await);
             }
-            let body = res.text().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-            let mut b64 = String::new();
-            for line in body.lines() {
-                let Some(data) = line.strip_prefix("data: ") else { continue };
-                if data == "[DONE]" {
-                    break;
-                }
-                if let Ok(j) = serde_json::from_str::<Value>(data)
-                    && let Some(chunk) = j["choices"][0]["delta"]["audio"]["data"].as_str()
-                {
-                    b64.push_str(chunk);
+            let fmt = detect_audio_format(
+                res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or(""),
+                format,
+            );
+            let bytes = res.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?.to_vec();
+            Ok(TtsAudio { bytes, format: fmt })
+        }
+        "xai" => {
+            let key = api_key.ok_or((StatusCode::UNAUTHORIZED, "A Grok API key is required for speech synthesis".into()))?;
+            let (voice_id, codec) = validate_xai_tts_params(model, voice, response_format, body)
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            let url = override_url
+                .as_deref()
+                .map(|b| format!("{b}/v1/tts"))
+                .unwrap_or_else(|| "https://api.x.ai/v1/tts".to_owned());
+            let mut out_fmt = body
+                .and_then(|b| b.get("output_format"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            out_fmt.insert("codec".into(), json!(codec));
+            let mut req_payload = json!({
+                "text": text,
+                "voice_id": voice_id,
+                "language": language.unwrap_or("auto"),
+                "output_format": Value::Object(out_fmt),
+            });
+            if let Some(b) = body {
+                for k in ["speed", "optimize_streaming_latency", "text_normalization", "with_timestamps", "replace"] {
+                    if let Some(v) = b.get(k).filter(|v| !v.is_null()) {
+                        req_payload[k] = v.clone();
+                    }
                 }
             }
-            if b64.is_empty() {
-                return Err((StatusCode::BAD_GATEWAY, "OpenRouter TTS returned no audio data".into()));
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&b64)
+            let no_redirect = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| client.clone());
+            let res = no_redirect
+                .post(url)
+                .bearer_auth(key)
+                .json_body(&req_payload)
+                .send()
+                .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-            Ok(TtsAudio { bytes, format: "wav".into() })
+            if !res.status().is_success() {
+                return Err(upstream_err(res).await);
+            }
+            let with_timestamps = body.and_then(|b| b["with_timestamps"].as_bool()) == Some(true);
+            let bytes = res.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?.to_vec();
+            Ok(TtsAudio {
+                bytes,
+                format: if with_timestamps { "json-timestamps".into() } else { codec },
+            })
+        }
+        "fish-audio" => {
+            let key = api_key.ok_or((StatusCode::UNAUTHORIZED, "fish-audio API key required".into()))?;
+            let (model_id, parsed_voice) = if let Some((m, vo)) = model.split_once('/') {
+                (m, Some(vo))
+            } else {
+                (if model.is_empty() { "s1" } else { model }, None)
+            };
+            let explicit_voice = parsed_voice.or(voice).filter(|s| !s.is_empty());
+            let format = if response_format == "json" { "mp3" } else { response_format };
+            let base = override_url.as_deref().unwrap_or("https://api.fish.audio/v1/tts");
+            let mut req_payload = json!({ "text": text, "format": format });
+            if let Some(v) = explicit_voice {
+                req_payload["reference_id"] = json!(v);
+            }
+            let res = client
+                .post(base)
+                .bearer_auth(key)
+                .header("model", model_id)
+                .json_body(&req_payload)
+                .send()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+            if !res.status().is_success() {
+                return Err(upstream_err(res).await);
+            }
+            let bytes = res.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?.to_vec();
+            Ok(TtsAudio { bytes, format: format.into() })
         }
         "elevenlabs" => {
             let key = api_key.ok_or((StatusCode::UNAUTHORIZED, "ElevenLabs API key required".into()))?;
@@ -541,6 +609,7 @@ pub async fn audio_speech(State(state): State<AppState>, request_headers: Header
             let request_headers = &request_headers;
             let provider = &provider;
             let model = &model;
+            let body = &body;
             async move {
                 match synthesize_tts(
                     provider,
@@ -550,6 +619,7 @@ pub async fn audio_speech(State(state): State<AppState>, request_headers: Header
                     response_format,
                     language,
                     style,
+                    Some(body),
                     creds.as_ref(),
                 )
                 .await
@@ -567,7 +637,7 @@ pub async fn audio_speech(State(state): State<AppState>, request_headers: Header
                             0,
                             "estimated",
                         ).await;
-                        if response_format == "json" {
+                        if response_format == "json" && audio.format != "json-timestamps" {
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.bytes);
                             return AttemptOutcome::Success(
                                 (
@@ -578,8 +648,17 @@ pub async fn audio_speech(State(state): State<AppState>, request_headers: Header
                                     .into_response(),
                             );
                         }
+                        let ct = match audio.format.as_str() {
+                            "mp3" => "audio/mpeg".to_string(),
+                            "wav" => "audio/wav".to_string(),
+                            "pcm" => "audio/pcm".to_string(),
+                            "mulaw" | "ulaw" => "audio/basic".to_string(),
+                            "alaw" => "audio/alaw".to_string(),
+                            "json-timestamps" => "application/json".to_string(),
+                            other => format!("audio/{other}"),
+                        };
                         let mut headers = HeaderMap::new();
-                        headers.insert("Content-Type", format!("audio/{}", audio.format).parse().unwrap());
+                        headers.insert("Content-Type", ct.parse().unwrap());
                         headers.insert("Access-Control-Allow-Origin", "*".parse().unwrap());
                         AttemptOutcome::Success((StatusCode::OK, headers, audio.bytes).into_response())
                     }
@@ -602,4 +681,70 @@ pub async fn audio_voices(
     let model = params.get("model").map(String::as_str).unwrap_or("tts-1");
     let voices = get_tts_voices_for_model(provider, model).unwrap_or(&[]);
     (StatusCode::OK, Json(json!({ "provider": provider, "model": model, "voices": voices }))).into_response()
+}
+
+fn parse_openrouter_tts_model(model: &str) -> (String, Option<String>) {
+    let mut parts = model.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(v), Some(s), Some(vo)) if !v.is_empty() && !s.is_empty() && !vo.is_empty() => {
+            (format!("{v}/{s}"), Some(vo.to_owned()))
+        }
+        (Some(v), Some(s), None) if !v.is_empty() && !s.is_empty() => (format!("{v}/{s}"), None),
+        _ => (
+            "openai/gpt-4o-mini-tts".to_owned(),
+            (!model.is_empty()).then(|| model.to_owned()),
+        ),
+    }
+}
+
+fn validate_xai_tts_params(
+    model: &str,
+    voice: Option<&str>,
+    response_format: &str,
+    body: Option<&Value>,
+) -> Result<(String, String), String> {
+    if !model.is_empty() && model != "grok-tts" && !model.starts_with("grok-tts/") {
+        return Err("Unsupported Grok speech model".into());
+    }
+    let parsed_voice = model.strip_prefix("grok-tts/").filter(|s| !s.is_empty());
+    let voice_id = body
+        .and_then(|b| b["voice_id"].as_str())
+        .or_else(|| body.and_then(|b| b["voice"].as_str()))
+        .or(voice)
+        .or(parsed_voice)
+        .unwrap_or("eve")
+        .to_owned();
+    let codec = body
+        .and_then(|b| b["output_format"]["codec"].as_str())
+        .unwrap_or(if response_format == "json" { "mp3" } else { response_format });
+    if !matches!(codec, "mp3" | "wav" | "pcm" | "mulaw" | "ulaw" | "alaw") {
+        return Err("Unsupported Grok speech output format".into());
+    }
+    Ok((voice_id, codec.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_parses_vendor_slug_and_optional_voice() {
+        assert_eq!(
+            parse_openrouter_tts_model("elevenlabs/eleven-v4-turbo/sarah"),
+            ("elevenlabs/eleven-v4-turbo".into(), Some("sarah".into()))
+        );
+        assert_eq!(
+            parse_openrouter_tts_model("fish-audio/drama-3"),
+            ("fish-audio/drama-3".into(), None)
+        );
+    }
+
+    #[test]
+    fn xai_validates_model_and_codec() {
+        let (v, c) = validate_xai_tts_params("grok-tts/rex", None, "json", None).unwrap();
+        assert_eq!(v, "rex");
+        assert_eq!(c, "mp3");
+        assert!(validate_xai_tts_params("other-model", None, "mp3", None).is_err());
+        assert!(validate_xai_tts_params("grok-tts", None, "flac", None).is_err());
+    }
 }

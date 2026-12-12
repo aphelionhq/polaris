@@ -1,0 +1,37 @@
+name: Build Linux musl binary
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-musl-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [develop, "release/**"]
+  workflow_dispatch:
+
+jobs:
+  musl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@cargo-zigbuild
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+      - name: Build static musl release binary
+        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+      - name: Strip binary
+        run: strip target/x86_64-unknown-linux-musl/release/polaris
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polaris-linux-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/polaris
+          retention-days: 7
