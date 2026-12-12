@@ -792,7 +792,7 @@ async fn handle_google_ai_plan_response(
     tokio::spawn(async move {
         for chunk in head_chunks {
             let line = format!("data: {}\n\n", chunk);
-            if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+            if tx.send(Ok(line.into_bytes())).await.is_err() {
                 return;
             }
         }
@@ -810,7 +810,7 @@ async fn handle_google_ai_plan_response(
                     }
                     for chunk in out {
                         let line = format!("data: {chunk}\n\n");
-                        if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                        if tx.send(Ok(line.into_bytes())).await.is_err() {
                             return;
                         }
                     }
@@ -826,7 +826,7 @@ async fn handle_google_ai_plan_response(
         if parse_sse_lines(&mut sse_buf, &mut conv, &mut tail, true).is_ok() {
             for chunk in tail {
                 let line = format!("data: {}\n\n", chunk);
-                if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                if tx.send(Ok(line.into_bytes())).await.is_err() {
                     break;
                 }
             }
