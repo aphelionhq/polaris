@@ -64,3 +64,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #65 | `PLS-064/feat-claude-thinking-codex-mistral-responses` | feat(executors): add claude thinking, codex hardening, mistral, timeout | 2026-12-12 |
 | #66 | `PLS-065/feat-google-ai-plan-minimax-kiro-caps-opencode` | feat(providers): add google-ai-plan, minimax live, kiro, caps, opencode | 2026-12-12 |
 | #67 | `PLS-066/feat-media-desearch-xai-openrouter-hf-gemini-stt` | feat(media): add desearch, xai audio, openrouter tts, hf fal-ai | 2026-12-12 |
+| #68 | `PLS-067/chore-bump-1-1-0` | chore(release): bump version to 1.1.0 | 2026-12-12 |
