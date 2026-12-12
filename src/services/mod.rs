@@ -10,6 +10,7 @@ pub mod catalog_override;
 pub mod claude_cloak;
 pub mod claude_quota_recovery;
 pub mod claude_signature;
+pub mod claude_thinking_store;
 pub mod client_detector;
 pub mod clinepass_models;
 pub mod codex_quota_recovery;
