@@ -22,12 +22,21 @@ pub enum Verdict {
     RequestScoped,
 }
 
-const BACKOFF_TEXT: [&str; 4] = [
+const BACKOFF_TEXT: [&str; 8] = [
     "rate limit",
     "too many requests",
     "quota exceeded",
     "capacity",
+    "rate_limit_exceeded",
+    "tokens per minute",
+    "requests per minute",
+    "exceeded your current quota",
 ];
+
+pub fn is_rate_limit_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("overloaded") || BACKOFF_TEXT.iter().any(|t| lower.contains(t))
+}
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -66,7 +75,8 @@ pub fn classify_with_retry_after(
     if provider == "codex" && is_codex_unsupported_model(body) {
         return Verdict::Fixed(MAX_RATE_LIMIT_COOLDOWN);
     }
-    if (400..500).contains(&status) && !matches!(status, 401 | 402 | 403 | 404 | 429) {
+    let backoff_hit = is_rate_limit_text(&lower);
+    if (400..500).contains(&status) && !matches!(status, 401 | 402 | 403 | 404 | 429) && !backoff_hit {
         return Verdict::RequestScoped;
     }
     if status == 429 && provider == "opencode" {
@@ -92,10 +102,7 @@ pub fn classify_with_retry_after(
             return Verdict::Overload;
         }
     }
-    if status == 429
-        || lower.contains("overloaded")
-        || BACKOFF_TEXT.iter().any(|t| lower.contains(t))
-    {
+    if status == 429 || backoff_hit {
         // Upstream-stated wait wins over our own backoff, capped like quota cooldowns.
         if let Some(wait) = retry_after.or_else(|| {
             quota_reset_ms(body, now_ms).map(|r| Duration::from_millis(r.saturating_sub(now_ms)))
@@ -136,4 +143,35 @@ fn quota_reset_ms(body: &str, now_ms: u64) -> Option<u64> {
 pub fn overload_delay(attempt: u32) -> Duration {
     let ms = 800u64.saturating_mul(1u64 << (attempt.saturating_sub(1)).min(10));
     Duration::from_millis(ms.min(4000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_wording_on_413_and_503_triggers_backoff() {
+        let groq_413 = r#"{"error":{"message":"Request too large for model ...","type":"tokens","code":"rate_limit_exceeded"}}"#;
+        assert_eq!(classify("groq", 413, groq_413, 0), Verdict::Backoff);
+        assert_eq!(
+            classify("openai", 413, "Limit: 6000 tokens per minute", 0),
+            Verdict::Backoff
+        );
+        assert_eq!(
+            classify("openai", 429, "Too many requests per minute", 0),
+            Verdict::Backoff
+        );
+        assert_eq!(
+            classify("gemini", 503, "You exceeded your current quota", 0),
+            Verdict::Backoff
+        );
+        assert_eq!(
+            classify("openai", 413, "Payload too large for the endpoint", 0),
+            Verdict::RequestScoped
+        );
+        assert_eq!(
+            classify("openai", 503, "upstream exploded", 0),
+            Verdict::Fixed(TRANSIENT_COOLDOWN)
+        );
+    }
 }

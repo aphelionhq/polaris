@@ -526,10 +526,12 @@ async fn is_authorized(db: &sqlx::PgPool, headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if let Some(bearer) = auth.strip_prefix("Bearer ") {
+        let now = crate::db::now_iso();
         let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM apiKeys WHERE key = $1 AND (isActive IS NULL OR isActive != 0))",
+            "SELECT EXISTS(SELECT 1 FROM apiKeys WHERE key = $1 AND (isActive IS NULL OR isActive != 0) AND (expiresAt IS NULL OR expiresAt > $2))",
         )
         .bind(bearer)
+        .bind(&now)
         .fetch_one(db)
         .await
         .unwrap_or(false);

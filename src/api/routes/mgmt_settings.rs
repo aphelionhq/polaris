@@ -272,22 +272,33 @@ async fn export_db_payload(
                 Option<String>,
                 Option<i64>,
                 Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<f64>,
+                Option<String>,
             ),
         >(
-            "SELECT id, key, name, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow FROM apiKeys",
+            "SELECT id, key, name, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow, note, limitType, limitValue, limitReset FROM apiKeys",
         )
         .fetch_all(&mut *conn)
         .await
         {
-            for (id, key, name, machine_id, is_active, created_at, expires_at, access_restricted, access_allow) in rows {
+            for (id, key, name, machine_id, is_active, created_at, expires_at, access_restricted, access_allow, note, limit_type, limit_value, limit_reset) in rows {
+                let limit = crate::services::key_limits::limit_from_columns(
+                    limit_type,
+                    limit_value,
+                    limit_reset,
+                );
                 arr.push(json!({
                     "id": id,
                     "key": key,
                     "name": name,
+                    "note": note,
                     "machineId": machine_id,
                     "isActive": is_active.unwrap_or(1) != 0,
                     "createdAt": created_at,
                     "expiresAt": expires_at,
+                    "limit": limit,
                     "accessRestricted": access_restricted.unwrap_or(0) != 0,
                     "accessAllow": access_allow,
                 }));
@@ -404,19 +415,35 @@ async fn import_db_payload(
                 continue;
             };
             let name = item["name"].as_str();
+            let note = item["note"].as_str();
             let machine_id = item["machineId"].as_str();
             let active: i64 = if item["isActive"].as_bool().unwrap_or(true) { 1 } else { 0 };
+            let expires_at = item["expiresAt"].as_str();
+            let access_restricted: i64 = if item["accessRestricted"].as_bool().unwrap_or(false) { 1 } else { 0 };
+            let access_allow = item["accessAllow"].as_str();
+            let limit: Option<crate::services::key_limits::KeyLimit> =
+                serde_json::from_value(item["limit"].clone()).ok();
+            let limit_type = limit.as_ref().map(|l| l.kind.clone());
+            let limit_value = limit.as_ref().map(|l| l.value);
+            let limit_reset = limit.as_ref().map(|l| l.reset.clone());
             let _ = sqlx::query(
-                "INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt)
-                 VALUES($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT(id) DO UPDATE SET key = excluded.key, name = excluded.name, isActive = excluded.isActive",
+                "INSERT INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow, limitType, limitValue, limitReset)
+                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 ON CONFLICT(id) DO UPDATE SET key = excluded.key, name = excluded.name, note = excluded.note, isActive = excluded.isActive, expiresAt = excluded.expiresAt, accessRestricted = excluded.accessRestricted, accessAllow = excluded.accessAllow, limitType = excluded.limitType, limitValue = excluded.limitValue, limitReset = excluded.limitReset",
             )
             .bind(id)
             .bind(key)
             .bind(name)
+            .bind(note)
             .bind(machine_id)
             .bind(active)
             .bind(&now)
+            .bind(expires_at)
+            .bind(access_restricted)
+            .bind(access_allow)
+            .bind(&limit_type)
+            .bind(limit_value)
+            .bind(&limit_reset)
             .execute(db)
             .await;
         }

@@ -53,13 +53,21 @@ impl Executor for HttpExecutor {
             let proxy = &req.credentials.provider_specific_data;
             let relay = proxy["vercelRelayUrl"].as_str().is_some_and(|s| !s.trim().is_empty());
             let proxy_client = if relay {
-                Some(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS)).build().map_err(|e| e.to_string())?)
+                Some(
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS))
+                        .pool_idle_timeout(std::time::Duration::from_millis(crate::config::fetch_keepalive_timeout_ms()))
+                        .build()
+                        .map_err(|e| e.to_string())?,
+                )
             } else if proxy["connectionProxyEnabled"] == true || proxy["strictProxy"] == true {
                 if proxy["connectionProxyEnabled"] != true { return Err("Strict proxy is unavailable".into()); }
                 let url = proxy["connectionProxyUrl"].as_str().filter(|s| !s.is_empty()).ok_or("Proxy URL is missing")?;
                 let no_proxy = proxy["connectionNoProxy"].as_str().and_then(reqwest::NoProxy::from_string);
                 let client = reqwest::Client::builder()
                     .connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS))
+                    .pool_idle_timeout(std::time::Duration::from_millis(crate::config::fetch_keepalive_timeout_ms()))
                     .proxy(reqwest::Proxy::all(url).map_err(|e| e.to_string())?.no_proxy(no_proxy))
                     .build().map_err(|e| e.to_string())?;
                 Some(client)

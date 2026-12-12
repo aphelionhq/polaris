@@ -716,6 +716,28 @@ pub async fn key_usage_in_window(pool: &PgPool, raw_key: &str, window_secs: i64)
     .unwrap_or(0)
 }
 
+pub async fn api_key_period_usage(
+    pool: &PgPool,
+    key_id: &str,
+    raw_key: &str,
+    reset: &str,
+) -> (f64, i64) {
+    let (start, _) = crate::services::key_limits::limit_period_bounds(reset, chrono::Local::now());
+    let start_str = start.map(crate::services::key_limits::format_utc_millis);
+    sqlx::query_as::<_, (f64, i64)>(
+        "SELECT COALESCE(SUM(cost), 0)::double precision,
+                COALESCE(SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)), 0)::bigint
+         FROM usageHistory
+         WHERE apiKey IN ($1, $2) AND ($3::text IS NULL OR timestamp >= $3)",
+    )
+    .bind(raw_key)
+    .bind(key_id)
+    .bind(start_str)
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0.0, 0))
+}
+
 /// Settings row `id = 1`, merged over the upstream defaults. Missing row reads as the defaults.
 pub async fn settings_get(pool: &PgPool) -> Result<serde_json::Value> {
     Ok(merge_with_defaults(settings_get_raw(pool).await?))
