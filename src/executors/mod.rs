@@ -165,6 +165,61 @@ async fn send_request(client: &reqwest::Client, request: reqwest::Request, data:
     send_request_with_timeout(client, request, data, None).await
 }
 
+fn is_stale_socket_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() {
+        return false;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("connection closed before message completed")
+            || msg.contains("other side closed")
+            || msg.contains("socket hang up")
+            || msg.contains("broken pipe")
+            || msg.contains("connection reset")
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
+fn build_fresh_client(data: Option<&Value>) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            crate::config::FETCH_CONNECT_TIMEOUT_MS,
+        ))
+        .pool_max_idle_per_host(0);
+    if let Some(proxy) = data {
+        if proxy["vercelRelayUrl"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        } else if proxy["connectionProxyEnabled"] == true
+            && let Some(url) = proxy["connectionProxyUrl"].as_str().filter(|s| !s.is_empty())
+        {
+            let no_proxy = proxy["connectionNoProxy"]
+                .as_str()
+                .and_then(reqwest::NoProxy::from_string);
+            builder = builder.proxy(reqwest::Proxy::all(url)?.no_proxy(no_proxy));
+        }
+    }
+    Ok(builder.build()?)
+}
+
 async fn send_request_with_timeout(
     client: &reqwest::Client,
     mut request: reqwest::Request,
@@ -187,14 +242,48 @@ async fn send_request_with_timeout(
         request.headers_mut().insert("x-relay-path", path.parse()?);
         *request.url_mut() = relay;
     }
-    let fut = client.execute(request);
-    let response = match header_timeout_ms {
-        Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), fut)
-            .await
-            .map_err(|_| anyhow::anyhow!("upstream response headers timed out after {ms}ms"))?,
-        None => fut.await,
+    let replay = if crate::config::is_fresh_socket_replay_enabled() {
+        request.try_clone()
+    } else {
+        None
     };
-    response.map_err(|e| e.without_url().into())
+    async fn exec_once(
+        c: &reqwest::Client,
+        req: reqwest::Request,
+        header_timeout_ms: Option<u64>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let fut = c.execute(req);
+        match header_timeout_ms {
+            Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), fut)
+                .await
+                .map_err(|_| anyhow::anyhow!("upstream response headers timed out after {ms}ms"))?,
+            None => fut.await,
+        }
+        .map_err(anyhow::Error::from)
+    }
+    match exec_once(client, request, header_timeout_ms).await {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            let is_stale = err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(is_stale_socket_error);
+            if is_stale && let Some(fresh_req) = replay {
+                tracing::debug!("executors | stale socket detected, replaying once on fresh socket");
+                let fresh_client = build_fresh_client(data)?;
+                return exec_once(&fresh_client, fresh_req, header_timeout_ms)
+                    .await
+                    .map_err(|e| {
+                        e.downcast::<reqwest::Error>()
+                            .map(|re| anyhow::Error::from(re.without_url()))
+                            .unwrap_or_else(|other| other)
+                    });
+            }
+            Err(err
+                .downcast::<reqwest::Error>()
+                .map(|re| anyhow::Error::from(re.without_url()))
+                .unwrap_or_else(|other| other))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -720,8 +809,15 @@ pub async fn execute(
     let mut attempts = 0;
     let response = loop {
         let cloned = outgoing.try_clone().context("upstream request cannot be retried")?;
+        let retry_client;
+        let exec_client = if attempts > 0 {
+            retry_client = build_fresh_client(request.provider_specific_data.as_ref())?;
+            &retry_client
+        } else {
+            client
+        };
         let result = send_request_with_timeout(
-            client,
+            exec_client,
             cloned,
             request.provider_specific_data.as_ref(),
             header_timeout_ms,

@@ -60,3 +60,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #56 | `PLS-056/feat-oauth-reconnect-ssrf-search` | feat(oauth): add reconnect in place, kiro error tests, and ssrf trusted origins | 2026-12-06 |
 | #62 | `PLS-061/fix-polaris-branding-flash` | fix(ui): rewrite 9router branding server-side to stop refresh flash | 2026-12-08 |
 | #63 | `PLS-062/feat-monitoring-disk-partitions` | feat(monitoring): show all mounted disk partitions in dashboard | 2026-12-08 |
+| #64 | `PLS-063/feat-keys-quota-proxy-headroom` | feat(auth): add key limits, 429 recovery, proxy replay, and pipx | 2026-12-12 |

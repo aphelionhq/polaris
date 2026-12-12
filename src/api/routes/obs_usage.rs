@@ -1108,15 +1108,20 @@ async fn usage_connection(
     let mut data = data;
     data["provider"] = json!(provider);
     data["authType"] = json!(auth_type);
-    Json(
-        crate::services::usage::get_usage_for_provider(
-            &data,
-            &proxy,
-            params.get("force").is_some_and(|s| s == "1"),
+    let is_rate_limited = data.get("errorCode").and_then(Value::as_u64) == Some(429);
+    let force = params.get("force").is_some_and(|s| s == "1") || is_rate_limited;
+    let read_started_ms = chrono::Utc::now().timestamp_millis();
+    let usage = crate::services::usage::get_usage_for_provider(&data, &proxy, force).await;
+    if is_rate_limited {
+        let _ = crate::services::codex_quota_recovery::release_rate_limit_from_usage(
+            &state.db,
+            &connection_id,
+            &usage,
+            read_started_ms,
         )
-        .await,
-    )
-    .into_response()
+        .await;
+    }
+    Json(usage).into_response()
 }
 
 async fn claude_reset(
@@ -1151,6 +1156,20 @@ async fn claude_reset(
         Ok(c) => c,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":e}))).into_response(),
     };
+    let mut data = data;
+    if data["refreshToken"].is_string()
+        && (data["expiresAt"].is_string() || data["tokenExpiresAt"].is_string())
+    {
+        let conn = crate::oauth::Connection {
+            id: connection_id.clone(),
+            provider: provider.clone(),
+            data: data.clone(),
+            db: state.db.clone(),
+        };
+        if let Ok(refreshed) = crate::oauth::refresh_if_needed(conn).await {
+            data = refreshed.data;
+        }
+    }
     let token = data["accessToken"].as_str().unwrap_or("");
     let grant = body["grantId"].as_str().unwrap_or("");
     match crate::services::usage::claude::consume_reset_grant(
@@ -1164,6 +1183,14 @@ async fn claude_reset(
     {
         Ok(mut result) => {
             let status = if result["ok"] == true {
+                if let Err(e) = crate::services::codex_quota_recovery::clear_connection_model_locks(
+                    &state.db,
+                    &connection_id,
+                )
+                .await
+                {
+                    tracing::warn!("claude-reset failed to clear local model locks: {e}");
+                }
                 StatusCode::OK
             } else {
                 let code = result["status"].as_u64().unwrap_or(409);

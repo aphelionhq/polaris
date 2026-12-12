@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -15,13 +16,16 @@ const KV_SCOPE: &str = "process_supervisor";
 
 #[derive(Debug, Clone)]
 pub struct FixedCommand {
-    pub program: &'static str,
+    pub program: Cow<'static, str>,
     pub args: Vec<String>,
 }
 
 impl FixedCommand {
-    pub fn new(program: &'static str, args: Vec<String>) -> Self {
-        Self { program, args }
+    pub fn new(program: impl Into<Cow<'static, str>>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+        }
     }
 }
 
@@ -255,7 +259,7 @@ impl ProcessSupervisor {
             (Stdio::null(), Stdio::null())
         };
 
-        let mut command = Command::new(cmd.program);
+        let mut command = Command::new(cmd.program.as_ref());
         command
             .args(&cmd.args)
             .stdin(Stdio::null())
@@ -276,7 +280,7 @@ impl ProcessSupervisor {
             id: id.to_owned(),
             pid,
             status: "running".to_owned(),
-            program: cmd.program.to_owned(),
+            program: cmd.program.into_owned(),
             started_at: Some(now_iso()),
             stopped_at: None,
             exit_code: None,
@@ -378,7 +382,7 @@ impl ProcessSupervisor {
         log_path: Option<&Path>,
         timeout: Duration,
     ) -> Result<Output, SupervisorError> {
-        let mut command = Command::new(cmd.program);
+        let mut command = Command::new(cmd.program.as_ref());
         command
             .args(&cmd.args)
             .stdin(Stdio::null())

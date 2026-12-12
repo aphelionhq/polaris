@@ -223,14 +223,18 @@ async fn read_key_rows(db: &PgPool, id: Option<&str>) -> sqlx::Result<Vec<Value>
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
             Option<i64>,
             Option<String>,
             Option<String>,
             Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<f64>,
             Option<String>,
         ),
     >(
-        "SELECT id, key, name, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow
+        "SELECT id, key, name, note, machineId, isActive, createdAt, expiresAt, accessRestricted, accessAllow, limitType, limitValue, limitReset
          FROM apiKeys WHERE ($1::text IS NULL OR id = $1) ORDER BY createdAt",
     )
     .bind(id)
@@ -240,7 +244,21 @@ async fn read_key_rows(db: &PgPool, id: Option<&str>) -> sqlx::Result<Vec<Value>
     Ok(rows
         .into_iter()
         .map(
-            |(id, key, name, machine_id, is_active, created_at, expires_at, access_restricted, raw_allow)| {
+            |(
+                id,
+                key,
+                name,
+                note,
+                machine_id,
+                is_active,
+                created_at,
+                expires_at,
+                access_restricted,
+                raw_allow,
+                limit_type,
+                limit_value,
+                limit_reset,
+            )| {
                 let restricted = access_restricted.unwrap_or(0) != 0;
                 let allow = if restricted {
                     raw_allow
@@ -250,14 +268,21 @@ async fn read_key_rows(db: &PgPool, id: Option<&str>) -> sqlx::Result<Vec<Value>
                 } else {
                     vec![]
                 };
+                let limit = crate::services::key_limits::limit_from_columns(
+                    limit_type,
+                    limit_value,
+                    limit_reset,
+                );
                 json!({
                     "id": id,
                     "key": key,
                     "name": name,
+                    "note": note,
                     "machineId": machine_id,
                     "isActive": is_active.unwrap_or(0) != 0,
                     "createdAt": created_at,
                     "expiresAt": expires_at,
+                    "limit": limit,
                     "access": { "restricted": restricted, "allow": allow }
                 })
             },
@@ -314,6 +339,18 @@ async fn list_keys(State(s): State<AppState>) -> Response {
         } else {
             0
         };
+        let key_limit: Option<crate::services::key_limits::KeyLimit> =
+            serde_json::from_value(k["limit"].clone()).ok();
+        let period_usage = match key_limit.as_ref() {
+            Some(lim) => Some(crate::db::api_key_period_usage(&s.db, &id, &raw_key, &lim.reset).await),
+            None => None,
+        };
+        let limit_status = crate::services::key_limits::key_limit_status(
+            key_limit.as_ref(),
+            k["expiresAt"].as_str(),
+            period_usage,
+            chrono::Local::now(),
+        );
         if let Some(obj) = k.as_object_mut() {
             obj.insert("quota".into(), quota.unwrap_or(Value::Null));
             obj.insert("quotaUsed".into(), json!(quota_used));
@@ -322,6 +359,7 @@ async fn list_keys(State(s): State<AppState>) -> Response {
                 "limitsUsage".into(),
                 limits_usage(&id, tpm_used),
             );
+            obj.insert("limitStatus".into(), limit_status);
         }
     }
     Json(json!({ "keys": keys })).into_response()
@@ -334,6 +372,28 @@ async fn create_key(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         .filter(|s| !s.is_empty())
     else {
         return err(StatusCode::BAD_REQUEST, "Name is required");
+    };
+    if name.chars().count() > crate::services::key_limits::API_KEY_NAME_MAX_LENGTH {
+        return err(StatusCode::BAD_REQUEST, "Name must be 100 characters or fewer");
+    }
+    let note: Option<String> = match body.get("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw_note)) => {
+            let trimmed = raw_note.trim();
+            if trimmed.chars().count() > crate::services::key_limits::API_KEY_NOTE_MAX_LENGTH {
+                return err(StatusCode::BAD_REQUEST, "Note must be 500 characters or fewer");
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return err(StatusCode::BAD_REQUEST, "Note must be a string"),
+    };
+    let limit_patch = match crate::services::key_limits::validate_key_limit_input(&body) {
+        Ok(p) => p,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
     };
 
     let raw_custom = body["customKey"].as_str().map(str::trim).unwrap_or("");
@@ -392,15 +452,25 @@ async fn create_key(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         .flatten();
     let now = crate::db::now_iso();
 
+    let limit_type = limit_patch.limit.as_ref().map(|l| l.kind.clone());
+    let limit_value = limit_patch.limit.as_ref().map(|l| l.value);
+    let limit_reset = limit_patch.limit.as_ref().map(|l| l.reset.clone());
+    let expires_at = limit_patch.expires_at;
+
     let res = sqlx::query(
-        "INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow)
-         VALUES($1, $2, $3, $4, 1, $5, 0, '[]')",
+        "INSERT INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, accessRestricted, accessAllow, limitType, limitValue, limitReset, expiresAt)
+         VALUES($1, $2, $3, $4, $5, 1, $6, 0, '[]', $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(&key)
     .bind(name)
+    .bind(&note)
     .bind(&machine_id)
     .bind(&now)
+    .bind(&limit_type)
+    .bind(limit_value)
+    .bind(&limit_reset)
+    .bind(&expires_at)
     .execute(&s.db)
     .await;
     if res.is_err() {
@@ -411,8 +481,11 @@ async fn create_key(State(s): State<AppState>, Json(body): Json<Value>) -> Respo
         Json(json!({
             "key": key,
             "name": name,
+            "note": note,
             "id": id,
-            "machineId": machine_id
+            "machineId": machine_id,
+            "limit": limit_patch.limit,
+            "expiresAt": expires_at,
         })),
     )
         .into_response()
@@ -592,11 +665,24 @@ async fn get_key(State(s): State<AppState>, Path(id): Path<String>) -> Response 
     } else {
         0
     };
+    let key_limit: Option<crate::services::key_limits::KeyLimit> =
+        serde_json::from_value(key["limit"].clone()).ok();
+    let period_usage = match key_limit.as_ref() {
+        Some(lim) => Some(crate::db::api_key_period_usage(&s.db, &id, &raw_key, &lim.reset).await),
+        None => None,
+    };
+    let limit_status = crate::services::key_limits::key_limit_status(
+        key_limit.as_ref(),
+        key["expiresAt"].as_str(),
+        period_usage,
+        chrono::Local::now(),
+    );
     if let Some(obj) = key.as_object_mut() {
         obj.insert(
             "limitsUsage".into(),
             limits_usage(&id, tpm_used),
         );
+        obj.insert("limitStatus".into(), limit_status);
     }
     Json(json!({ "key": key })).into_response()
 }
@@ -615,6 +701,9 @@ async fn update_key(
         let Some(trimmed) = n.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return err(StatusCode::BAD_REQUEST, "Key name cannot be empty");
         };
+        if trimmed.chars().count() > crate::services::key_limits::API_KEY_NAME_MAX_LENGTH {
+            return err(StatusCode::BAD_REQUEST, "Name must be 100 characters or fewer");
+        }
         if let Ok(others) = read_key_rows(&s.db, None).await {
             if others.iter().any(|k| {
                 k["id"].as_str() != Some(&id)
@@ -626,6 +715,20 @@ async fn update_key(
             }
         }
         name = Some(trimmed.to_string());
+    }
+    let mut note = existing["note"].as_str().map(str::to_string);
+    if let Some(n) = body.get("note") {
+        if n.is_null() {
+            note = None;
+        } else if let Some(s) = n.as_str() {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > crate::services::key_limits::API_KEY_NOTE_MAX_LENGTH {
+                return err(StatusCode::BAD_REQUEST, "Note must be 500 characters or fewer");
+            }
+            note = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        } else {
+            return err(StatusCode::BAD_REQUEST, "Note must be a string");
+        }
     }
 
     let regenerate = body.get("regenerate").and_then(Value::as_bool) == Some(true);
@@ -674,16 +777,25 @@ async fn update_key(
         is_active = b;
     }
 
-    let mut expires_at = existing["expiresAt"].as_str().map(str::to_string);
-    if let Some(exp) = body.get("expiresAt") {
-        if exp.is_null() {
-            expires_at = None;
-        } else if let Some(s) = exp.as_str().filter(|s| is_valid_iso_date(s)) {
-            expires_at = Some(s.to_string());
-        } else {
-            return err(StatusCode::BAD_REQUEST, "expiresAt must be an ISO date or null");
-        }
-    }
+    let limit_patch = match crate::services::key_limits::validate_key_limit_input(&body) {
+        Ok(p) => p,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
+    let expires_at = if limit_patch.has_expires_at {
+        limit_patch.expires_at
+    } else {
+        existing["expiresAt"].as_str().map(str::to_string)
+    };
+    let existing_limit: Option<crate::services::key_limits::KeyLimit> =
+        serde_json::from_value(existing["limit"].clone()).ok();
+    let final_limit = if limit_patch.has_limit {
+        limit_patch.limit
+    } else {
+        existing_limit
+    };
+    let limit_type = final_limit.as_ref().map(|l| l.kind.clone());
+    let limit_value = final_limit.as_ref().map(|l| l.value);
+    let limit_reset = final_limit.as_ref().map(|l| l.reset.clone());
 
     let mut restricted = existing["access"]["restricted"].as_bool().unwrap_or(false);
     let mut allow_json =
@@ -699,7 +811,7 @@ async fn update_key(
     }
 
     if sqlx::query(
-        "UPDATE apiKeys SET name = $1, key = $2, isActive = $3, expiresAt = $4, accessRestricted = $5, accessAllow = $6 WHERE id = $7",
+        "UPDATE apiKeys SET name = $1, key = $2, isActive = $3, expiresAt = $4, accessRestricted = $5, accessAllow = $6, note = $7, limitType = $8, limitValue = $9, limitReset = $10 WHERE id = $11",
     )
     .bind(&name)
     .bind(&key_val)
@@ -707,6 +819,10 @@ async fn update_key(
     .bind(&expires_at)
     .bind(if restricted { 1i64 } else { 0i64 })
     .bind(&allow_json)
+    .bind(&note)
+    .bind(&limit_type)
+    .bind(limit_value)
+    .bind(&limit_reset)
     .bind(&id)
     .execute(&s.db)
     .await
@@ -769,6 +885,18 @@ async fn update_key(
     } else {
         0
     };
+    let key_limit: Option<crate::services::key_limits::KeyLimit> =
+        serde_json::from_value(updated["limit"].clone()).ok();
+    let period_usage = match key_limit.as_ref() {
+        Some(lim) => Some(crate::db::api_key_period_usage(&s.db, &id, &key_val, &lim.reset).await),
+        None => None,
+    };
+    let limit_status = crate::services::key_limits::key_limit_status(
+        key_limit.as_ref(),
+        updated["expiresAt"].as_str(),
+        period_usage,
+        chrono::Local::now(),
+    );
     if let Some(obj) = updated.as_object_mut() {
         obj.insert("quota".into(), saved_quota.unwrap_or(Value::Null));
         obj.insert("quotaUsed".into(), json!(quota_used));
@@ -777,6 +905,7 @@ async fn update_key(
             "limitsUsage".into(),
             limits_usage(&id, tpm_used),
         );
+        obj.insert("limitStatus".into(), limit_status);
     }
 
     Json(json!({ "key": updated })).into_response()

@@ -309,13 +309,18 @@ pub async fn get_usage_for_provider(conn: &Value, proxy: &Value, force: bool) ->
             opencode_go::get_usage(
                 &client,
                 "https://opencode.ai/zen/go/v1/usage",
-                Some(key),
+                Some(if key.is_empty() { token } else { key }),
                 false,
             )
             .await
         }
         "opencode-zen" => {
-            opencode_zen::get_usage(&client, "https://opencode.ai/zen/v1/usage", Some(key)).await
+            opencode_zen::get_usage(
+                &client,
+                "https://opencode.ai/zen/v1/usage",
+                Some(if key.is_empty() { token } else { key }),
+            )
+            .await
         }
         "deepseek" => {
             deepseek::get_usage(&client, "https://api.deepseek.com/user/balance", Some(key)).await

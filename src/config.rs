@@ -14,6 +14,47 @@ pub const COMBO_FIRST_RESPONSE_TIMEOUT_MS: u64 = 60 * 1000;
 pub const COMBO_FIRST_RESPONSE_GRACE_MS: u64 = 5 * 60 * 1000;
 pub const FETCH_CONNECT_TIMEOUT_MS: u64 = 60 * 1000;
 pub const TOTAL_REQUEST_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+pub const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 4 * 1000;
+pub const DEFAULT_RESPONSES_JSON_IDLE_TIMEOUT_MS: u64 = 120 * 1000;
+pub const DEFAULT_CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS: u64 = 90 * 1000;
+
+/// Cap idle socket reuse (`FETCH_KEEPALIVE_TIMEOUT_MS`, default 4s) to reduce dead keep-alive hits.
+pub fn fetch_keepalive_timeout_ms() -> u64 {
+    std::env::var("FETCH_KEEPALIVE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_KEEPALIVE_TIMEOUT_MS)
+}
+
+/// Replay replayable requests once on a fresh socket after a stale-socket failure (`FETCH_FRESH_RETRY`, default on).
+pub fn is_fresh_socket_replay_enabled() -> bool {
+    !matches!(
+        std::env::var("FETCH_FRESH_RETRY")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("off" | "0" | "false" | "no")
+    )
+}
+
+/// Idle timeout per chunk when buffering `/v1/responses` SSE for non-stream JSON replies.
+pub fn responses_json_idle_timeout_ms() -> u64 {
+    std::env::var("RESPONSES_JSON_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_RESPONSES_JSON_IDLE_TIMEOUT_MS)
+}
+
+/// Pool idle timeout for first-party Anthropic HTTP/1.1 requests.
+pub fn claude_tls_pool_idle_timeout_ms() -> u64 {
+    std::env::var("CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS)
+}
 
 /// MiniMax Code gateways can delay response headers until generation has finished.
 pub fn minimax_code_response_headers_timeout_ms() -> u64 {

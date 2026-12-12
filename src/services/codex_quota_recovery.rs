@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-pub const PROBE_TTL_MS: i64 = 60_000;
+pub const PROBE_TTL_MS: i64 = 180_000;
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 static PROBE_TIMES: LazyLock<Mutex<HashMap<String, i64>>> =
@@ -165,6 +165,156 @@ pub async fn recover_codex_rate_limit_locks(
         }
     }
     recovered
+}
+
+fn window_remaining_percent(w: &Value) -> Option<f64> {
+    let obj = w.as_object()?;
+    if obj.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if let Some(rem) = obj.get("remainingPercentage").and_then(Value::as_f64)
+        && rem.is_finite()
+    {
+        return Some(rem);
+    }
+    let total = obj.get("total").and_then(Value::as_f64)?;
+    let used = obj.get("used").and_then(Value::as_f64)?;
+    if total > 0.0 && used.is_finite() {
+        Some(((total - used) / total) * 100.0)
+    } else {
+        None
+    }
+}
+
+fn has_quota_capacity(quotas: &Value) -> bool {
+    let Some(obj) = quotas.as_object() else {
+        return false;
+    };
+    let mut measured = false;
+    for win in obj.values() {
+        if let Some(rem) = window_remaining_percent(win) {
+            measured = true;
+            if rem <= 0.0 {
+                return false;
+            }
+        }
+    }
+    measured
+}
+
+fn is_lock_released_by_usage(provider: &str, usage: &Value, lock_key: &str) -> bool {
+    match provider {
+        "codex" => usage.get("limitReached") == Some(&Value::Bool(false)),
+        "claude" => {
+            let model = lock_key
+                .strip_prefix("modelLock_")
+                .filter(|&m| m != "__all");
+            crate::services::claude_quota_recovery::is_claude_usage_available(usage, model)
+        }
+        _ => has_quota_capacity(&usage["quotas"]),
+    }
+}
+
+/// Release stored HTTP 429 locks on a connection when a fresh usage response shows quota is back.
+pub async fn release_rate_limit_from_usage(
+    pool: &PgPool,
+    connection_id: &str,
+    usage: &Value,
+    read_started_ms: i64,
+) -> bool {
+    if !usage["quotas"].is_object() || !usage["message"].is_null() {
+        return false;
+    }
+    let Ok(Some((provider, raw))) = sqlx::query_as::<_, (String, String)>(
+        "SELECT provider, data FROM providerConnections WHERE id = $1",
+    )
+    .bind(connection_id)
+    .fetch_optional(pool)
+    .await
+    else {
+        return false;
+    };
+    let Ok(mut data) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if data.get("errorCode").and_then(Value::as_u64) != Some(429) {
+        return false;
+    }
+    if let Some(err_at_ms) = data
+        .get("lastErrorAt")
+        .and_then(Value::as_str)
+        .and_then(crate::db::parse_timestamp)
+        .map(|dt| dt.timestamp_millis())
+        && err_at_ms > read_started_ms
+    {
+        return false;
+    }
+
+    let lock_keys: Vec<String> = data
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| k.starts_with("modelLock_"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut active = Vec::new();
+    let mut expired = Vec::new();
+    for k in lock_keys {
+        if data
+            .get(&k)
+            .and_then(Value::as_str)
+            .is_some_and(crate::db::is_future)
+        {
+            active.push(k);
+        } else {
+            expired.push(k);
+        }
+    }
+
+    let released: Vec<String> = if !active.is_empty() {
+        active
+            .iter()
+            .filter(|k| is_lock_released_by_usage(&provider, usage, k))
+            .cloned()
+            .collect()
+    } else if is_lock_released_by_usage(&provider, usage, "modelLock___all") {
+        Vec::new()
+    } else {
+        return false;
+    };
+
+    if !active.is_empty() && released.is_empty() {
+        return false;
+    }
+    let all_cleared = released.len() == active.len();
+    if let Some(obj) = data.as_object_mut() {
+        for k in &released {
+            obj.remove(k);
+        }
+        for k in &expired {
+            obj.remove(k);
+        }
+        if all_cleared {
+            obj.insert("testStatus".into(), json!("active"));
+            for k in ["lastError", "errorCode", "lastErrorAt", "rateLimitedUntil"] {
+                obj.insert(k.into(), Value::Null);
+            }
+            obj.insert("backoffLevel".into(), json!(0));
+        }
+    }
+    let ok = sqlx::query("UPDATE providerConnections SET data = $1 WHERE id = $2 AND data = $3")
+        .bind(data.to_string())
+        .bind(connection_id)
+        .bind(raw)
+        .execute(pool)
+        .await
+        .is_ok_and(|r| r.rows_affected() == 1);
+    if ok && all_cleared {
+        crate::routing::cooldown::global().clear(connection_id);
+    }
+    ok
 }
 
 #[cfg(test)]

@@ -67,7 +67,11 @@
       "createdAt": "TEXT NOT NULL",
       "accessRestricted": "INTEGER DEFAULT 0",
       "accessAllow": "TEXT",
-      "expiresAt": "TEXT"
+      "expiresAt": "TEXT",
+      "note": "TEXT",
+      "limitType": "TEXT",
+      "limitValue": "REAL",
+      "limitReset": "TEXT"
     },
     "indexes": [
       "CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)",

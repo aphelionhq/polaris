@@ -63,7 +63,9 @@ fn redact(mut v: Value) -> Value {
             .get_mut("providerSpecificData")
             .and_then(Value::as_object_mut)
         {
-            p.remove("sessionToken");
+            for key in ["sessionToken", "opendesignControlKey", "dpopJwk"] {
+                p.remove(key);
+            }
         }
     }
     v
