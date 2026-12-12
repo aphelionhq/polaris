@@ -297,11 +297,16 @@ fn inject_claude_system(body: &mut Value, prompt: &str, position: &str) {
             let last_cache_idx = sys
                 .iter()
                 .rposition(|b| b.get("cache_control").is_some_and(|v| !v.is_null() && v != false));
-            if let Some(idx) = last_cache_idx {
-                sys.insert(idx, block);
-            } else {
-                sys.push(block);
+            let mut insert_at = last_cache_idx.unwrap_or(sys.len());
+            if sys
+                .get(insert_at)
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with(crate::translator::schema::defaults::CLAUDE_SYSTEM_PROMPT))
+            {
+                insert_at += 1;
             }
+            sys.insert(insert_at, block);
         }
         _ => {
             obj.insert("system".into(), Value::String(prompt.to_owned()));

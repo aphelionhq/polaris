@@ -228,18 +228,12 @@ pub fn translate_request(
     if src == tgt {
         let mut result = body.clone();
         if tgt == FORMAT_CLAUDE {
-            if let Some(messages) = result.get_mut("messages").and_then(Value::as_array_mut) {
-                for message in messages {
-                    if message["role"] == "assistant" {
-                        if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
-                            blocks.retain(|block| {
-                                !matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))
-                                    || block["signature"].as_str().is_some_and(crate::services::claude_signature::is_valid_claude_signature)
-                            });
-                        }
-                    }
-                }
-            }
+            crate::translator::claude::prepare_claude_passthrough_thinking(
+                &mut result,
+                model,
+                provider,
+                credentials.and_then(|c| c.get("connectionId").and_then(Value::as_str)),
+            );
         }
         return result;
     }
@@ -250,7 +244,26 @@ pub fn translate_request(
         if tgt == FORMAT_CLAUDE && is_ag_provider {
             return openai_to_claude_request_for_antigravity(model, body, stream, credentials);
         }
-        return direct_fn(model, body, stream, credentials);
+        let mut out = direct_fn(model, body, stream, credentials);
+        if tgt == FORMAT_CLAUDE && provider == Some("claude") {
+            if let Some(messages) = out.get_mut("messages").and_then(Value::as_array_mut) {
+                for msg in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+                    if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                        blocks.retain(|b| {
+                            !(b["type"] == "thinking"
+                                && b["signature"].as_str() == Some(crate::translator::schema::defaults::DEFAULT_CLAUDE_SIGNATURE))
+                        });
+                    }
+                }
+            }
+            crate::translator::claude::restore_claude_thinking_in_body(
+                &mut out,
+                model,
+                "claude",
+                credentials.and_then(|c| c.get("connectionId").and_then(Value::as_str)),
+            );
+        }
+        return out;
     }
 
     // Pivot through OpenAI: source -> openai -> target

@@ -49,6 +49,7 @@ pub struct ExecutorRequest {
     pub model: String,
     pub body: Value,
     pub stream: bool,
+    pub client_requested_streaming: bool,
     pub credentials: Credentials,
     pub provider_session_id: Option<String>,
     pub client_tool: Option<String>,

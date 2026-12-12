@@ -24,6 +24,7 @@ mod kimchi;
 mod kiro;
 mod mimo_free;
 mod minimax_code;
+mod mistral;
 mod muse_web;
 mod opencode;
 mod opencode_go;
@@ -510,6 +511,9 @@ pub async fn execute(
     let mut codex_headers: Vec<(&'static str, String)> = Vec::new();
     if provider.id == "codex" {
         codex_headers = codex::prepare(&mut request.body, request.provider_specific_data.as_ref())?;
+    }
+    if provider.id == "mistral" {
+        mistral::prepare(&mut request.body);
     }
     if provider.id == "kimchi" {
         kimchi::prepare(&request.model, &mut request.body);
