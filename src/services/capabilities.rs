@@ -2134,8 +2134,8 @@ mod tests {
 
         let mm4 = get_capabilities_for_model(Some("minimax"), "MiniMax-M4", Some("minimax"));
         assert_eq!(mm4.thinking_format, Some("claude-adaptive"));
-        assert_eq!(mm4.context_window, 204_800);
-        assert_eq!(mm4.max_output, 131_072);
+        assert_eq!(mm4.context_window, 1_000_000);
+        assert_eq!(mm4.max_output, 262_144);
 
         let gaip = get_capabilities_for_model(Some("google-ai-plan"), "gemini-4-hydrogen", Some("google-ai-plan"));
         assert_eq!(gaip.thinking_format, Some("gemini-3"));

@@ -85,33 +85,10 @@ fn p256_keypair_from_jwk(jwk: &Value) -> Result<EcdsaKeyPair, String> {
     pub_uncompressed.extend_from_slice(&x);
     pub_uncompressed.extend_from_slice(&y);
 
-    // Build PKCS#8 v1 PrivateKeyInfo wrapping ECPrivateKey(v1, d, [1] BIT STRING pub)
-    // AlgorithmIdentifier for id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
-    let alg_id: &[u8] = &[
-        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
-        0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
-    ];
-    let mut ec_priv = Vec::with_capacity(110);
-    ec_priv.extend_from_slice(&[0x30, 0x00]); // outer seq len placeholder
-    ec_priv.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1
-    ec_priv.extend_from_slice(&[0x04, 0x20]);
-    ec_priv.extend_from_slice(&d);
-    ec_priv.extend_from_slice(&[0xa1, 0x44, 0x03, 0x42, 0x00]);
-    ec_priv.extend_from_slice(&pub_uncompressed);
-    ec_priv[1] = (ec_priv.len() - 2) as u8;
-
-    let mut pkcs8 = Vec::with_capacity(140);
-    pkcs8.extend_from_slice(&[0x30, 0x00]);
-    pkcs8.extend_from_slice(&[0x02, 0x01, 0x00]); // version = 0
-    pkcs8.extend_from_slice(alg_id);
-    pkcs8.push(0x04);
-    pkcs8.push(ec_priv.len() as u8);
-    pkcs8.extend_from_slice(&ec_priv);
-    pkcs8[1] = (pkcs8.len() - 2) as u8;
-
-    EcdsaKeyPair::from_pkcs8(
+    EcdsaKeyPair::from_private_key_and_public_key(
         &ECDSA_P256_SHA256_FIXED_SIGNING,
-        &pkcs8,
+        &d,
+        &pub_uncompressed,
         &SystemRandom::new(),
     )
     .map_err(|_| "Failed to load P-256 keypair".to_string())
