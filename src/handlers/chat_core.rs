@@ -710,6 +710,34 @@ async fn read_body_bytes(body: ExecutorBody) -> Result<Vec<u8>, String> {
     }
 }
 
+async fn read_body_bytes_with_idle_timeout(
+    body: ExecutorBody,
+    idle_ms: u64,
+) -> Result<Vec<u8>, (u16, String)> {
+    match body {
+        ExecutorBody::Json(v) => serde_json::to_vec(&v).map_err(|e| (502, e.to_string())),
+        ExecutorBody::Bytes(b) => Ok(b),
+        ExecutorBody::Stream(mut rx) => {
+            let mut out = Vec::new();
+            let idle = std::time::Duration::from_millis(idle_ms);
+            loop {
+                match tokio::time::timeout(idle, rx.recv()).await {
+                    Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+                    Ok(Some(Err(e))) => return Err((502, e)),
+                    Ok(None) => return Ok(out),
+                    Err(_) => {
+                        drop(rx);
+                        return Err((
+                            504,
+                            "Upstream Responses stream stalled while preparing JSON".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Merge usage snapshots across SSE events (`message_start` input/cache + `message_delta` output).
 fn merge_token_counts(
     prev: crate::services::pricing::TokenCounts,
@@ -1121,10 +1149,11 @@ pub async fn handle_chat_core(
     let mut translated_body = if passthrough {
         let mut body = options.body.clone();
         if target_format == FORMAT_CLAUDE {
-            crate::translator::claude::normalize_claude_passthrough(
+            crate::translator::claude::normalize_claude_passthrough_with_connection(
                 &mut body,
                 &upstream_model,
                 &options.provider,
+                Some(options.credentials.connection_id.as_str()).filter(|s| !s.is_empty()),
             );
         }
         body
@@ -1218,6 +1247,7 @@ pub async fn handle_chat_core(
         model: options.model.clone(),
         body: translated_body,
         stream,
+        client_requested_streaming: client_requested_stream,
         credentials: options.credentials.clone(),
         provider_session_id: options.provider_session_id.clone(),
         client_tool: options.client_tool.clone(),
@@ -1327,12 +1357,27 @@ pub async fn handle_chat_core(
         };
     }
 
-    if let Some(hook) = &hooks.on_request_success {
-        hook().await;
-    }
-
     if fold_forced && let ExecutorBody::Stream(_) | ExecutorBody::Bytes(_) = &provider_resp.body {
-        let b = read_body_bytes(provider_resp.body).await.unwrap_or_default();
+        let b = if resp_format == FORMAT_OPENAI_RESPONSES {
+            match read_body_bytes_with_idle_timeout(
+                provider_resp.body,
+                crate::config::responses_json_idle_timeout_ms(),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err((err_status, message)) => {
+                    return ChatCoreResult::Error {
+                        status: err_status,
+                        message,
+                        headers: provider_resp.headers,
+                        retry_after: None,
+                    };
+                }
+            }
+        } else {
+            read_body_bytes(provider_resp.body).await.unwrap_or_default()
+        };
         let text = String::from_utf8_lossy(&b);
         // Codex/Responses keeps its dedicated fold below; chat SSE uses upstream parseSSEToOpenAIResponse.
         if resp_format != FORMAT_OPENAI_RESPONSES && let Some(folded) = parse_sse_to_openai_response(&text, &options.model) {
@@ -1379,9 +1424,28 @@ pub async fn handle_chat_core(
                 }
             }
             ExecutorBody::Stream(rx) => {
-                let b = read_body_bytes(ExecutorBody::Stream(rx))
+                let b = if resp_format == FORMAT_OPENAI_RESPONSES {
+                    match read_body_bytes_with_idle_timeout(
+                        ExecutorBody::Stream(rx),
+                        crate::config::responses_json_idle_timeout_ms(),
+                    )
                     .await
-                    .unwrap_or_default();
+                    {
+                        Ok(b) => b,
+                        Err((err_status, message)) => {
+                            return ChatCoreResult::Error {
+                                status: err_status,
+                                message,
+                                headers: provider_resp.headers,
+                                retry_after: None,
+                            };
+                        }
+                    }
+                } else {
+                    read_body_bytes(ExecutorBody::Stream(rx))
+                        .await
+                        .unwrap_or_default()
+                };
                 if let Ok(v) = serde_json::from_slice::<Value>(&b) {
                     v
                 } else if options.provider == "zed" {
@@ -1400,6 +1464,10 @@ pub async fn handle_chat_core(
                 }
             }
         };
+
+        if let Some(hook) = &hooks.on_request_success {
+            hook().await;
+        }
 
         let mut raw_json = raw_json;
         if let Some(map) = &tool_name_map {
@@ -1428,6 +1496,10 @@ pub async fn handle_chat_core(
             &provider_resp.headers,
             &translated,
         ));
+    }
+
+    if let Some(hook) = &hooks.on_request_success {
+        hook().await;
     }
 
     // A streaming client can receive a complete JSON response from generateContent.
@@ -1598,10 +1670,10 @@ mod header_tests {
                 );
                 let system = body["system"].as_array().unwrap();
                 assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
-                assert_eq!(system[1]["text"], caveman);
+                assert_eq!(system[1]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
+                assert_eq!(system[1]["cache_control"]["ttl"], "1h");
                 assert_eq!(system[2]["text"], ponytail);
-                assert_eq!(system[3]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
-                assert_eq!(system[3]["cache_control"]["ttl"], "1h");
+                assert_eq!(system[3]["text"], caveman);
                 assert_eq!(body["messages"][0], json!({"role":"user","content":"example question"}));
                 assert_eq!(body["messages"][1], json!({"role":"assistant","content":"example answer"}));
                 assert_eq!(body["messages"][2]["content"][0]["text"], "Reply with exactly: pong");

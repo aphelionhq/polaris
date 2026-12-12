@@ -806,9 +806,20 @@ fn build_gemini_core(model: &str, body: &Value, is_cli_or_ag: bool) -> Value {
                             Some(v) if v.is_object() => v.clone(),
                             _ => json!({}),
                         };
+                        let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                        let stored_sig = (!tc_id.is_empty())
+                            .then(|| crate::services::thought_signature_store::get_thought_signature(tc_id, None, None))
+                            .flatten();
+                        let sig = stored_sig
+                            .as_deref()
+                            .unwrap_or(defaults::DEFAULT_THINKING_GEMINI_CLI_SIGNATURE);
+                        let mut fc_obj = json!({ "name": name, "args": args });
+                        if !tc_id.is_empty() {
+                            fc_obj["id"] = json!(tc_id);
+                        }
                         parts.push(json!({
-                            "functionCall": { "name": name, "args": args },
-                            "thoughtSignature": defaults::DEFAULT_THINKING_GEMINI_CLI_SIGNATURE
+                            "functionCall": fc_obj,
+                            "thoughtSignature": sig
                         }));
                     }
                 }
@@ -896,7 +907,9 @@ fn build_gemini_core(model: &str, body: &Value, is_cli_or_ag: bool) -> Value {
     // Thinking config
     if let Some(effort) = body.get("reasoning_effort").and_then(|v| v.as_str()) {
         if effort != "none" {
-            let is_gemini_3 = model.contains("gemini-3");
+            let is_gemini_3 = model.contains("gemini-3")
+                || model.contains("gemini-4")
+                || model.contains("gemini-flash-lite");
             if is_gemini_3 {
                 let level = match effort {
                     "minimal" => "minimal",
@@ -1134,7 +1147,12 @@ pub fn gemini_to_openai_response(chunk: Option<&Value>, state: &mut TranslateSta
                 let args_val = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 let args_str =
                     serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
-                let tc_id = fallback_tool_call_id(tc_idx);
+                let tc_id = fc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| fallback_tool_call_id(tc_idx));
                 let mut delta = json!({
                     "tool_calls": [{
                         "index": tc_idx,

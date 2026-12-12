@@ -84,23 +84,117 @@ pub fn strip_stored_item_references(body: &mut Map<String, Value>) {
     });
 }
 
+fn has_unicode_property_escape(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let mut slashes = 0usize;
+            while i + slashes < bytes.len() && bytes[i + slashes] == b'\\' {
+                slashes += 1;
+            }
+            let after = i + slashes;
+            if slashes % 2 == 1
+                && after + 1 < bytes.len()
+                && matches!(bytes[after], b'p' | b'P')
+                && bytes[after + 1] == b'{'
+            {
+                return true;
+            }
+            i = after + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn has_lookaround(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_char_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_char_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' && in_char_class {
+            in_char_class = false;
+            i += 1;
+            continue;
+        }
+        if !in_char_class && b == b'(' && bytes.get(i + 1) == Some(&b'?') {
+            if matches!(bytes.get(i + 2), Some(b'=' | b'!')) {
+                return true;
+            }
+            if bytes.get(i + 2) == Some(&b'<') && matches!(bytes.get(i + 3), Some(b'=' | b'!')) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn strip_codex_unsupported_constraints(node: &mut Value) {
+    match node {
+        Value::Array(arr) => {
+            for item in arr {
+                strip_codex_unsupported_constraints(item);
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(pat) = obj.get("pattern").and_then(Value::as_str)
+                && (has_unicode_property_escape(pat) || has_lookaround(pat))
+            {
+                obj.remove("pattern");
+            }
+            obj.remove("uniqueItems");
+
+            for key in ["properties", "$defs", "definitions"] {
+                if let Some(Value::Object(sub_map)) = obj.get_mut(key) {
+                    for v in sub_map.values_mut() {
+                        strip_codex_unsupported_constraints(v);
+                    }
+                }
+            }
+            for (k, v) in obj.iter_mut() {
+                if matches!(k.as_str(), "properties" | "$defs" | "definitions" | "default" | "enum") {
+                    continue;
+                }
+                strip_codex_unsupported_constraints(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn normalize_codex_tools(body: &mut Map<String, Value>) {
     let mut valid_names = HashSet::new();
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         let mut out = Vec::with_capacity(tools.len());
         for tool in tools.drain(..) {
-            let Some(obj) = tool.as_object().cloned() else {
+            let Some(mut obj) = tool.as_object().cloned() else {
                 continue;
             };
             let tool_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
             if tool_type == "namespace" {
-                if let Some(sub) = obj.get("tools").and_then(Value::as_array) {
+                if let Some(sub) = obj.get_mut("tools").and_then(Value::as_array_mut) {
                     for st in sub {
                         if let Some(name) = st.get("name").and_then(Value::as_str) {
                             let trimmed = name.trim();
                             if !trimmed.is_empty() {
                                 valid_names.insert(trimmed.chars().take(128).collect::<String>());
                             }
+                        }
+                        if let Some(params) = st.get_mut("parameters") {
+                            strip_codex_unsupported_constraints(params);
                         }
                     }
                 }
@@ -129,13 +223,14 @@ pub fn normalize_codex_tools(body: &mut Map<String, Value>) {
                 .and_then(Value::as_str)
                 .or_else(|| fn_obj.as_ref()?.get("description").and_then(Value::as_str))
                 .map(str::to_string);
-            let parameters = obj
+            let mut parameters = obj
                 .get("parameters")
                 .and_then(Value::as_object)
                 .cloned()
                 .or_else(|| fn_obj.as_ref()?.get("parameters").and_then(Value::as_object).cloned())
                 .map(Value::Object)
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            strip_codex_unsupported_constraints(&mut parameters);
             let strict = obj
                 .get("strict")
                 .and_then(Value::as_bool)
@@ -176,6 +271,7 @@ const CODEX_MODEL_CAPACITY_MESSAGE: &str = "Selected model is at capacity";
 const CODEX_SSE_HANDSHAKE_TYPES: &[&str] = &[
     "response.created",
     "response.in_progress",
+    "response.metadata",
     "codex.rate_limits",
     "codex.response.metadata",
 ];
@@ -190,7 +286,8 @@ pub enum BootstrapFrameKind {
 }
 
 pub enum CodexPeekResult {
-    Overload { message: String },
+    Overload { message: String, account_fallback: bool },
+    Timeout(String),
     Stream { buffered: Vec<u8>, response: reqwest::Response },
     Error(String),
 }
@@ -307,15 +404,27 @@ pub fn classify_bootstrap_frame(frame: &str) -> BootstrapFrameKind {
 
 pub(crate) async fn peek_startup_overload(
     mut response: reqwest::Response,
-    account_count: usize,
+    buffers_json: bool,
 ) -> CodexPeekResult {
-    let bootstrap = account_count != 1;
     let mut buffered = Vec::new();
     let mut pending = String::new();
     let mut buffered_handshakes = 0usize;
+    let idle = std::time::Duration::from_millis(crate::config::responses_json_idle_timeout_ms());
 
     while buffered.len() < CODEX_SSE_PEEK_BYTES {
-        match response.chunk().await {
+        let next = if buffers_json {
+            match tokio::time::timeout(idle, response.chunk()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return CodexPeekResult::Timeout(
+                        "Upstream Responses stream stalled while preparing JSON".to_owned(),
+                    );
+                }
+            }
+        } else {
+            response.chunk().await
+        };
+        match next {
             Ok(Some(chunk)) => {
                 if chunk.is_empty() {
                     continue;
@@ -328,20 +437,21 @@ pub(crate) async fn peek_startup_overload(
                         continue;
                     }
                     match classify_bootstrap_frame(&frame) {
-                        BootstrapFrameKind::Overload { message, .. } => {
+                        BootstrapFrameKind::Overload { matched, message } => {
+                            let account_fallback = matches!(
+                                matched.as_str(),
+                                "selected model is at capacity" | "model_at_capacity"
+                            );
                             return CodexPeekResult::Overload {
                                 message: if message.is_empty() {
                                     CODEX_MODEL_CAPACITY_MESSAGE.to_owned()
                                 } else {
                                     message
                                 },
+                                account_fallback,
                             };
                         }
                         BootstrapFrameKind::Comment => {}
-                        BootstrapFrameKind::Handshake if !bootstrap => {
-                            release = true;
-                            break;
-                        }
                         BootstrapFrameKind::Handshake => {
                             buffered_handshakes += 1;
                             if buffered_handshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS {
@@ -361,15 +471,20 @@ pub(crate) async fn peek_startup_overload(
             }
             Ok(None) => {
                 if !pending.trim().is_empty()
-                    && let BootstrapFrameKind::Overload { message, .. } =
+                    && let BootstrapFrameKind::Overload { matched, message } =
                         classify_bootstrap_frame(&pending)
                 {
+                    let account_fallback = matches!(
+                        matched.as_str(),
+                        "selected model is at capacity" | "model_at_capacity"
+                    );
                     return CodexPeekResult::Overload {
                         message: if message.is_empty() {
                             CODEX_MODEL_CAPACITY_MESSAGE.to_owned()
                         } else {
                             message
                         },
+                        account_fallback,
                     };
                 }
                 break;
@@ -602,9 +717,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peek_startup_overload_handles_multi_vs_single_account() {
-        let sse = "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_at_capacity\",\"message\":\"Selected model is at capacity\"}}}\n\n";
-        let resp_multi = reqwest::Response::from(
+    async fn peek_startup_overload_holds_handshake_including_response_metadata() {
+        let sse = "event: response.metadata\ndata: {\"type\":\"response.metadata\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_at_capacity\",\"message\":\"Selected model is at capacity\"}}}\n\n";
+        let resp = reqwest::Response::from(
             axum::http::Response::builder()
                 .status(200)
                 .header("content-type", "text/event-stream")
@@ -612,21 +727,35 @@ mod tests {
                 .unwrap(),
         );
         assert!(matches!(
-            peek_startup_overload(resp_multi, 2).await,
-            CodexPeekResult::Overload { .. }
+            peek_startup_overload(resp, false).await,
+            CodexPeekResult::Overload { account_fallback: true, .. }
         ));
+    }
 
-        let resp_single = reqwest::Response::from(
-            axum::http::Response::builder()
-                .status(200)
-                .header("content-type", "text/event-stream")
-                .body(reqwest::Body::from(sse))
-                .unwrap(),
-        );
-        // Eager mode on single account releases immediately after first handshake event.
-        assert!(matches!(
-            peek_startup_overload(resp_single, 1).await,
-            CodexPeekResult::Stream { .. }
-        ));
+    #[test]
+    fn tool_schema_sanitizer_strips_unicode_escapes_lookarounds_and_unique_items() {
+        let mut body = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "pattern": "^\\p{L}+$" },
+                        "look": { "type": "string", "pattern": "^(?=a)b$" },
+                        "safe": { "type": "string", "pattern": "^[(?=!<]+$" },
+                        "tags": { "type": "array", "uniqueItems": true },
+                        "pattern": { "type": "string", "default": "\\p{L}", "enum": ["a"] }
+                    }
+                }
+            }]
+        });
+        normalize_codex_tools(body.as_object_mut().unwrap());
+        let props = &body["tools"][0]["parameters"]["properties"];
+        assert!(props["name"].get("pattern").is_none());
+        assert!(props["look"].get("pattern").is_none());
+        assert_eq!(props["safe"]["pattern"], "^[(?=!<]+$");
+        assert!(props["tags"].get("uniqueItems").is_none());
+        assert_eq!(props["pattern"]["default"], "\\p{L}");
     }
 }

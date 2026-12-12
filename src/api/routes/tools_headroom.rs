@@ -230,8 +230,11 @@ async fn extras_post(body: Option<Json<Value>>) -> Response {
     let mut spec_parts = vec!["proxy"];
     spec_parts.extend(requested.iter().copied());
     let spec = format!("headroom-ai[{}]", spec_parts.join(","));
+    let python = find_python_310(find_headroom_binary().as_deref())
+        .await
+        .unwrap_or_else(|| "python3".to_owned());
     let cmd = FixedCommand::new(
-        "python3",
+        python,
         vec![
             "-m".to_owned(),
             "pip".to_owned(),
@@ -311,7 +314,10 @@ async fn extras_delete(body: Option<Json<Value>>) -> Response {
         "-y".to_owned(),
     ];
     args.extend(pkgs.clone());
-    let cmd = FixedCommand::new("python3", args);
+    let python = find_python_310(find_headroom_binary().as_deref())
+        .await
+        .unwrap_or_else(|| "python3".to_owned());
+    let cmd = FixedCommand::new(python, args);
     let log_path = headroom_dir().join("install.log");
     match process_supervisor::ProcessSupervisor::run_once(
         cmd,
@@ -387,29 +393,194 @@ struct LocalInstall {
     extras: Value,
 }
 
+fn extra_bin_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = [
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin",
+        "/Library/Frameworks/Python.framework/Versions/3.12/bin",
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin",
+        "/Library/Frameworks/Python.framework/Versions/3.10/bin",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .collect();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        dirs.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
+    dirs.push(std::path::PathBuf::from("/usr/bin"));
+    dirs.push(std::path::PathBuf::from("/bin"));
+    dirs
+}
+
+fn find_headroom_binary() -> Option<std::path::PathBuf> {
+    let mut dirs = extra_bin_dirs();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    for dir in dirs {
+        let cand = dir.join("headroom");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn python_candidates(headroom_bin: Option<&std::path::Path>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |p: String| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    if let Some(bin) = headroom_bin {
+        let launcher_dir = bin.parent().map(std::path::Path::to_path_buf);
+        let resolved_dir = std::fs::canonicalize(bin)
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        if let Some(ref rd) = resolved_dir
+            && launcher_dir.as_ref() != Some(rd)
+        {
+            for name in ["python3", "python3.13", "python"] {
+                push(rd.join(name).to_string_lossy().into_owned());
+            }
+        }
+        if let Some(ref ld) = launcher_dir {
+            for name in ["python3", "python3.13", "python"] {
+                push(ld.join(name).to_string_lossy().into_owned());
+            }
+        }
+    }
+    for dir in extra_bin_dirs() {
+        for name in ["python3.13", "python3.12", "python3.11", "python3.10", "python3", "python"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for name in ["python3.13", "python3.12", "python3.11", "python3.10", "python3", "python"] {
+        push(name.to_owned());
+    }
+    out
+}
+
+fn parse_python_minor(version_out: &str) -> Option<(u32, u32)> {
+    let line = version_out.lines().next()?.trim();
+    let ver = line.strip_prefix("Python ")?;
+    let mut parts = ver.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+async fn find_python_310(headroom_bin: Option<&std::path::Path>) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for cand in python_candidates(headroom_bin) {
+        let ver = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::process::Command::new(&cand).arg("--version").output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let Some(ver_out) = ver else {
+            continue;
+        };
+        if !ver_out.status.success() {
+            continue;
+        }
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&ver_out.stdout),
+            String::from_utf8_lossy(&ver_out.stderr)
+        );
+        let Some((major, minor)) = parse_python_minor(&combined) else {
+            continue;
+        };
+        if (major, minor) < (3, 10) {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(cand.clone());
+        }
+        let has_pkg = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::process::Command::new(&cand)
+                .args(["-m", "pip", "show", "headroom-ai"])
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|o| o.status.success());
+        if has_pkg {
+            return Some(cand);
+        }
+    }
+    fallback
+}
+
 /// Upstream getInstalledHeadroomExtras: one `pip list` answers installed, version and extras.
 async fn local_install() -> LocalInstall {
-    let none = |python: Option<String>| LocalInstall { installed: false, path: None, python, version: None, extras: json!({"code": false, "ml": false}) };
+    let headroom_bin = find_headroom_binary();
+    let headroom_path = headroom_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let python = find_python_310(headroom_bin.as_deref())
+        .await
+        .unwrap_or_else(|| "python3".to_owned());
+    let none = |python: Option<String>| LocalInstall {
+        installed: false,
+        path: None,
+        python,
+        version: None,
+        extras: json!({"code": false, "ml": false}),
+    };
     let pip = process_supervisor::ProcessSupervisor::run_once(
-        FixedCommand::new("python3", vec!["-m".into(), "pip".into(), "list".into(), "--format=json".into(), "--disable-pip-version-check".into()]),
+        FixedCommand::new(
+            python.clone(),
+            vec![
+                "-m".into(),
+                "pip".into(),
+                "list".into(),
+                "--format=json".into(),
+                "--disable-pip-version-check".into(),
+            ],
+        ),
         None,
         None,
         Duration::from_secs(10),
     )
     .await;
-    let Ok(out) = pip else { return none(None) };
-    if !out.status.success() { return none(Some("python3".into())); }
-    let Ok(pkgs) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else { return none(Some("python3".into())) };
-    let names: std::collections::HashSet<String> = pkgs.iter().filter_map(|p| p["name"].as_str().map(str::to_lowercase)).collect();
-    let Some(version) = pkgs.iter().find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("headroom-ai"))).map(|p| p["version"].as_str().unwrap_or("").to_owned()) else {
-        return none(Some("python3".into()));
+    let Ok(out) = pip else {
+        return none(Some(python));
+    };
+    if !out.status.success() {
+        return none(Some(python));
+    }
+    let Ok(pkgs) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+        return none(Some(python));
+    };
+    let names: std::collections::HashSet<String> = pkgs
+        .iter()
+        .filter_map(|p| p["name"].as_str().map(str::to_lowercase))
+        .collect();
+    let Some(version) = pkgs
+        .iter()
+        .find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("headroom-ai")))
+        .map(|p| p["version"].as_str().unwrap_or("").to_owned())
+    else {
+        return none(Some(python));
     };
     // Upstream EXTRA_MARKERS: tree-sitter grammars mean [code]; torch/transformers mean [ml].
     let has = |m: &[&str]| m.iter().any(|x| names.contains(*x));
     LocalInstall {
         installed: true,
-        path: Some("headroom".into()),
-        python: Some("python3".into()),
+        path: headroom_path.or_else(|| Some("headroom".into())),
+        python: Some(python),
         version: Some(version),
         extras: json!({"code": has(&["tree-sitter", "tree-sitter-language-pack"]), "ml": has(&["torch", "huggingface-hub"])}),
     }

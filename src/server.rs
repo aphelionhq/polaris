@@ -81,6 +81,9 @@ fn make_router_with_db(
 ) -> (Router, PgPool) {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(crate::config::FETCH_CONNECT_TIMEOUT_MS))
+        .pool_idle_timeout(std::time::Duration::from_millis(
+            crate::config::fetch_keepalive_timeout_ms(),
+        ))
         .build()
         .expect("valid HTTP client");
     let state = AppState::new(
@@ -407,20 +410,98 @@ async fn api_auth(
     let Some(key_str) = key else {
         return unauthorized();
     };
-    let now_str = crate::db::now_iso();
-    let row: Option<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT COALESCE(accessRestricted,0)::bigint, id, accessAllow FROM apiKeys WHERE key = $1 AND isActive = 1 AND (expiresAt IS NULL OR expiresAt > $2)",
+    let row: Option<(
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT COALESCE(accessRestricted,0)::bigint, id, name, expiresAt, accessAllow, limitType, limitValue, limitReset
+         FROM apiKeys WHERE key = $1 AND isActive = 1",
     )
     .bind(key_str)
-    .bind(&now_str)
     .fetch_optional(&s.db)
     .await
     .ok()
     .flatten();
-    let Some((restricted, key_id, allow)) = row else {
+    let Some((restricted, key_id, key_name, expires_at, allow, limit_type, limit_value, limit_reset)) = row else {
         return unauthorized();
     };
     let raw_key = key_str.to_owned();
+    let key_label = key_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&key_id);
+    if crate::services::key_limits::is_key_expired(expires_at.as_deref(), chrono::Utc::now()) {
+        let exp_str = expires_at.as_deref().unwrap_or("");
+        return (
+            StatusCode::UNAUTHORIZED,
+            [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static("*")),
+                (header::HeaderName::from_static("x-should-retry"), axum::http::HeaderValue::from_static("false")),
+            ],
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "authentication_error",
+                    "code": "key_expired",
+                    "message": format!("API key \"{key_label}\" expired at {exp_str}.")
+                }
+            })),
+        )
+            .into_response();
+    }
+    let req_path = request.uri().path().to_owned();
+    let skip_over_limit = request.method() == axum::http::Method::GET
+        && (req_path.starts_with("/v1/models") || req_path.starts_with("/v1/usage") || req_path == "/v1");
+    if !skip_over_limit
+        && let Some(lim) = crate::services::key_limits::limit_from_columns(
+            limit_type,
+            limit_value,
+            limit_reset,
+        )
+    {
+        let (cost_used, tokens_used) =
+            crate::db::api_key_period_usage(&s.db, &key_id, &raw_key, &lim.reset).await;
+        let used = if lim.kind == "usd" { cost_used } else { tokens_used as f64 };
+        if used >= lim.value {
+            let period = if lim.reset == "never" { "total" } else { lim.reset.as_str() };
+            let fmt_limit = crate::services::key_limits::format_limit_amount(&lim.kind, lim.value);
+            let fmt_used = crate::services::key_limits::format_limit_amount(&lim.kind, used);
+            let (_, end) =
+                crate::services::key_limits::limit_period_bounds(&lim.reset, chrono::Local::now());
+            let resets_at = end.map(crate::services::key_limits::format_utc_millis);
+            let tail = match resets_at.as_deref() {
+                Some(ts) => format!(" Resets at {ts}."),
+                None => " Raise the limit in the dashboard to continue.".to_string(),
+            };
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_static("*")),
+                    (header::HeaderName::from_static("x-should-retry"), axum::http::HeaderValue::from_static("false")),
+                ],
+                Json(json!({
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "code": "quota_exceeded",
+                        "message": format!("API key \"{key_label}\" reached its {period} limit of {fmt_limit} ({fmt_used} used).{tail}")
+                    }
+                })),
+            )
+                .into_response();
+            if let Some(end_dt) = end {
+                let diff_ms = (end_dt.timestamp_millis() - chrono::Utc::now().timestamp_millis()).max(1);
+                let secs = ((diff_ms + 999) / 1000).max(1);
+                if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                }
+            }
+            return resp;
+        }
+    }
     if restricted != 0 {
         let access = crate::services::key_access::KeyAccess::load(&s.db, allow).await;
         let path = request.uri().path().to_owned();
@@ -1253,9 +1334,34 @@ impl ChatHooks for Hooks {
                 candidates.into_iter().next().map(|c| (c, available_account_count))
             };
             let (candidate, available_account_count) = match select_candidate().await {
-                Some(found) => found,
+                Some(found) => {
+                    if provider == "codex" {
+                        let st = self.state.clone();
+                        let m = model.to_owned();
+                        tokio::spawn(async move {
+                            let _ = crate::services::codex_quota_recovery::recover_codex_rate_limit_locks(&st, "codex", &m).await;
+                        });
+                    } else if provider == "claude" {
+                        let st = self.state.clone();
+                        let m = model.to_owned();
+                        tokio::spawn(async move {
+                            let _ = crate::services::claude_quota_recovery::recover_claude_rate_limit_locks(&st, "claude", &m).await;
+                        });
+                    }
+                    found
+                }
                 None if provider == "codex"
                     && crate::services::codex_quota_recovery::recover_codex_rate_limit_locks(
+                        &self.state,
+                        provider,
+                        model,
+                    )
+                    .await =>
+                {
+                    select_candidate().await?
+                }
+                None if provider == "claude"
+                    && crate::services::claude_quota_recovery::recover_claude_rate_limit_locks(
                         &self.state,
                         provider,
                         model,
@@ -1336,7 +1442,8 @@ impl ChatHooks for Hooks {
             .and_then(|(p, raw)| (p == "antigravity" && matches!(status, 409 | 429)).then(|| crate::crypto::parse_data(&raw)?.get("accessToken")?.as_str().map(str::to_owned)).flatten());
             if let Some(token) = antigravity_token { crate::services::antigravity_quota::on_error(connection_id, model, &token).await; }
             let fallback = matches!(status, 401..=404 | 408 | 409 | 429 | 500..=599)
-                || crate::routing::classify::is_codex_unsupported_model(message);
+                || crate::routing::classify::is_codex_unsupported_model(message)
+                || crate::routing::classify::is_rate_limit_text(message);
             if fallback {
                 let result: anyhow::Result<()> = async {
                     let (raw, provider): (String, String) = sqlx::query_as(

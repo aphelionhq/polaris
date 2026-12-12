@@ -219,6 +219,97 @@ async fn web_search(State(s): State<AppState>, headers: HeaderMap, Json(body): J
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let (url, trusted_origins) = match provider.as_str() {
+                    "desearch" => {
+                        if let Some(off) = body.get("offset").filter(|v| !v.is_null()) {
+                            let valid = off.as_u64().is_some_and(|n| n <= 100);
+                            if !valid {
+                                let msg = "Desearch search offset must be an integer between 0 and 100";
+                                return AttemptOutcome::Failure {
+                                    status: StatusCode::BAD_REQUEST,
+                                    message: msg.to_string(),
+                                    response: err(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
+                                };
+                            }
+                        }
+                        let base = base_override
+                            .as_deref()
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or("https://api.desearch.ai/web");
+                        let trusted: Vec<String> = crate::ssrf::url_origin(base).into_iter().collect();
+                        let Ok(mut url) = reqwest::Url::parse(base) else {
+                            let msg = "Invalid Desearch URL";
+                            return AttemptOutcome::Failure {
+                                status: StatusCode::BAD_REQUEST,
+                                message: msg.to_string(),
+                                response: err(StatusCode::BAD_REQUEST, msg, "invalid_request_error"),
+                            };
+                        };
+                        {
+                            let mut qp = url.query_pairs_mut();
+                            qp.append_pair("query", body["query"].as_str().unwrap_or(""));
+                            if let Some(n) = body.get("offset").and_then(Value::as_u64) {
+                                qp.append_pair("start", &n.to_string());
+                            }
+                        }
+                        let mut req_headers = HeaderMap::new();
+                        req_headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+                        if let Ok(hv) = HeaderValue::from_str(token) {
+                            req_headers.insert(header::AUTHORIZATION, hv);
+                        }
+                        let outcome = match crate::ssrf::send_public(
+                            &s.executor.client,
+                            reqwest::Method::GET,
+                            url.as_str(),
+                            req_headers,
+                            None,
+                            &trusted,
+                            0,
+                        )
+                        .await
+                        {
+                            Ok(resp) => {
+                                let status = StatusCode::from_u16(resp.status().as_u16())
+                                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                                let bytes = resp.bytes().await.unwrap_or_default();
+                                if status.is_success() {
+                                    let parsed: Value =
+                                        serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    let normalized = normalize_desearch_results(&parsed);
+                                    AttemptOutcome::Success(Json(normalized).into_response())
+                                } else {
+                                    let raw = String::from_utf8_lossy(&bytes);
+                                    let detail = redact_search_token(&raw, token);
+                                    let msg = format!("desearch returned {}: {}", status.as_u16(), detail);
+                                    AttemptOutcome::Failure {
+                                        status,
+                                        message: msg.clone(),
+                                        response: err(status, &msg, "upstream_error"),
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let detail = redact_search_token(&e.to_string(), token);
+                                let msg = format!("desearch error: {detail}");
+                                AttemptOutcome::Failure {
+                                    status: StatusCode::BAD_GATEWAY,
+                                    message: msg.clone(),
+                                    response: err(StatusCode::BAD_GATEWAY, &msg, "upstream_error"),
+                                }
+                            }
+                        };
+                        if matches!(outcome, AttemptOutcome::Success(_)) {
+                            let key_id = crate::server::api_key_id(s, headers).await;
+                            crate::services::modality_usage::record_search_usage(
+                                s,
+                                provider,
+                                Some(&creds.connection_id),
+                                key_id.as_deref(),
+                                None,
+                            )
+                            .await;
+                        }
+                        return outcome;
+                    }
                     "tavily" => ("https://api.tavily.com/search".to_string(), Vec::new()),
                     "exa" => ("https://api.exa.ai/search".to_string(), Vec::new()),
                     "serper" => ("https://google.serper.dev/search".to_string(), Vec::new()),
@@ -402,6 +493,38 @@ async fn web_fetch(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
     }
 }
 
+fn redact_search_token(text: &str, token: &str) -> String {
+    let redacted = if !token.is_empty() {
+        text.replace(token, "[redacted]")
+    } else {
+        text.to_string()
+    };
+    redacted.chars().take(200).collect()
+}
+
+fn normalize_desearch_results(data: &Value) -> Value {
+    let now = crate::db::now_iso();
+    let items = data["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let results: Vec<Value> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            json!({
+                "title": item["title"],
+                "url": item["link"],
+                "snippet": item["snippet"],
+                "source": "desearch",
+                "position": idx + 1,
+                "fetchedAt": now,
+            })
+        })
+        .collect();
+    json!({
+        "results": results,
+        "totalResults": Value::Null,
+    })
+}
+
 #[cfg(test)]
 mod firecrawl_v2_tests {
     use super::*;
@@ -411,6 +534,21 @@ mod firecrawl_v2_tests {
         assert_eq!(firecrawl_url(None, "search"), "https://api.firecrawl.dev/v2/search");
         assert_eq!(firecrawl_url(None, "scrape"), "https://api.firecrawl.dev/v2/scrape");
         assert_eq!(firecrawl_url(Some("https://example.test/v2/".into()), "scrape"), "https://example.test/v2/scrape");
+    }
+
+    #[test]
+    fn desearch_normalizes_results_and_redacts_token() {
+        let raw = json!({
+            "data": [
+                { "title": "Rust", "link": "https://rust-lang.org", "snippet": "Systems language" }
+            ]
+        });
+        let norm = normalize_desearch_results(&raw);
+        assert_eq!(norm["results"][0]["source"], "desearch");
+        assert_eq!(norm["results"][0]["url"], "https://rust-lang.org");
+        assert_eq!(norm["results"][0]["position"], 1);
+        assert!(norm["totalResults"].is_null());
+        assert_eq!(redact_search_token("bad secret-key here", "secret-key"), "bad [redacted] here");
     }
 }
 

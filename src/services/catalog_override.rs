@@ -388,6 +388,34 @@ pub fn build_catalog_v3(catalog: &Value, entries: &[StaticCatalogEntry]) -> Valu
         }
     }
 
+    if let Some(mm_catalog) = by_provider.get("minimax") {
+        let registered: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.provider == "minimax")
+            .map(|e| base_id(&e.model))
+            .collect();
+        for (model_id, model_val) in mm_catalog {
+            if registered.contains(model_id) {
+                continue;
+            }
+            let mut delta = Map::new();
+            if let Some(ctx) = model_val["limit"]["context"].as_f64().filter(|c| c.is_finite() && *c > 0.0) {
+                delta.insert("contextWindow".into(), json!(ctx as u64));
+            }
+            if let Some(out) = model_val["limit"]["output"].as_f64().filter(|o| o.is_finite() && *o > 0.0) {
+                delta.insert("maxOutput".into(), json!(out as u64));
+            }
+            if !delta.is_empty() {
+                let p_entry = providers_out
+                    .entry("minimax".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = p_entry.as_object_mut() {
+                    obj.insert(model_id.clone(), Value::Object(delta));
+                }
+            }
+        }
+    }
+
     json!({
         "models": Value::Object(models_out),
         "providers": Value::Object(providers_out),

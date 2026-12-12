@@ -89,6 +89,11 @@ fn default_stt_config(provider: &str) -> Option<SttProviderCfg> {
             format: "codex-transcribe",
             auth_header: "bearer",
         }),
+        "xai" => Some(SttProviderCfg {
+            base_url: "https://api.x.ai/v1/stt",
+            format: "xai-stt",
+            auth_header: "bearer",
+        }),
         _ => None,
     }
 }
@@ -243,7 +248,87 @@ pub async fn audio_transcriptions(
                             }
                         }
                     }
+                    "xai-stt" => {
+                        match build_xai_stt_multipart(model, form, filename, audio_ct, &file.data) {
+                            Err(msg) => AttemptOutcome::Failure {
+                                status: StatusCode::BAD_REQUEST,
+                                message: msg.clone(),
+                                response: media_error(StatusCode::BAD_REQUEST, msg),
+                            },
+                            Ok((ct, payload, response_format)) => {
+                                let no_redirect = reqwest::Client::builder()
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .timeout(std::time::Duration::from_secs(60))
+                                    .build()
+                                    .unwrap_or_else(|_| client.clone());
+                                match apply_auth(no_redirect.post(base_url), cfg.auth_header, token)
+                                    .header("Content-Type", ct)
+                                    .body(payload)
+                                    .send()
+                                    .await
+                                {
+                                    Ok(r) if r.status().is_success() => {
+                                        let mut data: Value = read_json(r).await.unwrap_or(Value::Null);
+                                        let Some(text) = data["text"].as_str().map(str::to_owned) else {
+                                            let msg = "xAI did not return a transcript".to_string();
+                                            return AttemptOutcome::Failure {
+                                                status: StatusCode::BAD_GATEWAY,
+                                                message: msg.clone(),
+                                                response: media_error(StatusCode::BAD_GATEWAY, msg),
+                                            };
+                                        };
+                                        let tokens = crate::services::modality_usage::estimate_tokens_from_text(&text);
+                                        crate::services::modality_usage::record_modality_usage(
+                                            state, provider, model, conn_id, key_id.as_deref(),
+                                            "/v1/audio/transcriptions", 0, tokens, "estimated",
+                                        ).await;
+                                        if response_format == "text" {
+                                            let mut h = HeaderMap::new();
+                                            h.insert("Content-Type", "text/plain; charset=utf-8".parse().unwrap());
+                                            h.insert("Access-Control-Allow-Origin", "*".parse().unwrap());
+                                            return AttemptOutcome::Success((StatusCode::OK, h, text).into_response());
+                                        }
+                                        if response_format == "verbose_json"
+                                            && let Some(words) = data.get_mut("words").and_then(Value::as_array_mut)
+                                        {
+                                            for w in words.iter_mut() {
+                                                if let Some(t) = w.get("text").and_then(Value::as_str).map(str::to_owned)
+                                                    && let Some(obj) = w.as_object_mut()
+                                                {
+                                                    obj.insert("word".into(), json!(t));
+                                                }
+                                            }
+                                        }
+                                        AttemptOutcome::Success((StatusCode::OK, Json(data)).into_response())
+                                    }
+                                    Ok(r) => {
+                                        let raw_code = r.status().as_u16();
+                                        let st = if raw_code >= 400 {
+                                            StatusCode::from_u16(raw_code).unwrap_or(StatusCode::BAD_GATEWAY)
+                                        } else {
+                                            StatusCode::BAD_GATEWAY
+                                        };
+                                        let msg = "xAI transcription request failed".to_string();
+                                        AttemptOutcome::Failure {
+                                            status: st,
+                                            message: msg.clone(),
+                                            response: media_error(st, msg),
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let msg = "xAI transcription endpoint unavailable".to_string();
+                                        AttemptOutcome::Failure {
+                                            status: StatusCode::BAD_GATEWAY,
+                                            message: msg.clone(),
+                                            response: media_error(StatusCode::BAD_GATEWAY, msg),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     "gemini-stt" => {
+                        // ponytail: gemini-3.5-transcribe-live WebSocket (:bidiGenerateContent) deferred to keep Cargo.lock untouched (no WS crate in lockfile).
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&file.data);
                         let mut prompt = form
                             .get_text("prompt")
@@ -439,4 +524,78 @@ mod tests {
         assert_eq!(forwarded.get_text("with_timestamps").as_deref(), Some("true"));
         assert_eq!(forwarded.get_text("diarize").as_deref(), Some("true"));
     }
+
+    #[test]
+    fn xai_stt_puts_file_last_and_validates_params() {
+        let (_, body) = MultipartBuilder::new("in")
+            .field("response_format", "verbose_json")
+            .field("timestamp_granularities", "word")
+            .field("keyterm", "polaris")
+            .field("keyterm", "rust")
+            .finish();
+        let form = parse_multipart(&body, "in").unwrap();
+        let (_, out, rf) = build_xai_stt_multipart("grok-voice-transcribe-2.0", &form, "a.wav", "audio/wav", b"123").unwrap();
+        assert_eq!(rf, "verbose_json");
+        let parsed = parse_multipart(&out, "----9router-stt-boundary").unwrap();
+        assert_eq!(parsed.parts.first().map(|p| p.name.as_str()), Some("model"));
+        assert_eq!(parsed.parts.last().map(|p| p.name.as_str()), Some("file"));
+
+        let (_, bad_body) = MultipartBuilder::new("in")
+            .field("timestamp_granularities", "segment")
+            .finish();
+        let bad_form = parse_multipart(&bad_body, "in").unwrap();
+        assert!(build_xai_stt_multipart("grok-voice-transcribe-2.0", &bad_form, "a.wav", "audio/wav", b"1").is_err());
+    }
+}
+
+fn build_xai_stt_multipart(
+    model: &str,
+    form: &MultipartForm,
+    filename: &str,
+    audio_ct: &str,
+    file_data: &[u8],
+) -> Result<(String, Vec<u8>, String), String> {
+    if file_data.is_empty() {
+        return Err("Expected a non-empty audio file".into());
+    }
+    let response_format = form
+        .get_text("response_format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "json".into());
+    if !matches!(response_format.as_str(), "json" | "text" | "verbose_json")
+        || form.get_text("stream").as_deref() == Some("true")
+    {
+        return Err("xAI file transcription supports json, text, and verbose_json without streaming".into());
+    }
+    let mut timestamps = form.get_all_text("timestamp_granularities");
+    timestamps.extend(form.get_all_text("timestamp_granularities[]"));
+    if timestamps.iter().any(|v| v != "word") {
+        return Err("xAI file transcription supports word timestamps".into());
+    }
+
+    let mut builder = MultipartBuilder::new("----9router-stt-boundary").field("model", model);
+    for key in [
+        "language",
+        "format",
+        "multichannel",
+        "channels",
+        "diarize",
+        "filler_words",
+        "vad_threshold",
+        "show_redacted_text",
+        "keyterm",
+        "redact",
+    ] {
+        let values = form.get_all_text(key);
+        let repeatable = matches!(key, "keyterm" | "redact");
+        if (!repeatable && values.len() > 1) || values.iter().any(|v| v.trim().is_empty()) {
+            return Err(format!("Invalid xAI transcription parameter: {key}"));
+        }
+        for v in values {
+            builder = builder.field(key, &v);
+        }
+    }
+    let (ct, payload) = builder.file("file", filename, audio_ct, file_data).finish();
+    Ok((ct, payload, response_format))
 }

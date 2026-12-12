@@ -152,12 +152,32 @@ pub const PHONON_VOICES_FULL: &[TtsVoiceEntry] = &[
 
 pub const PHONON_DEFAULT_VOICE: &[TtsVoiceEntry] = &[v("default", "Default")];
 
+pub const OPENROUTER_ELEVENLABS_VOICES: &[TtsVoiceEntry] = &[
+    v("george", "George"), v("sarah", "Sarah"), v("adam", "Adam"), v("alice", "Alice"),
+    v("bella", "Bella"), v("bill", "Bill"), v("brian", "Brian"), v("callum", "Callum"),
+    v("charlie", "Charlie"), v("chris", "Chris"), v("daniel", "Daniel"), v("eric", "Eric"),
+    v("harry", "Harry"), v("jessica", "Jessica"), v("laura", "Laura"), v("liam", "Liam"),
+    v("lily", "Lily"), v("matilda", "Matilda"), v("river", "River"), v("roger", "Roger"),
+    v("will", "Will"),
+];
+
+pub const XAI_TTS_VOICES: &[TtsVoiceEntry] = &[
+    v("eve", "Eve"), v("ara", "Ara"), v("rex", "Rex"), v("sal", "Sal"), v("leo", "Leo"),
+];
+
 pub fn get_tts_voices_for_model(provider: &str, model_id: &str) -> Option<&'static [TtsVoiceEntry]> {
     match provider {
-        "openai" | "openrouter" => match model_id {
-            "tts-1" | "tts-1-hd" | "openai/tts-1" | "openai/tts-1-hd" => Some(OPENAI_VOICES_STANDARD),
+        "openai" => match model_id {
+            "tts-1" | "tts-1-hd" => Some(OPENAI_VOICES_STANDARD),
             _ => Some(OPENAI_VOICES_FULL),
         },
+        "openrouter" => match model_id {
+            "elevenlabs/eleven-v4-turbo" => Some(OPENROUTER_ELEVENLABS_VOICES),
+            "fish-audio/drama-3" => Some(&[]),
+            "openai/tts-1" | "openai/tts-1-hd" => Some(OPENAI_VOICES_STANDARD),
+            _ => Some(OPENAI_VOICES_FULL),
+        },
+        "xai" => Some(XAI_TTS_VOICES),
         "gemini" => Some(GEMINI_VOICES),
         "xiaomi-mimo" => Some(MIMO_VOICES),
         "edge-tts" => Some(EDGE_TTS_DEFAULTS),
@@ -191,5 +211,8 @@ mod tests {
         assert_eq!(get_tts_voices_for_model("openai", "tts-1").unwrap().len(), 9);
         assert_eq!(get_tts_voices_for_model("openai", "gpt-4o-mini-tts").unwrap().len(), 13);
         assert_eq!(get_tts_voices_for_model("gemini", "gemini-2.5-flash-preview-tts").unwrap().len(), 30);
+        assert_eq!(get_tts_voices_for_model("openrouter", "elevenlabs/eleven-v4-turbo").unwrap().len(), 21);
+        assert_eq!(get_tts_voices_for_model("openrouter", "fish-audio/drama-3").unwrap().len(), 0);
+        assert_eq!(get_tts_voices_for_model("xai", "grok-tts").unwrap().len(), 5);
     }
 }

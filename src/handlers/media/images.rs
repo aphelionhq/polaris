@@ -64,13 +64,21 @@ fn normalize_openai_shape(data: Value, _prompt: &str) -> Value {
             return json!({ "created": created, "data": items });
         }
     }
-    // fal-ai / black-forest-labs / generic { images: [{ url }] }
-    if let Some(imgs) = data["images"].as_array() {
+    // fal-ai / black-forest-labs / generic { images: [{ url }] } or { image: { url } }
+    let imgs_opt = data["images"]
+        .as_array()
+        .cloned()
+        .or_else(|| data["image"].is_object().then(|| vec![data["image"].clone()]));
+    if let Some(imgs) = imgs_opt {
         let items: Vec<Value> = imgs
             .iter()
             .filter_map(|img| {
                 if let Some(u) = img["url"].as_str() {
-                    Some(json!({ "url": u }))
+                    if let Some((_, b64)) = u.split_once(";base64,") {
+                        Some(json!({ "b64_json": b64 }))
+                    } else {
+                        Some(json!({ "url": u }))
+                    }
                 } else {
                     img.as_str().map(|b| json!({ "b64_json": b }))
                 }
@@ -97,9 +105,148 @@ fn normalize_openai_shape(data: Value, _prompt: &str) -> Value {
     data
 }
 
-fn binary_image(bytes: Vec<u8>) -> Response {
+struct HfModelMapping {
+    path: &'static str,
+    is_edit: bool,
+    image_field: &'static str,
+}
+
+fn hf_model_mapping(model: &str) -> Option<HfModelMapping> {
+    let m = match model {
+        "black-forest-labs/FLUX.1-schnell" => ("fal-ai/fal-ai/flux/schnell", false, "image_urls"),
+        "black-forest-labs/FLUX.1-dev" => ("fal-ai/fal-ai/flux/dev", false, "image_urls"),
+        "black-forest-labs/FLUX.1-Krea-dev" => ("fal-ai/fal-ai/flux/krea", false, "image_urls"),
+        "black-forest-labs/FLUX.1-Kontext-dev" => ("fal-ai/fal-ai/flux-kontext/dev", true, "image_url"),
+        "black-forest-labs/FLUX.2-dev" => ("fal-ai/fal-ai/flux-2/edit", true, "image_urls"),
+        "black-forest-labs/FLUX.2-klein-9B" => ("fal-ai/fal-ai/flux-2/klein/9b/edit", true, "image_urls"),
+        "black-forest-labs/FLUX.2-klein-4B" => ("fal-ai/fal-ai/flux-2/klein/4b/distilled/edit", true, "image_urls"),
+        "black-forest-labs/FLUX.2-klein-base-9B" => ("fal-ai/fal-ai/flux-2/klein/9b/base/edit", true, "image_urls"),
+        "black-forest-labs/FLUX.2-klein-base-4B" => ("fal-ai/fal-ai/flux-2/klein/4b/base/edit", true, "image_urls"),
+        "stabilityai/stable-diffusion-xl-base-1.0" => ("fal-ai/fal-ai/fast-sdxl", false, "image_urls"),
+        "stabilityai/stable-diffusion-3.5-large" => ("fal-ai/fal-ai/stable-diffusion-v35-large", false, "image_urls"),
+        "stabilityai/stable-diffusion-3.5-large-turbo" => ("fal-ai/fal-ai/stable-diffusion-v35-large/turbo", false, "image_urls"),
+        "Qwen/Qwen-Image" => ("fal-ai/fal-ai/qwen-image", false, "image_urls"),
+        "Qwen/Qwen-Image-2512" => ("fal-ai/fal-ai/qwen-image-2512", false, "image_urls"),
+        "Qwen/Qwen-Image-Edit" => ("fal-ai/fal-ai/qwen-image-edit", true, "image_urls"),
+        "Qwen/Qwen-Image-Edit-2509" => ("fal-ai/fal-ai/qwen-image-edit-2509", true, "image_urls"),
+        "Qwen/Qwen-Image-Edit-2511" => ("fal-ai/fal-ai/qwen-image-edit-plus", true, "image_urls"),
+        "ideogram-ai/ideogram-4-fp8" => ("fal-ai/ideogram/v4", false, "image_urls"),
+        "tencent/HunyuanImage-3.0" => ("fal-ai/fal-ai/hunyuan-image/v3/text-to-image", false, "image_urls"),
+        "Tongyi-MAI/Z-Image-Turbo" => ("fal-ai/fal-ai/z-image/turbo", false, "image_urls"),
+        "krea/Krea-2-Turbo" => ("fal-ai/fal-ai/krea-2/turbo", false, "image_urls"),
+        "HiDream-ai/HiDream-I1-Fast" => ("fal-ai/fal-ai/hidream-i1-fast", false, "image_urls"),
+        "playgroundai/playground-v2.5-1024px-aesthetic" => ("fal-ai/fal-ai/playground-v25", false, "image_urls"),
+        _ => return None,
+    };
+    Some(HfModelMapping { path: m.0, is_edit: m.1, image_field: m.2 })
+}
+
+fn fal_image_ref(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("data:") {
+        trimmed.to_owned()
+    } else {
+        format!("data:image/png;base64,{trimmed}")
+    }
+}
+
+fn source_image_refs(body: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = body["image"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(s.to_owned());
+    }
+    if let Some(arr) = body["images"].as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn build_hf_image_request(
+    model: &str,
+    prompt: &str,
+    body: &Value,
+    override_url: Option<&str>,
+) -> Result<(String, Value), String> {
+    if let Some(ov) = override_url {
+        if model.contains("..") || model.contains("//") || model.contains('?') || model.contains('#') {
+            return Err(format!("HuggingFace: invalid model ID \"{model}\""));
+        }
+        let target = format!("{}/{}", ov.trim_end_matches('/'), model);
+        let refs = source_image_refs(body);
+        let is_edit = hf_model_mapping(model).is_some_and(|m| m.is_edit);
+        if is_edit {
+            let first = refs.first().ok_or_else(|| {
+                format!("HuggingFace: model \"{model}\" requires a source image. Send it as \"image\" (or \"images\") in the request body.")
+            })?;
+            let raw = first.split_once(";base64,").map_or(first.as_str(), |x| x.1);
+            return Ok((target, json!({ "inputs": raw, "parameters": { "prompt": prompt } })));
+        }
+        return Ok((target, json!({ "inputs": prompt })));
+    }
+    let Some(mapping) = hf_model_mapping(model) else {
+        return Ok((
+            format!("https://router.huggingface.co/hf-inference/models/{model}"),
+            json!({ "inputs": prompt }),
+        ));
+    };
+    let target = format!("https://router.huggingface.co/{}", mapping.path);
+    let mut req = json!({ "prompt": prompt, "sync_mode": true });
+    if let Some(n) = body["n"].as_u64().filter(|&n| n > 1) {
+        req["num_images"] = json!(n);
+    }
+    if let Some(sz) = body["size"].as_str().map(str::trim)
+        && let Some((w, h)) = sz.split_once('x')
+        && let (Ok(wi), Ok(hi)) = (w.parse::<u64>(), h.parse::<u64>())
+    {
+        req["image_size"] = json!({ "width": wi, "height": hi });
+    }
+    if mapping.is_edit {
+        let refs = source_image_refs(body);
+        if refs.is_empty() {
+            return Err(format!(
+                "HuggingFace: model \"{model}\" requires a source image. Send it as \"image\" (or \"images\") in the request body."
+            ));
+        }
+        if mapping.image_field == "image_url" {
+            req["image_url"] = json!(fal_image_ref(&refs[0]));
+        } else {
+            let mapped: Vec<String> = refs.iter().map(|r| fal_image_ref(r)).collect();
+            req[mapping.image_field] = json!(mapped);
+        }
+    }
+    Ok((target, req))
+}
+
+fn binary_image(bytes: Vec<u8>, usage: Option<&Value>) -> Response {
     let mime = crate::handlers::media::config::detect_image_mime(&bytes).unwrap_or("application/octet-stream");
-    (StatusCode::OK, [("Content-Type", mime), ("Access-Control-Allow-Origin", "*")], bytes).into_response()
+    let ext = match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "bin",
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("Content-Type", mime.parse().unwrap());
+    headers.insert("Content-Disposition", format!("inline; filename=\"image.{ext}\"").parse().unwrap());
+    headers.insert("Access-Control-Allow-Origin", "*".parse().unwrap());
+    if let Some(u) = usage.filter(|u| u.is_object()) {
+        let (prompt_tokens, completion_tokens) = crate::services::modality_usage::reported_tokens(u);
+        headers.insert("X-Usage-Prompt-Tokens", prompt_tokens.to_string().parse().unwrap());
+        headers.insert("X-Usage-Completion-Tokens", completion_tokens.to_string().parse().unwrap());
+        let mut exposed = vec!["X-Usage-Prompt-Tokens", "X-Usage-Completion-Tokens"];
+        if let Some(total) = u["total_tokens"].as_u64() {
+            headers.insert("X-Usage-Total-Tokens", total.to_string().parse().unwrap());
+            exposed.push("X-Usage-Total-Tokens");
+        }
+        headers.insert("Access-Control-Expose-Headers", exposed.join(", ").parse().unwrap());
+    }
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 pub async fn image_generations(State(state): State<AppState>, headers: axum::http::HeaderMap, RawQuery(query): RawQuery, Json(body): Json<Value>) -> Response {
@@ -145,6 +292,7 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
         }
     };
 
+    let body_ref = &body;
     for_each_account(
         &state,
         &provider,
@@ -172,7 +320,18 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                     .as_ref()
                     .and_then(|c| c.api_key.as_deref().or(c.access_token.as_deref()));
 
-                let target_url = if provider == "cloudflare-ai" {
+                let (target_url, effective_body) = if provider == "huggingface" {
+                    match build_hf_image_request(model, prompt, body_ref, override_url.as_deref()) {
+                        Ok(pair) => pair,
+                        Err(msg) => {
+                            return AttemptOutcome::Failure {
+                                status: StatusCode::BAD_REQUEST,
+                                message: msg.clone(),
+                                response: media_error(StatusCode::BAD_REQUEST, msg),
+                            };
+                        }
+                    }
+                } else if provider == "cloudflare-ai" {
                     let Some(acct) = creds
                         .as_ref()
                         .and_then(|c| c.provider_specific_data.get("accountId").and_then(Value::as_str))
@@ -184,20 +343,22 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                             response: media_error(StatusCode::BAD_REQUEST, msg),
                         };
                     };
-                    override_url.unwrap_or_else(|| {
+                    let u = override_url.unwrap_or_else(|| {
                         format!("https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}")
-                    })
+                    });
+                    (u, req_body.clone())
                 } else if let Some(ov) = override_url {
-                    if ov.contains("/images/generations")
+                    let u = if ov.contains("/images/generations")
                         || ov.contains("/chat/completions")
                         || ov.contains(":generateContent")
                     {
                         ov
                     } else {
                         format!("{ov}/v1/images/generations")
-                    }
+                    };
+                    (u, req_body.clone())
                 } else if let Some(u) = default_image_url(provider, model) {
-                    u
+                    (u, req_body.clone())
                 } else {
                     let msg = format!("Provider '{provider}' does not support image generation");
                     return AttemptOutcome::Failure {
@@ -224,7 +385,7 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                     target_url
                 };
 
-                let mut req = http_client().post(final_url).json_body(req_body);
+                let mut req = http_client().post(final_url).json_body(&effective_body);
                 if let Some(t) = token {
                     req = match provider.as_str() {
                         "gemini" | "nanobanana" => req,
@@ -256,7 +417,7 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                                 0,
                                 "request-only",
                             ).await;
-                            if binary { return AttemptOutcome::Success(binary_image(bytes.to_vec())); }
+                            if binary { return AttemptOutcome::Success(binary_image(bytes.to_vec(), None)); }
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                             let created = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -291,10 +452,11 @@ pub async fn image_generations(State(state): State<AppState>, headers: axum::htt
                                         "request-only"
                                     },
                                 ).await;
+                                let usage_val = data["usage"].clone();
                                 let normalized = normalize_openai_shape(data, prompt);
                                 if binary {
                                     if let Some(bytes) = normalized["data"][0]["b64_json"].as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
-                                        return AttemptOutcome::Success(binary_image(bytes));
+                                        return AttemptOutcome::Success(binary_image(bytes, Some(&usage_val)));
                                     }
                                     return AttemptOutcome::Failure { status: StatusCode::BAD_GATEWAY, message: "No binary image data returned".into(), response: media_error(StatusCode::BAD_GATEWAY, "No binary image data returned") };
                                 }
@@ -343,8 +505,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_image_detects_jpeg_and_unknown() {
-        assert_eq!(binary_image(vec![0xff, 0xd8, 0xff, 0xe0]).headers()["content-type"], "image/jpeg");
-        assert_eq!(binary_image(vec![0, 1]).headers()["content-type"], "application/octet-stream");
+    fn binary_image_detects_jpeg_and_unknown_and_exposes_usage() {
+        assert_eq!(binary_image(vec![0xff, 0xd8, 0xff, 0xe0], None).headers()["content-type"], "image/jpeg");
+        assert_eq!(binary_image(vec![0, 1], None).headers()["content-type"], "application/octet-stream");
+        let usage = json!({ "input_tokens": 12, "output_tokens": 34, "total_tokens": 46 });
+        let resp = binary_image(vec![0xff, 0xd8, 0xff, 0xe0], Some(&usage));
+        assert_eq!(resp.headers()["x-usage-prompt-tokens"], "12");
+        assert_eq!(resp.headers()["x-usage-completion-tokens"], "34");
+        assert_eq!(resp.headers()["x-usage-total-tokens"], "46");
+        assert!(resp.headers()["access-control-expose-headers"].to_str().unwrap().contains("X-Usage-Total-Tokens"));
+    }
+
+    #[test]
+    fn huggingface_fal_ai_mapping_and_data_uri_normalization() {
+        let (url, body) = build_hf_image_request(
+            "black-forest-labs/FLUX.1-Kontext-dev",
+            "edit hat",
+            &json!({ "image": "YWJj", "size": "1024x768" }),
+            None,
+        ).unwrap();
+        assert_eq!(url, "https://router.huggingface.co/fal-ai/fal-ai/flux-kontext/dev");
+        assert_eq!(body["sync_mode"], true);
+        assert_eq!(body["image_url"], "data:image/png;base64,YWJj");
+        assert_eq!(body["image_size"], json!({ "width": 1024, "height": 768 }));
+
+        let norm = normalize_openai_shape(
+            json!({ "images": [{ "url": "data:image/png;base64,AAAA" }] }),
+            "p",
+        );
+        assert_eq!(norm["data"][0]["b64_json"], "AAAA");
     }
 }
