@@ -226,6 +226,9 @@ impl Executor for HttpExecutor {
                 .iter()
                 .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
                 .collect();
+            if provider_name == "google-ai-plan" {
+                return handle_google_ai_plan_response(response, status, headers, url, req.stream).await;
+            }
             let bedrock_stream = bedrock_stream && (200..300).contains(&status);
             let commandcode_stream = commandcode_stream && (200..300).contains(&status);
             let qoder_stream = qoder_stream && (200..300).contains(&status);
@@ -603,6 +606,239 @@ fn record_ag_sse_signatures(buf: &mut Vec<u8>, chunk: &[u8], session_id: Option<
             );
         }
     }
+}
+
+async fn handle_google_ai_plan_response(
+    mut response: reqwest::Response,
+    status: u16,
+    mut headers: Vec<(String, String)>,
+    url: Option<String>,
+    stream: bool,
+) -> Result<ExecutorResponse, String> {
+    use crate::executors::google_ai_plan::{
+        HEAD_BUFFER_MAX_MS, InteractionsToGemini, fold_gemini_chunks, parse_interactions_error,
+    };
+
+    if !(200..300).contains(&status) {
+        let retry_after = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.as_str())
+            .map(str::to_owned);
+        let raw_err = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let err_txt = String::from_utf8_lossy(&raw_err);
+        let (mapped, msg, resets_at) =
+            parse_interactions_error(status, &err_txt, retry_after.as_deref());
+        let mut err_obj = serde_json::json!({ "code": mapped, "message": msg });
+        if let Some(ra) = resets_at {
+            err_obj["resetsAt"] = serde_json::json!(ra);
+        }
+        return Ok(ExecutorResponse {
+            status: mapped,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: ExecutorBody::Json(serde_json::json!({ "error": err_obj })),
+            url,
+            response_format: None,
+        });
+    }
+
+    let mut conv = InteractionsToGemini::default();
+    let mut sse_buf = String::new();
+    let mut head_chunks: Vec<serde_json::Value> = Vec::new();
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(HEAD_BUFFER_MAX_MS);
+
+    let parse_sse_lines = |buf: &mut String,
+                           conv: &mut InteractionsToGemini,
+                           out: &mut Vec<serde_json::Value>,
+                           eof: bool|
+     -> Result<(), (u16, String)> {
+        loop {
+            let line = if let Some(pos) = buf.find('\n') {
+                let l = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                l
+            } else if eof && !buf.is_empty() {
+                let l = buf.trim_end_matches('\r').to_string();
+                buf.clear();
+                l
+            } else {
+                break;
+            };
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(data) {
+                out.extend(conv.push_event(&ev)?);
+            }
+        }
+        Ok(())
+    };
+
+    let mut stream_eof = false;
+    while head_chunks.is_empty() {
+        let next = tokio::time::timeout_at(deadline, response.chunk()).await;
+        match next {
+            Err(_) => {
+                return Ok(ExecutorResponse {
+                    status: 504,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: ExecutorBody::Json(serde_json::json!({
+                        "error": { "code": 504, "message": "Google AI Plan stream readiness timeout." }
+                    })),
+                    url,
+                    response_format: None,
+                });
+            }
+            Ok(Ok(None)) => {
+                stream_eof = true;
+                if let Err((code, msg)) = parse_sse_lines(&mut sse_buf, &mut conv, &mut head_chunks, true) {
+                    return Ok(ExecutorResponse {
+                        status: code,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: ExecutorBody::Json(serde_json::json!({
+                            "error": { "code": code, "message": msg }
+                        })),
+                        url,
+                        response_format: None,
+                    });
+                }
+                break;
+            }
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(Some(bytes))) => {
+                sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+                if let Err((code, msg)) = parse_sse_lines(&mut sse_buf, &mut conv, &mut head_chunks, false) {
+                    return Ok(ExecutorResponse {
+                        status: code,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: ExecutorBody::Json(serde_json::json!({
+                            "error": { "code": code, "message": msg }
+                        })),
+                        url,
+                        response_format: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !stream {
+        while !stream_eof {
+            match response.chunk().await {
+                Ok(None) => {
+                    stream_eof = true;
+                    if let Err((code, msg)) = parse_sse_lines(&mut sse_buf, &mut conv, &mut head_chunks, true) {
+                        return Ok(ExecutorResponse {
+                            status: code,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: ExecutorBody::Json(serde_json::json!({
+                                "error": { "code": code, "message": msg }
+                            })),
+                            url,
+                            response_format: None,
+                        });
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+                Ok(Some(bytes)) => {
+                    sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+                    if let Err((code, msg)) = parse_sse_lines(&mut sse_buf, &mut conv, &mut head_chunks, false) {
+                        return Ok(ExecutorResponse {
+                            status: code,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: ExecutorBody::Json(serde_json::json!({
+                                "error": { "code": code, "message": msg }
+                            })),
+                            url,
+                            response_format: None,
+                        });
+                    }
+                }
+            }
+        }
+        if head_chunks.is_empty() {
+            return Ok(ExecutorResponse {
+                status: 502,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: ExecutorBody::Json(serde_json::json!({
+                    "error": { "code": 502, "message": "Google AI Plan returned no response chunks." }
+                })),
+                url,
+                response_format: None,
+            });
+        }
+        let folded = fold_gemini_chunks(&head_chunks);
+        return Ok(ExecutorResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: ExecutorBody::Json(folded),
+            url,
+            response_format: None,
+        });
+    }
+
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("content-encoding")
+    });
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        headers.push(("content-type".into(), "text/event-stream".into()));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        for chunk in head_chunks {
+            let line = format!("data: {}\n\n", chunk);
+            if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                return;
+            }
+        }
+        if stream_eof {
+            return;
+        }
+        loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) => {
+                    let mut out = Vec::new();
+                    sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+                    if let Err((_, msg)) = parse_sse_lines(&mut sse_buf, &mut conv, &mut out, false) {
+                        let _ = tx.send(Err(msg)).await;
+                        return;
+                    }
+                    for chunk in out {
+                        let line = format!("data: {chunk}\n\n");
+                        if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    return;
+                }
+            }
+        }
+        let mut tail = Vec::new();
+        if parse_sse_lines(&mut sse_buf, &mut conv, &mut tail, true).is_ok() {
+            for chunk in tail {
+                let line = format!("data: {}\n\n", chunk);
+                if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    Ok(ExecutorResponse {
+        status: 200,
+        headers,
+        body: ExecutorBody::Stream(rx),
+        url,
+        response_format: None,
+    })
 }
 
 #[cfg(test)]

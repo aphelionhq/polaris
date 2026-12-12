@@ -2076,6 +2076,11 @@
         "name": "Embedding 001",
         "dimensions": 768,
         "kind": "embedding"
+      },
+      {
+        "id": "gemini-3.5-transcribe-live",
+        "name": "Gemini 3.5 Transcribe Live",
+        "kind": "stt"
       }
     ],
     "aliases": [],
@@ -3341,6 +3346,14 @@
     "auth_type": "apikey",
     "models": [
       {
+        "id": "MiniMax-M4",
+        "name": "MiniMax M4"
+      },
+      {
+        "id": "MiniMax-M3.1-Flash",
+        "name": "MiniMax M3.1 Flash"
+      },
+      {
         "id": "MiniMax-M3",
         "name": "MiniMax M3",
         "targetFormat": "claude"
@@ -3409,6 +3422,14 @@
     "format": "claude",
     "auth_type": "apikey",
     "models": [
+      {
+        "id": "MiniMax-M4",
+        "name": "MiniMax M4"
+      },
+      {
+        "id": "MiniMax-M3.1-Flash",
+        "name": "MiniMax M3.1 Flash"
+      },
       {
         "id": "MiniMax-M3",
         "name": "MiniMax M3",
@@ -6414,6 +6435,16 @@
         "id": "typesafe/jev-1.13",
         "name": "Jev 1.13",
         "kind": "systemone"
+      },
+      {
+        "id": "elevenlabs/eleven-v4-turbo",
+        "name": "ElevenLabs Eleven v4 Turbo",
+        "kind": "tts"
+      },
+      {
+        "id": "fish-audio/drama-3",
+        "name": "Fish Audio Drama 3",
+        "kind": "tts"
       }
     ],
     "aliases": [],
@@ -7417,6 +7448,16 @@
           "resolution"
         ],
         "kind": "video"
+      },
+      {
+        "id": "grok-voice-transcribe-2.0",
+        "name": "Grok Voice Transcribe 2.0",
+        "kind": "stt"
+      },
+      {
+        "id": "grok-tts",
+        "name": "Grok TTS",
+        "kind": "tts"
       }
     ],
     "aliases": [],
@@ -8958,39 +8999,39 @@
     "models": [
       {
         "id": "gpt-5-6",
-        "name": "GPT-5.6 Sol — Instant"
+        "name": "GPT-5.6 Sol \u2014 Instant"
       },
       {
         "id": "gpt-5-6-thinking",
-        "name": "GPT-5.6 Sol — Thinking",
+        "name": "GPT-5.6 Sol \u2014 Thinking",
         "supportsReasoning": true
       },
       {
         "id": "gpt-5-6-pro",
-        "name": "GPT-5.6 Sol — Pro",
+        "name": "GPT-5.6 Sol \u2014 Pro",
         "supportsReasoning": true
       },
       {
         "id": "gpt-5.6-luna-free",
-        "name": "GPT-5.6 Luna — Free"
+        "name": "GPT-5.6 Luna \u2014 Free"
       },
       {
         "id": "gpt-5.6-luna-free-thinking",
-        "name": "GPT-5.6 Luna — Free Thinking",
+        "name": "GPT-5.6 Luna \u2014 Free Thinking",
         "supportsReasoning": true
       },
       {
         "id": "gpt-5-5-instant",
-        "name": "GPT-5.5 — Instant"
+        "name": "GPT-5.5 \u2014 Instant"
       },
       {
         "id": "gpt-5-5-thinking",
-        "name": "GPT-5.5 — Thinking",
+        "name": "GPT-5.5 \u2014 Thinking",
         "supportsReasoning": true
       },
       {
         "id": "gpt-5-5-pro",
-        "name": "GPT-5.5 — Pro",
+        "name": "GPT-5.5 \u2014 Pro",
         "supportsReasoning": true
       },
       {
@@ -9695,6 +9736,49 @@
     ],
     "aliases": [],
     "uiAlias": "totu-ai",
+    "noAuthFree": false
+  },
+  {
+    "id": "google-ai-plan",
+    "alias": "gaip",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "format": "gemini",
+    "auth_type": "oauth",
+    "models": [
+      {
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini 4 Hydrogen"
+      },
+      {
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon"
+      },
+      {
+        "id": "gemini-4-carbon",
+        "name": "Gemini 4 Carbon"
+      },
+      {
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash-Lite"
+      },
+      {
+        "id": "gemini-flash-lite-latest",
+        "name": "Gemini Flash-Lite Latest"
+      }
+    ],
+    "aliases": [],
+    "uiAlias": "gaip",
+    "noAuthFree": false
+  },
+  {
+    "id": "desearch",
+    "alias": "desearch",
+    "base_url": null,
+    "format": null,
+    "auth_type": "apikey",
+    "models": [],
+    "aliases": [],
+    "uiAlias": "desearch",
     "noAuthFree": false
   }
 ]

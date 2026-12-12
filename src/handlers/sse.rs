@@ -102,9 +102,16 @@ pub fn translate_sse_with_cloaking(
                     frames.push(Bytes::from(format_sse(&item, &source_format)));
                 }
                 if !*done_sent
-                    && source_format != FORMAT_CLAUDE
-                    && source_format != FORMAT_OPENAI_RESPONSES
-                    && source_format != FORMAT_OPENAI_RESPONSE
+                    && !matches!(
+                        source_format.as_str(),
+                        FORMAT_CLAUDE
+                            | FORMAT_OPENAI_RESPONSES
+                            | FORMAT_OPENAI_RESPONSE
+                            | crate::translator::formats::FORMAT_GEMINI
+                            | crate::translator::formats::FORMAT_GEMINI_CLI
+                            | crate::translator::formats::FORMAT_ANTIGRAVITY
+                            | crate::translator::formats::FORMAT_VERTEX
+                    )
                 {
                     frames.push(Bytes::from_static(SSE_DONE.as_bytes()));
                     *done_sent = true;

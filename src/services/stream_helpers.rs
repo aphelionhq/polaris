@@ -63,6 +63,8 @@ pub fn has_valuable_content(chunk: &Value, format: &str) -> bool {
     {
         return non_empty_str(&delta["content"])
             || non_empty_str(&delta["reasoning_content"])
+            || non_empty_str(&delta["reasoning"])
+            || delta["reasoning_details"].as_array().is_some_and(|a| !a.is_empty())
             || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
             || chunk.pointer("/choices/0/finish_reason").is_some_and(|f| !f.is_null() && f != false)
             || delta.get("role").is_some_and(|r| !r.is_null() && r != "");
@@ -331,5 +333,15 @@ mod tests {
         assert_eq!(parse_sse_line(" {\"x\":2} ").unwrap()["x"], 2);
         assert!(parse_sse_line("event: message").is_none());
         assert!(parse_sse_line("data: bad").is_none());
+    }
+
+    #[test]
+    fn delta_reasoning_and_reasoning_details_count_as_valuable() {
+        assert!(has_valuable_content(&serde_json::json!({
+            "choices": [{ "delta": { "reasoning": "step 1" } }]
+        }), "openai"));
+        assert!(has_valuable_content(&serde_json::json!({
+            "choices": [{ "delta": { "reasoning_details": [{"type": "reasoning.text"}] } }]
+        }), "openai"));
     }
 }

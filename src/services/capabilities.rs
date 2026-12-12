@@ -345,6 +345,8 @@ fn canonical_provider(provider: &str) -> &str {
         "cx" => "codex",
         "dv" | "devin" => "devin-cli",
         "minimax-code-global" => "minimax-code",
+        "minimax-cn" => "minimax",
+        "gaip" => "google-ai-plan",
         other => other,
     }
 }
@@ -382,6 +384,34 @@ fn provider_exact(provider: &str, model: &str) -> Option<ModelCapabilities> {
     };
 
     match p {
+        "google-ai-plan" => match model {
+            "gemini-flash-lite-latest" => Some(ModelCapabilities {
+                vision: true,
+                audio_input: true,
+                video_input: true,
+                reasoning: true,
+                search: true,
+                thinking_format: Some("gemini-level"),
+                thinking_can_disable: false,
+                context_window: 1_048_576,
+                max_output: 65_536,
+                ..Default::default()
+            }),
+            _ => None,
+        },
+        "minimax" => match model {
+            "MiniMax-M4" => Some(ModelCapabilities {
+                tools: true,
+                vision: true,
+                reasoning: true,
+                thinking_format: Some("claude-adaptive"),
+                thinking_can_disable: false,
+                context_window: 1_000_000,
+                max_output: 262_144,
+                ..Default::default()
+            }),
+            _ => None,
+        },
         "mistral" => match model {
             "mistral-large-latest" | "mistral-large-4" | "mistral-large-4-0" => {
                 Some(ModelCapabilities {
@@ -1665,7 +1695,21 @@ fn pattern_match(normalized_model: &str, model: &str) -> Option<ModelCapabilitie
     }
 
     // GLM / Z.ai
-    if matches_any("*glm-5.4*") || matches_any("*glm-5.3*") {
+    if matches_any("*glm-5.4*") {
+        return Some(ModelCapabilities {
+            vision: true,
+            video_input: true,
+            pdf: true,
+            reasoning: true,
+            thinking_format: Some("zai"),
+            thinking_effort_supported: true,
+            thinking_can_disable: false,
+            context_window: 1_000_000,
+            max_output: 128_000,
+            ..Default::default()
+        });
+    }
+    if matches_any("*glm-5.3*") {
         return Some(ModelCapabilities {
             reasoning: true,
             thinking_format: Some("zai"),
@@ -1934,7 +1978,13 @@ fn pattern_match(normalized_model: &str, model: &str) -> Option<ModelCapabilitie
     None
 }
 
-fn refine(mut caps: ModelCapabilities, catalog_provider: Option<&str>, model: &str, use_catalog: bool) -> ModelCapabilities {
+fn refine(
+    mut caps: ModelCapabilities,
+    catalog_provider: Option<&str>,
+    provider: Option<&str>,
+    model: &str,
+    use_catalog: bool,
+) -> ModelCapabilities {
     if use_catalog && let Some(prov) = catalog_provider {
         if let Some(modalities) = get_catalog_modalities(prov, model) {
             if modalities["vision"] == true {
@@ -1958,6 +2008,17 @@ fn refine(mut caps: ModelCapabilities, catalog_provider: Option<&str>, model: &s
                 caps.max_output = out;
             }
         }
+    }
+    if use_catalog && let Some(decl) = crate::services::custom_caps_override::get_declared_caps(provider, model) {
+        caps.vision |= decl.vision;
+        caps.pdf |= decl.pdf;
+        caps.audio_input |= decl.audio_input;
+        caps.video_input |= decl.video_input;
+        caps.image_output |= decl.image_output;
+        caps.audio_output |= decl.audio_output;
+        caps.search |= decl.search;
+        caps.tools |= decl.tools;
+        caps.reasoning |= decl.reasoning;
     }
     if !caps.vision && looks_like_vision_model(model) {
         caps.vision = true;
@@ -2016,14 +2077,14 @@ fn get_capabilities_inner(
         .or_else(|| model_exact(model))
         .or_else(|| model_exact(&normalized))
     {
-        return refine(c, catalog_provider.or(provider), model, use_catalog);
+        return refine(c, catalog_provider.or(provider), provider, model, use_catalog);
     }
 
     if let Some(c) = pattern_match(&normalized, model) {
-        return refine(c, catalog_provider.or(provider), model, use_catalog);
+        return refine(c, catalog_provider.or(provider), provider, model, use_catalog);
     }
 
-    refine(ModelCapabilities::default(), catalog_provider.or(provider), model, use_catalog)
+    refine(ModelCapabilities::default(), catalog_provider.or(provider), provider, model, use_catalog)
 }
 
 #[cfg(test)]
@@ -2063,5 +2124,21 @@ mod tests {
         assert!(!nim.thinking_can_disable);
         assert_eq!(nim.context_window, 262_144);
         assert_eq!(nim.max_output, 131_072);
+    }
+
+    #[test]
+    fn glm_5_4_and_minimax_m4_and_google_ai_plan_caps() {
+        let glm = get_capabilities_for_model(Some("zai"), "glm-5.4", Some("zai"));
+        assert_eq!(glm.thinking_format, Some("zai"));
+        assert!(!glm.thinking_can_disable);
+
+        let mm4 = get_capabilities_for_model(Some("minimax"), "MiniMax-M4", Some("minimax"));
+        assert_eq!(mm4.thinking_format, Some("claude-adaptive"));
+        assert_eq!(mm4.context_window, 204_800);
+        assert_eq!(mm4.max_output, 131_072);
+
+        let gaip = get_capabilities_for_model(Some("google-ai-plan"), "gemini-4-hydrogen", Some("google-ai-plan"));
+        assert_eq!(gaip.thinking_format, Some("gemini-3"));
+        assert!(gaip.thinking_can_disable);
     }
 }

@@ -15,13 +15,17 @@ fn cache() -> &'static Mutex<HashMap<String, (Instant, Vec<Value>)>> {
 
 /// Builds the `ListAvailableModels` URL for the account's profile region.
 pub fn list_models_url(profile_arn: &str) -> String {
+    list_models_url_for_auth(profile_arn, None)
+}
+
+pub fn list_models_url_for_auth(profile_arn: &str, auth_method: Option<&str>) -> String {
     let region = region_from_profile_arn(profile_arn);
     let mut url = reqwest::Url::parse(&format!("https://q.{region}.amazonaws.com/ListAvailableModels"))
         .expect("static host template");
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("origin", "AI_EDITOR");
-        if !profile_arn.is_empty() {
+        if !profile_arn.is_empty() && auth_method != Some("api_key") {
             q.append_pair("profileArn", profile_arn);
         }
     }
@@ -47,7 +51,26 @@ pub async fn resolve_kiro_models(
     cache_seed: &str,
     refresh: Option<&str>,
 ) -> Option<Vec<Value>> {
-    resolve_kiro_models_at(client, &list_models_url(profile_arn), access_token, cache_seed, refresh).await
+    resolve_kiro_models_with_auth(client, profile_arn, access_token, cache_seed, refresh, None).await
+}
+
+pub async fn resolve_kiro_models_with_auth(
+    client: &reqwest::Client,
+    profile_arn: &str,
+    access_token: &str,
+    cache_seed: &str,
+    refresh: Option<&str>,
+    auth_method: Option<&str>,
+) -> Option<Vec<Value>> {
+    resolve_kiro_models_at_with_auth(
+        client,
+        &list_models_url_for_auth(profile_arn, auth_method),
+        access_token,
+        cache_seed,
+        refresh,
+        auth_method,
+    )
+    .await
 }
 
 pub async fn resolve_kiro_models_at(
@@ -57,24 +80,35 @@ pub async fn resolve_kiro_models_at(
     cache_seed: &str,
     refresh: Option<&str>,
 ) -> Option<Vec<Value>> {
+    resolve_kiro_models_at_with_auth(client, url, access_token, cache_seed, refresh, None).await
+}
+
+pub async fn resolve_kiro_models_at_with_auth(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    cache_seed: &str,
+    refresh: Option<&str>,
+    auth_method: Option<&str>,
+) -> Option<Vec<Value>> {
     let access_token = access_token.trim();
     if access_token.is_empty() {
         return None;
     }
-    let key = machine_id(&format!("kiro:{cache_seed}"));
+    let key = machine_id(&format!("kiro:{cache_seed}:{}", auth_method.unwrap_or("")));
     if let Some((at, models)) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         if at.elapsed() < CACHE_TTL {
             return Some(models.clone());
         }
     }
 
-    let (mut status, mut body) = fetch(client, url, access_token, cache_seed).await?;
+    let (mut status, mut body) = fetch(client, url, access_token, cache_seed, auth_method).await?;
     if status == 401 {
         let fresh = refresh?.trim();
         if fresh.is_empty() {
             return None;
         }
-        (status, body) = fetch(client, url, fresh, cache_seed).await?;
+        (status, body) = fetch(client, url, fresh, cache_seed, auth_method).await?;
     }
     if !(200..300).contains(&status) {
         return None;
@@ -96,12 +130,13 @@ async fn fetch(
     url: &str,
     token: &str,
     seed: &str,
+    auth_method: Option<&str>,
 ) -> Option<(u16, String)> {
     let machine = machine_id(seed);
     let user_agent = format!(
         "aws-sdk-js/{KIRO_SDK_VERSION} ua/2.1 os/windows#10.0.26200 lang/js md/nodejs#22.21.1 api/codewhispererruntime#{KIRO_SDK_VERSION} m/N,E KiroIDE-{KIRO_VERSION}-{machine}"
     );
-    let response = client
+    let mut req = client
         .get(url)
         .timeout(FETCH_TIMEOUT)
         .header("Accept", "application/json")
@@ -110,10 +145,13 @@ async fn fetch(
         .header("x-amz-user-agent", format!("aws-sdk-js/{KIRO_SDK_VERSION} KiroIDE-{KIRO_VERSION}-{machine}"))
         .header("x-amzn-kiro-agent-mode", "vibe")
         .header("x-amzn-codewhisperer-optout", "true")
-        .header("amz-sdk-request", "attempt=1; max=1")
-        .send()
-        .await
-        .ok()?;
+        .header("amz-sdk-request", "attempt=1; max=1");
+    match auth_method {
+        Some("api_key") => req = req.header("TokenType", "API_KEY"),
+        Some("external_idp") => req = req.header("TokenType", "EXTERNAL_IDP"),
+        _ => {}
+    }
+    let response = req.send().await.ok()?;
     let status = response.status().as_u16();
     Some((status, response.text().await.ok()?))
 }
@@ -246,5 +284,12 @@ mod tests {
             region_from_profile_arn("arn:aws:codewhisperer:eu-west-1:foo"),
             "eu-west-1"
         );
+    }
+
+    #[test]
+    fn list_models_url_for_auth_omits_profile_arn_for_api_key() {
+        let api_key_url = list_models_url_for_auth("arn:aws:codewhisperer:eu-west-1:123:profile/X", Some("api_key"));
+        assert!(api_key_url.contains("origin=AI_EDITOR"));
+        assert!(!api_key_url.contains("profileArn"));
     }
 }

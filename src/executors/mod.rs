@@ -17,6 +17,7 @@ pub(crate) mod deepseek_web;
 pub(crate) mod gemini_cli;
 mod gemini_web;
 mod github;
+pub(crate) mod google_ai_plan;
 pub(crate) mod grok_web;
 mod grok_cli;
 mod iflow;
@@ -428,6 +429,19 @@ pub async fn execute(
             request.provider_specific_data.as_ref(),
         )
         .await;
+    }
+    if provider.id == "google-ai-plan" {
+        let token = request.access_token.as_deref().or(request.api_key.as_deref());
+        return google_ai_plan::execute_interactions(
+            client,
+            endpoint,
+            &request.model,
+            &request.body,
+            token,
+            &request.raw_headers,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e));
     }
     let responses = matches!(provider.id.as_str(), "opencode-go" | "opencode-zen")
         && opencode_go::is_responses(&provider.id, &request.model);

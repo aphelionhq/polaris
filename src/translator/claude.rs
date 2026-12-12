@@ -567,8 +567,12 @@ fn openai_to_claude_request_core(
             result.remove("temperature");
         }
     } else if let Some(effort) = body.get("reasoning_effort").and_then(|v| v.as_str()) {
-        if effort != "none" && supports_thinking_claude(model) {
-            if is_claude_46_or_later(model) && !for_antigravity {
+        let caps = crate::services::capabilities::get_static_capabilities_for_model(None, model);
+        let is_adaptive = (!for_antigravity && is_claude_46_or_later(model))
+            || caps.thinking_format == Some("claude-adaptive")
+            || model.eq_ignore_ascii_case("MiniMax-M4");
+        if effort != "none" && (supports_thinking_claude(model) || is_adaptive) {
+            if is_adaptive && !for_antigravity {
                 let mapped_effort = match effort {
                     "minimal" | "low" => "low",
                     "medium" => "medium",

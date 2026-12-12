@@ -341,6 +341,22 @@ async fn oauth_callback(
         )
             .into_response();
     };
+    if provider == "google-ai-plan" {
+        return match crate::oauth::google_ai_plan::complete_exchange(
+            code,
+            &session.code_verifier,
+            &session.redirect_uri,
+        )
+        .await
+        {
+            Ok(tokens) => finish_tokens(&state_app, &provider, tokens).await,
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": e })),
+            )
+                .into_response(),
+        };
+    }
     let verifier = cfg.pkce.then_some(session.code_verifier.as_str());
     match crate::oauth::exchange_code(&cfg, code, &session.redirect_uri, verifier, state_val).await
     {
@@ -819,6 +835,37 @@ async fn oauth_post(
                     Err(e) => (
                         StatusCode::BAD_GATEWAY,
                         Json(json!({"error":e.to_string()})),
+                    )
+                        .into_response(),
+                };
+            }
+            if provider == "google-ai-plan" {
+                let Some(v_str) = verifier.as_deref().filter(|s| !s.is_empty()) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "Missing PKCE codeVerifier" })),
+                    )
+                        .into_response();
+                };
+                return match crate::oauth::google_ai_plan::complete_exchange(
+                    code,
+                    v_str,
+                    &redirect_uri,
+                )
+                .await
+                {
+                    Ok(tokens) => {
+                        finish_tokens_with_reconnect(
+                            &state_app,
+                            &provider,
+                            tokens,
+                            reconnect_id,
+                        )
+                        .await
+                    }
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": e })),
                     )
                         .into_response(),
                 };
