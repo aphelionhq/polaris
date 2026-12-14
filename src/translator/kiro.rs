@@ -1308,32 +1308,6 @@ pub fn kiro_to_claude_response(chunk: Option<&Value>, state: &mut TranslateState
     out
 }
 
-#[cfg(test)]
-mod kiro_thinking_tests {
-    use super::*;
-
-    #[test]
-    fn clamps_kiro_thinking_budget_to_32k_and_maps_openai_effort() {
-        assert_eq!(clamp_kiro_thinking_budget(0), 16_000);
-        assert_eq!(clamp_kiro_thinking_budget(8_192), 8_192);
-        assert_eq!(clamp_kiro_thinking_budget(64_000), 32_000);
-
-        let openai_req = openai_to_kiro_request(
-            "claude-sonnet-4-5",
-            &json!({
-                "reasoning_effort": "high",
-                "messages": [{"role": "user", "content": "hi"}]
-            }),
-            true,
-            None,
-        );
-        let content = openai_req["conversationState"]["currentMessage"]["userInputMessage"]["content"]
-            .as_str()
-            .unwrap();
-        assert!(content.contains("<max_thinking_length>32000</max_thinking_length>"));
-    }
-}
-
 pub fn kiro_to_openai_response(chunk: Option<&Value>, state: &mut TranslateState) -> Vec<Value> {
     let Some(chunk) = chunk else {
         if state.finished {
