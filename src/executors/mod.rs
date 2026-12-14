@@ -5,6 +5,7 @@ mod antigravity;
 pub(crate) mod azure;
 pub(crate) mod deepseek_web_done_terminator;
 pub(crate) mod bedrock;
+pub(crate) mod chatgpt;
 mod chatgpt_web;
 mod chatgpt_web_tools;
 mod devin_cli;
@@ -422,6 +423,9 @@ pub async fn execute(
         .with_context(|| format!("provider {} has no endpoint", provider.id))?;
     if provider.id == "mimo-free" {
         return mimo_free::execute(client, endpoint, &mut request.body, request.stream, request.provider_specific_data.as_ref()).await;
+    }
+    if provider.id == "chatgpt" {
+        return chatgpt::execute(client, endpoint, &request).await;
     }
     if provider.id == "zed" {
         return zed::execute(

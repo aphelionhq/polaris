@@ -1088,6 +1088,22 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
             .await
         {
             Ok(r) if r.status().is_success() => (true, None, "ok"),
+            Ok(r) if r.status().as_u16() == 400 => {
+                let body = r
+                    .bytes()
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).to_ascii_lowercase())
+                    .unwrap_or_default();
+                if body.contains("not supported for per-user quota")
+                    || body.contains("aren't supported for this request")
+                    || body.contains("isn't supported for this request")
+                {
+                    (true, None, "ok")
+                } else {
+                    (false, Some("HTTP 400".to_string()), "upstream")
+                }
+            }
             Ok(r) if matches!(r.status().as_u16(), 401 | 403) => (false, Some("Authentication failed".to_string()), "auth"),
             Ok(r) => (false, Some(format!("HTTP {}", r.status().as_u16())), "upstream"),
             Err(e) => (false, Some(e.to_string()), "network"),
@@ -1104,6 +1120,22 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
             .await
         {
             Ok(r) if r.status().is_success() => (true, None, "ok"),
+            Ok(r) if r.status().as_u16() == 400 => {
+                let body = r
+                    .bytes()
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).to_ascii_lowercase())
+                    .unwrap_or_default();
+                if body.contains("not supported for per-user quota")
+                    || body.contains("aren't supported for this request")
+                    || body.contains("isn't supported for this request")
+                {
+                    (true, None, "ok")
+                } else {
+                    (false, Some("HTTP 400".to_string()), "upstream")
+                }
+            }
             Ok(r) if matches!(r.status().as_u16(), 401 | 403) => (false, Some("Authentication failed".to_string()), "auth"),
             Ok(r) => (false, Some(format!("HTTP {}", r.status().as_u16())), "upstream"),
             Err(e) => (false, Some(e.to_string()), "network"),

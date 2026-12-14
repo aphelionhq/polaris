@@ -1,5 +1,6 @@
 //! OAuth authorization, device grants and persistent token refresh.
 pub mod authorize_custom;
+pub mod chatgpt;
 pub mod device;
 mod device_glm;
 mod device_kiro_buddy;
@@ -137,6 +138,17 @@ pub fn provider(id: &str) -> Option<Config> {
             false,
             300,
         ),
+        "chatgpt" | "chatgpt-plan" | "siwc" => (
+            chatgpt::CHATGPT_CLIENT_ID,
+            None,
+            chatgpt::CHATGPT_AUTHORIZE_URL,
+            chatgpt::CHATGPT_TOKEN_URL,
+            None,
+            chatgpt::CHATGPT_SCOPES,
+            true,
+            false,
+            300,
+        ),
         "opencode-go" | "opencode-zen" => (
             "opencode-cli",
             None,
@@ -201,7 +213,29 @@ pub fn authorization_url(
     state: &str,
     challenge: Option<&str>,
 ) -> Result<String> {
+    authorization_url_with_options(config, redirect_uri, state, challenge, None, false, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn authorization_url_with_options(
+    config: &Config,
+    redirect_uri: &str,
+    state: &str,
+    challenge: Option<&str>,
+    nonce: Option<&str>,
+    force_consent: bool,
+    login_hint: Option<&str>,
+    retained_client_id: Option<&str>,
+) -> Result<String> {
     ensure!(!state.is_empty(), "OAuth state is required");
+    if config.authorize_url == chatgpt::CHATGPT_AUTHORIZE_URL {
+        let ch = challenge
+            .filter(|s| !s.is_empty())
+            .context("PKCE challenge required")?;
+        let n = nonce.filter(|s| !s.is_empty()).unwrap_or(state);
+        return chatgpt::build_authorize_url(redirect_uri, state, ch, n, retained_client_id)
+            .map_err(|e| anyhow::anyhow!(e));
+    }
     if config.client_id == "10009311001" {
         let mut url = reqwest::Url::parse(&config.authorize_url)?;
         url.query_pairs_mut().extend_pairs([("loginMethod","phone"),("type","phone"),("redirect",redirect_uri),("state",state),("client_id",config.client_id.as_str())]);
@@ -236,11 +270,21 @@ pub fn authorization_url(
                 .append_pair("originator", "codex_cli_rs");
         }
         if config.authorize_url == "https://accounts.google.com/o/oauth2/v2/auth" {
-            q.append_pair("access_type","offline").append_pair("prompt","consent");
-            if config.client_id == google_ai_plan::GOOGLE_AI_PLAN_CLIENT_ID
-                && let Some(ch) = challenge.filter(|s| !s.is_empty())
-            {
-                q.append_pair("nonce", &google_ai_plan::nonce_from_challenge(ch));
+            q.append_pair("access_type", "offline");
+            if config.client_id == google_ai_plan::GOOGLE_AI_PLAN_CLIENT_ID {
+                if force_consent {
+                    q.append_pair("prompt", "consent");
+                }
+                if let Some(hint) = login_hint.filter(|s| !s.is_empty()) {
+                    q.append_pair("login_hint", hint);
+                }
+                if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+                    q.append_pair("nonce", n);
+                } else if let Some(ch) = challenge.filter(|s| !s.is_empty()) {
+                    q.append_pair("nonce", &google_ai_plan::nonce_from_challenge(ch));
+                }
+            } else {
+                q.append_pair("prompt", "consent");
             }
         }
     }
@@ -544,6 +588,26 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
                 access_token: res["accessToken"].as_str().unwrap_or_default().to_owned(),
                 refresh_token: res["refreshToken"].as_str().map(str::to_owned),
                 id_token: None,
+                expires_in: res["expiresIn"].as_i64(),
+                token_type: Some("Bearer".into()),
+                scope: None,
+            }
+        }
+        "chatgpt" | "chatgpt-plan" | "siwc" => {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            let res = chatgpt::refresh_token(&client, &conn.data)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if let Some(p) = res.get("providerSpecificData").filter(|v| v.is_object()) {
+                gaip_psd = Some(p.clone());
+            }
+            Tokens {
+                access_token: res["accessToken"].as_str().unwrap_or_default().to_owned(),
+                refresh_token: res["refreshToken"].as_str().map(str::to_owned),
+                id_token: res["idToken"].as_str().map(str::to_owned),
                 expires_in: res["expiresIn"].as_i64(),
                 token_type: Some("Bearer".into()),
                 scope: None,
