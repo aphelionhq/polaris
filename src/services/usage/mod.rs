@@ -7,6 +7,7 @@ pub mod deepseek;
 pub mod github;
 pub mod glm;
 pub mod google;
+pub mod google_ai_plan;
 pub mod grok_cli;
 pub mod groq;
 pub mod kimi;
@@ -17,6 +18,7 @@ pub mod misc;
 mod misc_extra;
 pub mod opencode_go;
 pub mod opencode_zen;
+pub mod opendesign;
 pub mod orcarouter;
 pub mod xiaomi_mimo;
 pub mod zed;
@@ -98,11 +100,17 @@ pub async fn get_usage_for_provider(conn: &Value, proxy: &Value, force: bool) ->
     if provider == "orcarouter" {
         return orcarouter::get_usage();
     }
+    if provider == "chatgpt" {
+        return json!({
+            "message": "ChatGPT plan usage does not expose an API quota endpoint. Check remaining usage at https://chatgpt.com/settings/usage."
+        });
+    }
     if !matches!(
         provider,
         "github"
             | "gemini-cli"
             | "antigravity"
+            | "google-ai-plan"
             | "claude"
             | "codex"
             | "kiro"
@@ -122,6 +130,7 @@ pub async fn get_usage_for_provider(conn: &Value, proxy: &Value, force: bool) ->
             | "kimi"
             | "opencode-go"
             | "opencode-zen"
+            | "opendesign-go"
             | "deepseek"
             | "groq"
             | "zed"
@@ -172,6 +181,8 @@ pub async fn get_usage_for_provider(conn: &Value, proxy: &Value, force: bool) ->
             )
             .await
         }
+        "google-ai-plan" => google_ai_plan::get_usage(&client, token).await,
+        "opendesign-go" => opendesign::get_usage(&client, psd).await,
         "claude" => {
             claude::get_usage(
                 &client,

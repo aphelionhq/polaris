@@ -26,6 +26,8 @@ pub fn supports(p: &str) -> bool {
                 | "kimi-coding"
                 | "opencode-go"
                 | "opencode-zen"
+                | "opendesign-go"
+                | "opendesign"
         )
 }
 fn client() -> Result<Client> {
@@ -279,6 +281,9 @@ pub async fn start(p: &str, _params: &Value) -> Result<Value> {
     if matches!(p, "qoder" | "qoder-cn") {
         return qoder_start(p, &verifier, &uuid()?, &uuid()?);
     }
+    if matches!(p, "opendesign-go" | "opendesign") {
+        return opendesign_start().await;
+    }
     let c = client()?;
     let device = uuid()?;
     let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
@@ -386,6 +391,9 @@ pub async fn poll(p: &str, payload: &Value) -> Result<Value> {
     }
     if super::device_kiro_buddy::supports(p) {
         return super::device_kiro_buddy::poll(p, payload).await;
+    }
+    if matches!(p, "opendesign-go" | "opendesign") {
+        return opendesign_poll(payload).await;
     }
     let c = client()?;
     let req = poll_request(&c, p, payload)?;
@@ -573,6 +581,210 @@ async fn mint_muse_key(c: &Client, token: &str) -> Result<Value> {
             .map_err(|_| anyhow::anyhow!("exchange_failed: invalid Muse key JSON"));
     }
     anyhow::bail!("exchange_failed: Muse key mint failed")
+}
+
+const OPENDESIGN_API_BASE: &str = "https://amr-api.open-design.ai/api/v1";
+const OPENDESIGN_UA: &str = "open-design-cli/1.0.0";
+
+async fn opendesign_request_json(
+    c: &Client,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<Value>,
+    bearer: Option<&str>,
+) -> Result<(u16, Value)> {
+    for attempt in 0..3 {
+        let mut req = c
+            .request(method.clone(), url)
+            .header("Accept", "application/json")
+            .header("User-Agent", OPENDESIGN_UA)
+            .timeout(std::time::Duration::from_secs(20));
+        if let Some(tok) = bearer {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(ref b) = body {
+            req = req.header("Content-Type", "application/json").body(b.to_string());
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if matches!(status, 502..=504 | 520..=524) && attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
+                    continue;
+                }
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                    json!({ "text": String::from_utf8_lossy(&bytes).to_string() })
+                });
+                return Ok((status, val));
+            }
+            Err(e) => {
+                if attempt == 2 {
+                    return Err(e.into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64)).await;
+            }
+        }
+    }
+    anyhow::bail!("OpenDesign request failed")
+}
+
+fn opendesign_normalize_start(v: &Value) -> Result<Value> {
+    let device_id = text(v, "deviceId").trim();
+    let device_secret = text(v, "deviceSecret").trim();
+    let activation_url = text(v, "activationUrl").trim();
+    ensure!(
+        !device_id.is_empty() && !device_secret.is_empty() && !activation_url.is_empty(),
+        "OpenDesign sign-in response is missing device credentials"
+    );
+    let expires_in = v["expiresAt"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (dt.timestamp() - chrono::Utc::now().timestamp()).max(1))
+        .unwrap_or(600);
+    let interval = v["pollIntervalSeconds"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .unwrap_or(2);
+    Ok(json!({
+        "device_code": device_id,
+        "user_code": text(v, "userCode").trim(),
+        "verification_uri": activation_url,
+        "verification_uri_complete": activation_url,
+        "expires_in": expires_in,
+        "interval": interval,
+        "_deviceSecret": device_secret,
+    }))
+}
+
+async fn opendesign_start() -> Result<Value> {
+    let c = client()?;
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "9router".to_string());
+    let (status, body) = opendesign_request_json(
+        &c,
+        reqwest::Method::POST,
+        &format!("{OPENDESIGN_API_BASE}/cli/device-authorizations"),
+        Some(json!({
+            "cliVersion": "9router",
+            "host": host,
+            "profile": "prod",
+        })),
+        None,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        let detail = body["error"]["message"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .unwrap_or("");
+        anyhow::bail!(
+            "OpenDesign sign-in failed (HTTP {status}){}",
+            if detail.is_empty() { String::new() } else { format!(": {detail}") }
+        );
+    }
+    opendesign_normalize_start(&body)
+}
+
+async fn opendesign_resolve_workspace(c: &Client, control_key: &str) -> Option<String> {
+    if let Ok((st, body)) = opendesign_request_json(
+        c,
+        reqwest::Method::GET,
+        &format!("{OPENDESIGN_API_BASE}/workspaces/current"),
+        None,
+        Some(control_key),
+    )
+    .await
+        && (200..300).contains(&st)
+        && let Some(id) = body["activeWorkspaceId"]
+            .as_str()
+            .or_else(|| body["workspaceId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    if let Ok((st, body)) = opendesign_request_json(
+        c,
+        reqwest::Method::GET,
+        &format!("{OPENDESIGN_API_BASE}/workspaces"),
+        None,
+        Some(control_key),
+    )
+    .await
+        && (200..300).contains(&st)
+    {
+        let ids: Vec<&str> = body["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i["workspaceId"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.len() == 1 {
+            return Some(ids[0].to_string());
+        }
+    }
+    None
+}
+
+async fn opendesign_poll(payload: &Value) -> Result<Value> {
+    let device_code = text(payload, "deviceCode");
+    let device_secret = text(&payload["extraData"], "_deviceSecret");
+    if device_secret.is_empty() {
+        return Ok(json!({ "error": "missing_device_secret" }));
+    }
+    let c = client()?;
+    let url = format!("{OPENDESIGN_API_BASE}/cli/device-authorizations/{device_code}/token");
+    let Ok((status, body)) = opendesign_request_json(
+        &c,
+        reqwest::Method::POST,
+        &url,
+        Some(json!({ "deviceSecret": device_secret })),
+        None,
+    )
+    .await
+    else {
+        return Ok(json!({ "error": "authorization_pending" }));
+    };
+
+    let st_str = text(&body, "status").to_ascii_lowercase();
+    let control_key = text(&body, "controlKey").trim();
+    let runtime_key = ["runtimeKey", "apiKey", "api_key", "access_token", "accessToken"]
+        .iter()
+        .find_map(|k| body[k].as_str().map(str::trim).filter(|s| !s.is_empty()));
+
+    if (200..300).contains(&status)
+        && let Some(rk) = runtime_key
+    {
+        let mut psd = serde_json::Map::new();
+        psd.insert("authMethod".into(), json!("oauth"));
+        if !control_key.is_empty() {
+            psd.insert("opendesignControlKey".into(), json!(control_key));
+            if let Some(ws) = opendesign_resolve_workspace(&c, control_key).await {
+                psd.insert("opendesignWorkspaceId".into(), json!(ws));
+            }
+        }
+        return Ok(json!({
+            "access_token": rk,
+            "email": body["user"]["email"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+            "providerSpecificData": Value::Object(psd),
+        }));
+    }
+    if (200..300).contains(&status) && !control_key.is_empty() {
+        anyhow::bail!("exchange_failed: no_runtime_key");
+    }
+    if matches!(status, 401 | 404 | 410)
+        || matches!(st_str.as_str(), "expired" | "canceled" | "cancelled" | "denied" | "rejected")
+    {
+        let denied = matches!(st_str.as_str(), "denied" | "rejected");
+        return Ok(json!({
+            "error": if denied { "access_denied" } else { "expired_token" },
+            "error_description": body["message"].as_str().or_else(|| body["error"]["message"].as_str()).unwrap_or(""),
+        }));
+    }
+    Ok(json!({ "error": "authorization_pending" }))
 }
 
 #[cfg(test)]

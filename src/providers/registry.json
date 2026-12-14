@@ -9833,5 +9833,211 @@
     "aliases": [],
     "uiAlias": "desearch",
     "noAuthFree": false
+  },
+  {
+    "id": "chatgpt",
+    "alias": "cgt",
+    "base_url": "https://api.openai.com/v1/responses",
+    "format": "openai-responses",
+    "auth_type": "oauth",
+    "models": [
+      {
+        "id": "gpt-6.3-astra",
+        "name": "GPT 6.3 Astra"
+      },
+      {
+        "id": "gpt-6.2-sol",
+        "name": "GPT 6.2 Sol"
+      },
+      {
+        "id": "gpt-6.2-astra",
+        "name": "GPT 6.2 Astra"
+      },
+      {
+        "id": "gpt-6.1-sol",
+        "name": "GPT 6.1 Sol"
+      },
+      {
+        "id": "gpt-6.1-terra",
+        "name": "GPT 6.1 Terra"
+      },
+      {
+        "id": "gpt-6-sol",
+        "name": "GPT 6.0 Sol"
+      },
+      {
+        "id": "gpt-6-astra",
+        "name": "GPT 6.0 Astra"
+      },
+      {
+        "id": "gpt-6-luna",
+        "name": "GPT 6.0 Luna"
+      },
+      {
+        "id": "gpt-5.6-sol",
+        "name": "GPT 5.6 Sol"
+      },
+      {
+        "id": "gpt-5.6-terra",
+        "name": "GPT 5.6 Terra"
+      },
+      {
+        "id": "gpt-5.6-luna",
+        "name": "GPT 5.6 Luna"
+      }
+    ],
+    "aliases": [
+      "chatgpt-plan",
+      "siwc"
+    ],
+    "uiAlias": "cgt",
+    "noAuthFree": false
+  },
+  {
+    "id": "opendesign-go",
+    "alias": "opendesign-go",
+    "base_url": "https://amr-link.open-design.ai/v1/chat/completions",
+    "format": "openai",
+    "auth_type": "apikey",
+    "models": [
+      {
+        "id": "deepseek-v4.1-flash",
+        "name": "DeepSeek V4.1 Flash"
+      },
+      {
+        "id": "deepseek-v4-pro",
+        "name": "DeepSeek V4 Pro"
+      },
+      {
+        "id": "deepseek-v4-flash",
+        "name": "DeepSeek V4 Flash"
+      },
+      {
+        "id": "deepseek-v4-flash-vision-exp",
+        "name": "DeepSeek V4 Flash Vision (Exp)"
+      },
+      {
+        "id": "glm-5.3-flashx",
+        "name": "GLM-5.3 Flash-X"
+      },
+      {
+        "id": "glm-5.3-flash",
+        "name": "GLM-5.3 Flash"
+      },
+      {
+        "id": "glm-5.2",
+        "name": "GLM-5.2"
+      },
+      {
+        "id": "kimi-k3",
+        "name": "Kimi K3"
+      },
+      {
+        "id": "kimi-k2.7-code",
+        "name": "Kimi K2.7 Code"
+      },
+      {
+        "id": "mimo-v2.6-flash",
+        "name": "MiMo V2.6 Flash"
+      },
+      {
+        "id": "mimo-v2.6-pro",
+        "name": "MiMo V2.6 Pro"
+      },
+      {
+        "id": "qwen3.7-max",
+        "name": "Qwen3.7 Max"
+      },
+      {
+        "id": "hy4-preview",
+        "name": "Hy4 Preview"
+      },
+      {
+        "id": "gpt-6.1-sol",
+        "name": "GPT 6.1 Sol"
+      },
+      {
+        "id": "gpt-6-sol",
+        "name": "GPT 6 Sol"
+      },
+      {
+        "id": "gpt-6-astra",
+        "name": "GPT 6 Astra"
+      },
+      {
+        "id": "gpt-6-luna",
+        "name": "GPT 6 Luna"
+      },
+      {
+        "id": "gpt-5.6-terra",
+        "name": "GPT 5.6 Terra"
+      },
+      {
+        "id": "gpt-5.6-sol",
+        "name": "GPT 5.6 Sol"
+      },
+      {
+        "id": "gpt-5.6-luna",
+        "name": "GPT 5.6 Luna"
+      },
+      {
+        "id": "claude-opus-5.5",
+        "name": "Claude Opus 5.5"
+      },
+      {
+        "id": "claude-opus-5",
+        "name": "Claude Opus 5"
+      },
+      {
+        "id": "claude-opus-4.8",
+        "name": "Claude Opus 4.8"
+      },
+      {
+        "id": "claude-sonnet-5.5",
+        "name": "Claude Sonnet 5.5"
+      },
+      {
+        "id": "claude-sonnet-5",
+        "name": "Claude Sonnet 5"
+      },
+      {
+        "id": "claude-haiku-5.5",
+        "name": "Claude Haiku 5.5"
+      },
+      {
+        "id": "claude-fable-5.1",
+        "name": "Claude Fable 5.1"
+      },
+      {
+        "id": "claude-fable-5",
+        "name": "Claude Fable 5"
+      },
+      {
+        "id": "gemini-3.8-flash",
+        "name": "Gemini 3.8 Flash"
+      },
+      {
+        "id": "gemini-3.7-flash",
+        "name": "Gemini 3.7 Flash"
+      },
+      {
+        "id": "grok-4.7",
+        "name": "Grok 4.7"
+      },
+      {
+        "id": "grok-4.6",
+        "name": "Grok 4.6"
+      },
+      {
+        "id": "grok-4.5",
+        "name": "Grok 4.5"
+      }
+    ],
+    "aliases": [
+      "odg",
+      "opendesign"
+    ],
+    "uiAlias": "odg",
+    "noAuthFree": false
   }
 ]

@@ -281,6 +281,7 @@ pub async fn complete_exchange(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    expected_nonce: Option<&str>,
 ) -> Result<Value, String> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -312,7 +313,10 @@ pub async fn complete_exchange(
     }
 
     let challenge = crate::services::dpop::sha256_b64url(code_verifier);
-    let expected_nonce = nonce_from_challenge(&challenge);
+    let expected_nonce = expected_nonce
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| nonce_from_challenge(&challenge));
     let (sub, email) = verify_id_token(id_token, GOOGLE_AI_PLAN_CLIENT_ID, &expected_nonce)?;
 
     let mut psd = serde_json::Map::new();

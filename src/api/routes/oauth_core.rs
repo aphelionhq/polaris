@@ -27,6 +27,8 @@ struct OAuthSession {
     redirect_uri: String,
     created_at: Instant,
     config: Option<crate::oauth::Config>,
+    nonce: Option<String>,
+    retained_client_id: Option<String>,
 }
 
 static OAUTH_SESSIONS: OnceLock<Mutex<HashMap<String, OAuthSession>>> = OnceLock::new();
@@ -346,10 +348,29 @@ async fn oauth_callback(
             code,
             &session.code_verifier,
             &session.redirect_uri,
+            session.nonce.as_deref(),
         )
         .await
         {
             Ok(tokens) => finish_tokens(&state_app, &provider, tokens).await,
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": e })),
+            )
+                .into_response(),
+        };
+    }
+    if matches!(provider.as_str(), "chatgpt" | "chatgpt-plan" | "siwc") {
+        return match crate::oauth::chatgpt::complete_exchange(
+            code,
+            &session.code_verifier,
+            &session.redirect_uri,
+            session.nonce.as_deref(),
+            session.retained_client_id.as_deref(),
+        )
+        .await
+        {
+            Ok(tokens) => finish_tokens(&state_app, "chatgpt", tokens).await,
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": e })),
@@ -402,6 +423,18 @@ async fn oauth_get(
             let state = random_b64(24);
             let verifier = random_b64(32);
             let challenge = pkce_challenge(&verifier);
+            let nonce = matches!(provider.as_str(), "google-ai-plan" | "chatgpt" | "chatgpt-plan" | "siwc")
+                .then(|| random_b64(32));
+            let force_consent = params
+                .get("force_consent")
+                .or_else(|| params.get("forceConsent"))
+                .is_some_and(|v| v == "true" || v == "1")
+                || params.get("prompt").is_some_and(|v| v == "consent");
+            let login_hint = params.get("login_hint").map(String::as_str);
+            let retained_client_id = params
+                .get("client_id")
+                .or_else(|| params.get("clientId"))
+                .cloned();
             let result = if matches!(provider.as_str(), "cline" | "gitlab") {
                 crate::oauth::authorize_custom::authorize(
                     &cfg,
@@ -411,7 +444,16 @@ async fn oauth_get(
                     &challenge,
                 )
             } else {
-                crate::oauth::authorization_url(&cfg, &redirect_uri, &state, Some(&challenge))
+                crate::oauth::authorization_url_with_options(
+                    &cfg,
+                    &redirect_uri,
+                    &state,
+                    Some(&challenge),
+                    nonce.as_deref(),
+                    force_consent,
+                    login_hint,
+                    retained_client_id.as_deref(),
+                )
             };
             match result {
                 Ok(authorize_url) => {
@@ -423,6 +465,8 @@ async fn oauth_get(
                             redirect_uri: redirect_uri.clone(),
                             created_at: Instant::now(),
                             config: Some(cfg.clone()),
+                            nonce: nonce.clone(),
+                            retained_client_id,
                         },
                     );
                     Json(json!({
@@ -851,6 +895,7 @@ async fn oauth_post(
                     code,
                     v_str,
                     &redirect_uri,
+                    None,
                 )
                 .await
                 {
@@ -858,6 +903,41 @@ async fn oauth_post(
                         finish_tokens_with_reconnect(
                             &state_app,
                             &provider,
+                            tokens,
+                            reconnect_id,
+                        )
+                        .await
+                    }
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": e })),
+                    )
+                        .into_response(),
+                };
+            }
+            if matches!(provider.as_str(), "chatgpt" | "chatgpt-plan" | "siwc") {
+                let Some(v_str) = verifier.as_deref().filter(|s| !s.is_empty()) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "Missing PKCE codeVerifier" })),
+                    )
+                        .into_response();
+                };
+                let client_id = payload.get("clientId").and_then(Value::as_str);
+                let expected_nonce = payload.get("nonce").and_then(Value::as_str);
+                return match crate::oauth::chatgpt::complete_exchange(
+                    code,
+                    v_str,
+                    &redirect_uri,
+                    expected_nonce,
+                    client_id,
+                )
+                .await
+                {
+                    Ok(tokens) => {
+                        finish_tokens_with_reconnect(
+                            &state_app,
+                            "chatgpt",
                             tokens,
                             reconnect_id,
                         )
