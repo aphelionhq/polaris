@@ -148,6 +148,17 @@ pub fn provider(id: &str) -> Option<Config> {
             true,
             300,
         ),
+        "cursor" => (
+            "cursor-session",
+            None,
+            "",
+            crate::services::cursor_session::CURSOR_TOKEN_URL,
+            None,
+            "",
+            false,
+            true,
+            300,
+        ),
         "gemini-cli" | "antigravity" => {
             // Credentials come from env so they never land in the public repo.
             let p = if id == "gemini-cli" { "GEMINI_CLI" } else { "ANTIGRAVITY" };
@@ -585,6 +596,21 @@ async fn refresh_with_config(mut conn: Connection, config: &Config, force: bool)
             tokens(post_with_client(config, &config.token_url, vec![("grant_type", "refresh_token"), ("refresh_token", &old_refresh)], &client).await?)?
         }
         "cline" | "clinepass" | "codebuddy-cn" | "codebuddy-intl" | "trae" => refresh_custom(&conn.provider, config, &old_refresh).await?,
+        "cursor" => {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            let res = crate::services::cursor_session::refresh_cursor_session(
+                &client,
+                &config.token_url,
+                &old_refresh,
+                &conn.data["providerSpecificData"]["dpopJwk"],
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            tokens(res)?
+        }
         "minimax-code" | "minimax-code-global" => tokens(post(config, &config.token_url, vec![("grant_type", "refresh_token"), ("refresh_token", &old_refresh), ("scope", "agent.default"), ("audience", "agent-backend")]).await?)?,
         _ => refresh_token(config, &old_refresh).await?,
     };

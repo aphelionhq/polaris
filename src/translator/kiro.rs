@@ -18,6 +18,8 @@ pub const KIRO_TOOL_RESULTS_PLACEHOLDER: &str = "Tool results provided.";
 pub const KIRO_EMPTY_USER_PLACEHOLDER: &str = "continue";
 pub const DEFAULT_KIRO_ORIGIN: &str = "AI_EDITOR";
 pub const KIRO_MAX_REASONING_EFFORT: &str = "high";
+pub const KIRO_THINKING_BUDGET_DEFAULT: u64 = 16_000;
+pub const KIRO_THINKING_BUDGET_MAX: u64 = 32_000;
 pub const KIRO_DEFAULT_BUILDER_ID_PROFILE_ARN: &str =
     "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 pub const KIRO_DEFAULT_SOCIAL_PROFILE_ARN: &str =
@@ -65,10 +67,27 @@ pub fn get_kiro_origin(credentials: Option<&Value>) -> &'static str {
     }
 }
 
+pub fn clamp_kiro_thinking_budget(budget: u64) -> u64 {
+    if budget == 0 {
+        KIRO_THINKING_BUDGET_DEFAULT
+    } else {
+        budget.min(KIRO_THINKING_BUDGET_MAX)
+    }
+}
+
+fn resolve_openai_effort_budget(effort: &str) -> u64 {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" | "minimal" => 4_096,
+        "medium" => KIRO_THINKING_BUDGET_DEFAULT,
+        "high" | "xhigh" | "max" => KIRO_THINKING_BUDGET_MAX,
+        _ => KIRO_THINKING_BUDGET_DEFAULT,
+    }
+}
+
 pub fn build_kiro_thinking_prompt(max_tokens: u64, effort: &str) -> String {
     format!(
         "<thinking_mode>enabled</thinking_mode>\n<max_thinking_length>{}</max_thinking_length>\n<reasoning_effort>{}</reasoning_effort>",
-        max_tokens, effort
+        clamp_kiro_thinking_budget(max_tokens), effort
     )
 }
 
@@ -812,11 +831,12 @@ pub fn claude_to_kiro_request(
         .and_then(|v| v.as_str())
         == Some("enabled");
     if thinking_enabled {
-        let budget = body
-            .get("thinking")
-            .and_then(|t| t.get("budget_tokens"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(20000);
+        let budget = clamp_kiro_thinking_budget(
+            body.get("thinking")
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(KIRO_THINKING_BUDGET_DEFAULT),
+        );
         let tp = build_kiro_thinking_prompt(budget, KIRO_MAX_REASONING_EFFORT);
         sys_prompt = if sys_prompt.is_empty() {
             tp
@@ -1025,7 +1045,8 @@ pub fn openai_to_kiro_request(
     let mut sys_prompt = sys_parts.join("\n");
     if let Some(effort) = body.get("reasoning_effort").and_then(|v| v.as_str()) {
         if effort != "none" {
-            let tp = build_kiro_thinking_prompt(20000, effort);
+            let budget = clamp_kiro_thinking_budget(resolve_openai_effort_budget(effort));
+            let tp = build_kiro_thinking_prompt(budget, effort);
             sys_prompt = if sys_prompt.is_empty() {
                 tp
             } else {
@@ -1287,6 +1308,32 @@ pub fn kiro_to_claude_response(chunk: Option<&Value>, state: &mut TranslateState
     out
 }
 
+#[cfg(test)]
+mod kiro_thinking_tests {
+    use super::*;
+
+    #[test]
+    fn clamps_kiro_thinking_budget_to_32k_and_maps_openai_effort() {
+        assert_eq!(clamp_kiro_thinking_budget(0), 16_000);
+        assert_eq!(clamp_kiro_thinking_budget(8_192), 8_192);
+        assert_eq!(clamp_kiro_thinking_budget(64_000), 32_000);
+
+        let openai_req = openai_to_kiro_request(
+            "claude-sonnet-4-5",
+            &json!({
+                "reasoning_effort": "high",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            true,
+            None,
+        );
+        let content = openai_req["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(content.contains("<max_thinking_length>32000</max_thinking_length>"));
+    }
+}
+
 pub fn kiro_to_openai_response(chunk: Option<&Value>, state: &mut TranslateState) -> Vec<Value> {
     let Some(chunk) = chunk else {
         if state.finished {
@@ -1396,4 +1443,30 @@ pub fn kiro_to_openai_response(chunk: Option<&Value>, state: &mut TranslateState
     }
 
     out
+}
+
+#[cfg(test)]
+mod kiro_thinking_tests {
+    use super::*;
+
+    #[test]
+    fn clamps_kiro_thinking_budget_to_32k_and_maps_openai_effort() {
+        assert_eq!(clamp_kiro_thinking_budget(0), 16_000);
+        assert_eq!(clamp_kiro_thinking_budget(8_192), 8_192);
+        assert_eq!(clamp_kiro_thinking_budget(64_000), 32_000);
+
+        let openai_req = openai_to_kiro_request(
+            "claude-sonnet-4-5",
+            &json!({
+                "reasoning_effort": "high",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            true,
+            None,
+        );
+        let content = openai_req["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(content.contains("<max_thinking_length>32000</max_thinking_length>"));
+    }
 }

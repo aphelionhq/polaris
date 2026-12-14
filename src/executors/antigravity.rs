@@ -11,7 +11,7 @@ const DEFAULT_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 #[cfg(test)]
 pub(crate) const ANTIGRAVITY_VERSION: &str = "2.24.0";
 pub(crate) const ANTIGRAVITY_UA: &str = "antigravity/hub/2.24.0 darwin/arm64";
-pub(super) const MISSING_PROJECT_ID_MSG: &str = "Missing Google projectId for this Antigravity account: none was found on the connection or in the request. Reconnect OAuth in Providers → Antigravity, or add the Project ID to the connection (the Google account may also need onboarding, or may be required to bring its own GCP project).";
+pub(super) const MISSING_PROJECT_ID_MSG: &str = "Missing Google projectId for this Antigravity account: automatic onboarding (loadCodeAssist/onboardUser) did not assign a Cloud Code project. Sign in to the Antigravity IDE once with this Google account, or add the Project ID to the connection (Google may require this account to bring its own GCP project).";
 pub(super) const ANTIGRAVITY_PROMPT_REJECTED_MESSAGE: &str = "Antigravity rejected this request (upstream 429 RESOURCE_EXHAUSTED with no quota details, so this is not your quota). Antigravity refuses system prompts that carry certain third-party agent text. 9router rewrites the known strings (ANTIGRAVITY_PROMPT_REWRITES) and retries a refused prompt once with the system text moved into the first user turn, but this request was still refused.";
 const MAX_ANTIGRAVITY_OUTPUT_TOKENS: i64 = 64_000;
 

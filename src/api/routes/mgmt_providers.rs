@@ -1151,6 +1151,30 @@ async fn run_connection_test(conn: &Value, model_override: Option<&str>) -> (boo
             Err(e) => (false, Some(e.to_string()), "network"),
         };
     }
+    if provider == "kimi" && conn["authType"].as_str() != Some("oauth") {
+        let key = api_key.as_deref().filter(|s| !s.is_empty()).or(access_token.as_deref()).unwrap_or("");
+        let req = if crate::services::kimi::is_kimi_platform_api_key(key) {
+            client
+                .get(crate::services::kimi::KIMI_PLATFORM_MODELS_URL)
+                .bearer_auth(key)
+        } else {
+            client
+                .post("https://api.kimi.com/coding/v1/messages")
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .body(json!({
+                    "model": crate::services::kimi::KIMI_VALIDATION_MODEL,
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "test"}]
+                }).to_string())
+        };
+        return match req.send().await {
+            Ok(r) if crate::services::kimi::is_kimi_api_key_accepted(r.status().as_u16()) => (true, None, "ok"),
+            Ok(_) => (false, Some("Invalid API key".to_string()), "auth"),
+            Err(e) => (false, Some(e.to_string()), "network"),
+        };
+    }
     if let Some(identity) = crate::services::web_identity::probe(
         &client, provider, api_key.as_deref().or(access_token.as_deref()).unwrap_or("")
     ).await {
@@ -1868,6 +1892,33 @@ async fn validate_provider(State(s): State<AppState>, Json(body): Json<Value>) -
                 let valid = crate::services::nous::is_nous_api_key_accepted(status);
                 if valid { Json(json!({"valid": true, "status": status})).into_response() }
                 else { Json(json!({"valid": false, "status": status, "error": crate::services::nous::nous_api_key_validation_error(status)})).into_response() }
+            }
+            Err(e) => Json(json!({"valid": false, "error": e.to_string()})).into_response(),
+        };
+    }
+    if provider == "kimi" {
+        let req = if crate::services::kimi::is_kimi_platform_api_key(api_key) {
+            client
+                .get(crate::services::kimi::KIMI_PLATFORM_MODELS_URL)
+                .bearer_auth(api_key)
+        } else {
+            client
+                .post("https://api.kimi.com/coding/v1/messages")
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .body(json!({
+                    "model": crate::services::kimi::KIMI_VALIDATION_MODEL,
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "test"}]
+                }).to_string())
+        };
+        return match req.send().await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let valid = crate::services::kimi::is_kimi_api_key_accepted(status);
+                if valid { Json(json!({"valid": true, "status": status})).into_response() }
+                else { Json(json!({"valid": false, "status": status, "error": "Invalid API key"})).into_response() }
             }
             Err(e) => Json(json!({"valid": false, "error": e.to_string()})).into_response(),
         };

@@ -411,6 +411,13 @@ pub async fn execute(
             matches!(provider.id.as_str(), "vertex" | "vertex-partner").then_some(vertex_endpoint)
         })
         .or_else(|| (provider.id == "antigravity").then_some(antigravity::default_endpoint()))
+        .or_else(|| {
+            (provider.id == "kimi"
+                && request.access_token.as_deref().is_none_or(str::is_empty)
+                && request.api_key.as_deref().is_some_and(crate::services::kimi::is_kimi_platform_api_key))
+            .then(|| crate::services::kimi::kimi_platform_endpoint(provider.format.as_deref().unwrap_or("claude")))
+            .flatten()
+        })
         .or(provider.base_url.as_deref())
         .with_context(|| format!("provider {} has no endpoint", provider.id))?;
     if provider.id == "mimo-free" {
