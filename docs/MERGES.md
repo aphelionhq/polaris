@@ -65,3 +65,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #66 | `PLS-065/feat-google-ai-plan-minimax-kiro-caps-opencode` | feat(providers): add google-ai-plan, minimax live, kiro, caps, opencode | 2026-12-12 |
 | #67 | `PLS-066/feat-media-desearch-xai-openrouter-hf-gemini-stt` | feat(media): add desearch, xai audio, openrouter tts, hf fal-ai | 2026-12-12 |
 | #68 | `PLS-067/chore-bump-1-1-0` | chore(release): bump version to 1.1.0 | 2026-12-12 |
+| #70 | `PLS-068/feat-codex-kimi-kiro-antigravity-cursor-v0-6-2` | feat(providers): port codex 0.177.1, kimi platform, kiro, ag, cursor | 2026-12-14 |

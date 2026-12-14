@@ -11,6 +11,18 @@ fn claims(token: &str) -> Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(json!({}))
 }
+const ANTIGRAVITY_ONBOARD_ATTEMPTS: usize = 5;
+const ANTIGRAVITY_ONBOARD_POLL_MS: u64 = 2_000;
+const ANTIGRAVITY_ONBOARD_TIMEOUT_MS: u64 = 15_000;
+
+fn extract_project_id(v: &Value) -> &str {
+    v["cloudaicompanionProject"]["id"]
+        .as_str()
+        .or_else(|| v["cloudaicompanionProject"].as_str())
+        .map(str::trim)
+        .unwrap_or("")
+}
+
 fn metadata() -> Value {
     let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => 2,
@@ -116,12 +128,9 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
             ))
             .await
             .unwrap_or(json!({}));
-            let project = load["cloudaicompanionProject"]["id"]
-                .as_str()
-                .or_else(|| load["cloudaicompanionProject"].as_str())
-                .unwrap_or("");
+            let project = extract_project_id(&load).to_owned();
             v["projectId"] = json!(project);
-            if p == "antigravity" && !project.is_empty() {
+            if p == "antigravity" {
                 let tier = load["allowedTiers"]
                     .as_array()
                     .and_then(|ts| ts.iter().find(|t| t["isDefault"] == true))
@@ -130,31 +139,66 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
                     .trim()
                     .to_owned();
                 v["providerSpecificData"]["tierId"] = json!(tier);
-                let c = c.clone();
-                let token = access.clone();
                 let url = endpoint(
                     "/onboard",
                     "https://cloudcode-pa.googleapis.com/v1internal:onboardUser",
                 );
-                tokio::spawn(async move {
-                    for _ in 0..10 {
-                        let result = read(
-                            c.post(&url)
-                                .bearer_auth(&token)
-                                .header("Content-Type", "application/json")
-                                .header("User-Agent", "antigravity/hub/1.104.0 darwin/arm64")
-                                .header("x-request-source", "local")
-                                .body(json!({"tierId":tier,"metadata":metadata()}).to_string()),
-                        )
-                        .await;
-                        match result {
-                            Ok(v) if v["done"] == true => break,
-                            Err(_) => break,
-                            _ => {}
+                if project.is_empty() {
+                    let mut provisioned = String::new();
+                    for attempt in 0..ANTIGRAVITY_ONBOARD_ATTEMPTS {
+                        let req = c
+                            .post(&url)
+                            .bearer_auth(&access)
+                            .header("Content-Type", "application/json")
+                            .header("User-Agent", "antigravity/hub/2.24.0 darwin/arm64")
+                            .header("x-request-source", "local")
+                            .timeout(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_TIMEOUT_MS))
+                            .body(json!({"tier_id":tier,"metadata":metadata()}).to_string());
+                        if let Ok(resp) = read(req).await {
+                            if resp["done"] == true {
+                                let pid = extract_project_id(&resp["response"]);
+                                if !pid.is_empty() {
+                                    provisioned = pid.to_owned();
+                                } else {
+                                    let top = extract_project_id(&resp);
+                                    if !top.is_empty() {
+                                        provisioned = top.to_owned();
+                                    }
+                                }
+                                break;
+                            }
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        if attempt + 1 < ANTIGRAVITY_ONBOARD_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_POLL_MS)).await;
+                        }
                     }
-                });
+                    if !provisioned.is_empty() {
+                        v["projectId"] = json!(provisioned);
+                    }
+                } else {
+                    let c = c.clone();
+                    let token = access.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..ANTIGRAVITY_ONBOARD_ATTEMPTS {
+                            let result = read(
+                                c.post(&url)
+                                    .bearer_auth(&token)
+                                    .header("Content-Type", "application/json")
+                                    .header("User-Agent", "antigravity/hub/2.24.0 darwin/arm64")
+                                    .header("x-request-source", "local")
+                                    .timeout(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_TIMEOUT_MS))
+                                    .body(json!({"tier_id":tier,"metadata":metadata()}).to_string()),
+                            )
+                            .await;
+                            match result {
+                                Ok(v) if v["done"] == true => break,
+                                Err(_) => break,
+                                _ => {}
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_POLL_MS)).await;
+                        }
+                    });
+                }
             }
         }
         "iflow" => {
@@ -328,5 +372,36 @@ mod tests {
             assert_eq!(params["access_type"], "offline");
             assert_eq!(params["prompt"], "consent");
         }
+    }
+
+    #[tokio::test]
+    async fn antigravity_onboards_project_when_load_code_assist_has_none() {
+        use axum::{Json, Router, routing::{get, post}};
+        let saw_tier_id = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = saw_tier_id.clone();
+        let app = Router::new()
+            .route("/userinfo", get(|| async { Json(json!({"email": "ag@example.com"})) }))
+            .route("/load", post(|| async { Json(json!({"allowedTiers": [{"isDefault": true, "id": "standard-tier"}]})) }))
+            .route("/onboard", post(move |Json(body): Json<Value>| {
+                let flag = flag.clone();
+                async move {
+                    if body["tier_id"].as_str() == Some("standard-tier") {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Json(json!({
+                        "done": true,
+                        "response": { "cloudaicompanionProject": { "id": "provisioned-proj-123" } }
+                    }))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let v = enrich_with(&Client::new(), "antigravity", json!({"access_token": "tok"}), Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(v["projectId"], "provisioned-proj-123");
+        assert!(saw_tier_id.load(std::sync::atomic::Ordering::SeqCst));
+        task.abort();
     }
 }

@@ -50,6 +50,7 @@ mod tests {
         assert_eq!(provider.id, "codex");
         let mut actual: Vec<_> = provider.models.iter().map(|m| m.id.as_str()).collect();
         let mut expected = vec![
+            "gpt-6.3-astra", "gpt-6.3-astra[1m]",
             "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-astra[1m]",
             "gpt-6-sol", "gpt-6-sol[1m]", "gpt-6-luna", "gpt-6-luna[1m]",
             "gpt-5.6-sol", "gpt-5.6-sol[1m]", "gpt-5.6-sol-review",

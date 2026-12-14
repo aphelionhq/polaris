@@ -3,7 +3,7 @@ const CODEX_DEFAULT_INSTRUCTIONS: &str = include_str!("codex_default_instruction
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-const CODEX_CLI_VERSION: &str = "0.167.1";
+const CODEX_CLI_VERSION: &str = "0.177.1";
 
 const RESPONSES_API_ALLOWLIST: &[&str] = &[
     "model",
@@ -265,6 +265,7 @@ pub fn normalize_codex_tools(body: &mut Map<String, Value>) {
 }
 
 pub const CODEX_SSE_BOOTSTRAP_MAX_EVENTS: usize = 16;
+const CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS: u64 = 4 * 60 * 1000;
 const CODEX_SSE_PEEK_BYTES: usize = 64 * 1024;
 const CODEX_MODEL_CAPACITY_MESSAGE: &str = "Selected model is at capacity";
 
@@ -275,10 +276,12 @@ const CODEX_SSE_HANDSHAKE_TYPES: &[&str] = &[
     "codex.rate_limits",
     "codex.response.metadata",
 ];
+const CODEX_SSE_HEARTBEAT_TYPES: &[&str] = &["keepalive"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapFrameKind {
     Comment,
+    Heartbeat,
     Handshake,
     Overload { matched: String, message: String },
     Terminal,
@@ -399,6 +402,9 @@ pub fn classify_bootstrap_frame(frame: &str) -> BootstrapFrameKind {
     if CODEX_SSE_HANDSHAKE_TYPES.contains(&event_type) {
         return BootstrapFrameKind::Handshake;
     }
+    if CODEX_SSE_HEARTBEAT_TYPES.contains(&event_type) {
+        return BootstrapFrameKind::Heartbeat;
+    }
     BootstrapFrameKind::Output
 }
 
@@ -408,7 +414,9 @@ pub(crate) async fn peek_startup_overload(
 ) -> CodexPeekResult {
     let mut buffered = Vec::new();
     let mut pending = String::new();
+    let mut utf8_tail: Vec<u8> = Vec::new();
     let mut buffered_handshakes = 0usize;
+    let started = std::time::Instant::now();
     let idle = std::time::Duration::from_millis(crate::config::responses_json_idle_timeout_ms());
 
     while buffered.len() < CODEX_SSE_PEEK_BYTES {
@@ -430,7 +438,26 @@ pub(crate) async fn peek_startup_overload(
                     continue;
                 }
                 buffered.extend_from_slice(&chunk);
-                let decoded = String::from_utf8_lossy(&chunk);
+                utf8_tail.extend_from_slice(&chunk);
+                let decoded = match std::str::from_utf8(&utf8_tail) {
+                    Ok(s) => {
+                        let out = s.to_owned();
+                        utf8_tail.clear();
+                        out
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if e.error_len().is_none() {
+                            let out = String::from_utf8_lossy(&utf8_tail[..valid_up_to]).into_owned();
+                            utf8_tail.drain(..valid_up_to);
+                            out
+                        } else {
+                            let out = String::from_utf8_lossy(&utf8_tail).into_owned();
+                            utf8_tail.clear();
+                            out
+                        }
+                    }
+                };
                 let mut release = false;
                 for frame in split_sse_frames(&mut pending, &decoded) {
                     if frame.trim().is_empty() {
@@ -451,10 +478,17 @@ pub(crate) async fn peek_startup_overload(
                                 account_fallback,
                             };
                         }
-                        BootstrapFrameKind::Comment => {}
+                        BootstrapFrameKind::Comment | BootstrapFrameKind::Heartbeat => {
+                            if started.elapsed().as_millis() as u64 >= CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS {
+                                release = true;
+                                break;
+                            }
+                        }
                         BootstrapFrameKind::Handshake => {
                             buffered_handshakes += 1;
-                            if buffered_handshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS {
+                            if buffered_handshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS
+                                || started.elapsed().as_millis() as u64 >= CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS
+                            {
                                 release = true;
                                 break;
                             }
@@ -510,7 +544,7 @@ pub fn prepare(
 
     let model = obj.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
     // ponytail: use ordinary Responses for 6.1 Sol until upstream Lite tool arguments are reliable.
-    let lite = matches!(model.split('[').next().unwrap_or(""), "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna")
+    let lite = matches!(model.split('[').next().unwrap_or(""), "gpt-6.3-astra" | "gpt-6.1-terra" | "gpt-6-sol" | "gpt-6-luna")
         && !obj.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(|t| t["type"] == "web_search"));
     let session_body = Value::Object(obj.clone());
     let session = crate::services::systemone_router::client_session_id(&Default::default(), &session_body)
@@ -603,8 +637,8 @@ mod tests {
             let headers = prepare(&mut body, None).unwrap();
             for (key, expected) in [
                 ("originator", "codex_cli_rs"),
-                ("version", "0.167.1"),
-                ("user-agent", "codex_cli_rs/0.167.1"),
+                ("version", "0.177.1"),
+                ("user-agent", "codex_cli_rs/0.177.1"),
             ] {
                 let values: Vec<_> = headers.iter()
                     .filter(|(name, _)| *name == key)
@@ -647,7 +681,7 @@ mod tests {
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert!(headers.iter().any(|(k,v)| *k == "session_id" && body["prompt_cache_key"] == *v));
         assert!(headers.iter().any(|(k,v)| *k == "x-openai-internal-codex-responses-lite" && v == "true"));
-        assert!(headers.iter().any(|(k,v)| *k == "user-agent" && v == "codex_cli_rs/0.167.1"));
+        assert!(headers.iter().any(|(k,v)| *k == "user-agent" && v == "codex_cli_rs/0.177.1"));
     }
 
     #[test]
@@ -692,6 +726,10 @@ mod tests {
         assert_eq!(
             classify_bootstrap_frame(": keepalive\n"),
             BootstrapFrameKind::Comment
+        );
+        assert_eq!(
+            classify_bootstrap_frame("event: keepalive\ndata: {\"type\":\"keepalive\"}"),
+            BootstrapFrameKind::Heartbeat
         );
         assert_eq!(
             classify_bootstrap_frame("event: response.created\ndata: {\"type\":\"response.created\"}"),

@@ -703,27 +703,20 @@ fn visible_composer_content_from_thinking(thinking: &str) -> &str {
 }
 
 fn parse_json_error(payload: &[u8]) -> Option<Value> {
-    if !payload.starts_with(b"{") {
-        return None;
-    }
-    let val: Value = serde_json::from_slice(payload).ok()?;
-    let err = val.get("error")?;
-    let msg = err
-        .pointer("/details/0/debug/details/title")
-        .or_else(|| err.pointer("/details/0/debug/details/detail"))
-        .or_else(|| err.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or("API Error");
-    let is_rate_limit = err.get("code").and_then(Value::as_str) == Some("resource_exhausted");
-    let code = err
-        .pointer("/details/0/debug/error")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
+    let err = crate::services::cursor_session::cursor_connect_trailer_error(payload)?;
+    let err_type = if err.auth {
+        "authentication_error"
+    } else if err.rate_limit {
+        "rate_limit_error"
+    } else {
+        "api_error"
+    };
     Some(json!({
         "error": {
-            "message": msg,
-            "type": if is_rate_limit { "rate_limit_error" } else { "api_error" },
-            "code": code
+            "message": err.message,
+            "type": err_type,
+            "code": err.code,
+            "status": if err.auth { 401 } else if err.rate_limit { 429 } else { 502 }
         }
     }))
 }
@@ -1010,6 +1003,9 @@ pub async fn execute(
         .as_deref()
         .or(request.api_key.as_deref())
         .context("Cursor access token is required")?;
+    if crate::services::cursor_session::is_encrypted_cursor_secret(access_token) {
+        bail!("Cursor session token is encrypted (cursor-safe-storage:v1:); import or decrypt the session first");
+    }
     let machine_id = request
         .provider_specific_data
         .as_ref()

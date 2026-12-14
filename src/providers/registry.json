@@ -965,6 +965,31 @@
     "auth_type": "oauth",
     "models": [
       {
+        "id": "gpt-6.3-astra",
+        "name": "GPT 6.3 Astra",
+        "responsesLite": true,
+        "thinkingLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "id": "gpt-6.3-astra[1m]",
+        "name": "GPT 6.3 Astra (1M)",
+        "upstreamModelId": "gpt-6.3-astra",
+        "responsesLite": true,
+        "thinkingLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
         "id": "gpt-6.1-sol",
         "name": "GPT 6.1 Sol",
         "responsesLite": true,
@@ -1491,6 +1516,34 @@
       {
         "id": "default",
         "name": "Auto (Server Picks)"
+      },
+      {
+        "id": "grok-4.7",
+        "name": "Grok 4.7"
+      },
+      {
+        "id": "grok-4.6",
+        "name": "Grok 4.6"
+      },
+      {
+        "id": "grok-4.5",
+        "name": "Grok 4.5"
+      },
+      {
+        "id": "grok-4",
+        "name": "Grok 4"
+      },
+      {
+        "id": "grok-3",
+        "name": "Grok 3"
+      },
+      {
+        "id": "grok-composer-2.5",
+        "name": "Grok Composer 2.5"
+      },
+      {
+        "id": "grok-composer-2",
+        "name": "Grok Composer 2"
       },
       {
         "id": "claude-4.5-opus-high-thinking",
