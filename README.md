@@ -6,13 +6,13 @@
 
 <p>
   <strong>Single-binary Rust AI routing gateway — Rust rewrite of 9Router.</strong><br>
-  Axum + SQLite + embedded dashboard with OpenAI, Anthropic, Gemini, and Responses compatibility — zero Node.js.
+  Axum + PostgreSQL + embedded dashboard with OpenAI, Anthropic, Gemini, and Responses compatibility — zero Node.js.
 </p>
 
 [![CI](https://github.com/aphelion31/polaris/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/aphelion31/polaris/actions/workflows/ci.yml)
 [![Last Commit](https://img.shields.io/github/last-commit/aphelion31/polaris/develop?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/commits/develop)
 [![Release](https://img.shields.io/github/v/release/aphelion31/polaris?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/releases)
-[![Rust](https://img.shields.io/badge/backend-Rust%20(Axum%20%2B%20rusqlite)-orange?style=flat-square&logo=rust)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/backend-Rust%20(Axum%20%2B%20sqlx)-orange?style=flat-square&logo=rust)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [Quick start](#quick-start) · [Configuration](#configuration) · [Documentation](#documentation--development) · [Star history](#star-history)
@@ -25,7 +25,7 @@
 
 > **Attribution:** Polaris is a single-binary Rust rewrite of [9Router](https://github.com/decolua/9router) /
 > [9router-pro](https://github.com/giienew/9router-pro), replacing the Next.js + Node.js runtime with one static
-> Rust binary (`axum` + `rusqlite`) while preserving 9Router's SQLite schema, bcrypt dashboard passwords,
+> Rust binary (`axum` + `sqlx` on PostgreSQL) while preserving 9Router's data model, bcrypt dashboard passwords,
 > provider registry, and `/v1` + `/api` shapes. 9Router is © decolua and contributors, MIT licensed. Polaris is
 > not affiliated with the upstream project.
 >
@@ -37,7 +37,7 @@
 
 ## Features
 
-- Single binary with SQLite and an embedded dashboard. No Node, npm, or Next.js at runtime.
+- Single binary with PostgreSQL storage and an embedded dashboard. No Node, npm, or Next.js at runtime.
 - OpenAI-compatible API (`/v1/chat/completions`), plus Anthropic Messages (`/v1/messages`), Responses (`/v1/responses`), and Gemini (`/v1beta/models/*`) routes.
 - Provider and account fallback, cooldowns, token saver (RTK / Headroom), and usage tracking.
 - **Polaris Crimson (`#DC4E62`)** default theme & compass rose mark (`docs/brand/polaris-mark.svg`) across both embedded and `UI_DIR` dashboards.
@@ -97,6 +97,7 @@ Build from source with Rust and Cargo, then launch with a fresh local data direc
 
 ```sh
 cargo build --release
+export DATABASE_URL=postgres://polaris:change-me@127.0.0.1:5432/polaris
 ./target/release/polaris serve --port 20127 --data-dir ./data
 ./target/release/polaris --version
 ```
@@ -106,7 +107,7 @@ In another terminal, check liveness with `curl -fsS http://127.0.0.1:20127/api/h
 CLI flags override the matching env vars. Defaults: port `20127`, host `127.0.0.1`.
 
 ```text
-polaris [serve] [--port N] [--data-dir P] [--host H]
+polaris [serve] [--port N] [--data-dir P] [--host H] [--database-url URL]
 polaris --version
 polaris --help
 ```
@@ -161,9 +162,10 @@ The image runs as a non-root user (uid 10001) and stores state in `/data`. Publi
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `DATABASE_URL` | required | PostgreSQL connection URL (`POLARIS_DATABASE_URL` takes precedence). Tests use `TEST_DATABASE_URL`. |
 | `PORT` | `20127` | Listen port. |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only in containers or behind a firewall. |
-| `DATA_DIR` | `~/.9router` | Directory holding `db/data.sqlite` and `jwt-secret` (drop-in 9Router compatibility). |
+| `DATA_DIR` | `~/.9router` | Directory for `jwt-secret`, catalog overrides and supervised process state. |
 | `DASHBOARD_PASSWORD` | none | Dashboard login password. If unset, the password stored in the DB `settings` row is used. |
 | `JWT_SECRET` | `<DATA_DIR>/jwt-secret` | HMAC secret for dashboard session tokens. Use a long random value. |
 | `GEMINI_CLI_OAUTH_CLIENT_ID` / `_SECRET` | none | Google OAuth client for the `gemini-cli` provider. |
@@ -176,10 +178,9 @@ Copy `.env.example` to `.env` and fill in real values. Do not commit `.env`.
 
 ## Data safety
 
-On startup, Polaris inspects an existing `data.sqlite` read-only. A database with an
-unknown or legacy schema version is refused with an error. The file is never modified, so a
-Node 9Router database can't be damaged by accident. To run on such data, back it up and
-point `DATA_DIR` at an empty directory, or migrate it with the upstream tool first.
+All state (providers, accounts, keys, combos, usage, settings) lives in PostgreSQL. Back the
+database up with `pg_dump` before upgrades. History pruning is opt-in and permanent (see
+`.env.example`), so enable it only after an independent backup.
 
 ## API
 
