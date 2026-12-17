@@ -153,7 +153,7 @@ impl Executor for HttpExecutor {
                                 body: ExecutorBody::Json(serde_json::json!({
                                     "error": {
                                         "type": "server_error",
-                                        "code": "model_at_capacity",
+                                        "code": if account_fallback { "model_at_capacity" } else { "service_unavailable" },
                                         "message": message
                                     }
                                 })),
