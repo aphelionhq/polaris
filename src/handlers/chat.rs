@@ -734,7 +734,7 @@ async fn handle_chat_nested(
                     if conn_id == "noauth" || !hooks.on_account_error_with_reset(&conn_id, &target.model, status, &message, claude_reset_ms).await {
                         return upstream_error_response(status, &message, &last_headers);
                     }
-                    if (status == 429 || status >= 500) && let Ok(mut b) = crate::services::provider_breaker::global().lock() { b.failure(&target.provider, &conn_id, Some(&target.model), now_ms()); }
+                    if status >= 500 && let Ok(mut b) = crate::services::provider_breaker::global().lock() { b.failure(&target.provider, &conn_id, Some(&target.model), now_ms()); }
                     match verdict {
                         Verdict::Fixed(d) => cooldowns.set(&conn_id, d),
                         Verdict::Quota { reset_ms } => {

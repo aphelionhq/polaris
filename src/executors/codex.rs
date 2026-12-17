@@ -266,7 +266,7 @@ pub fn normalize_codex_tools(body: &mut Map<String, Value>) {
 
 pub const CODEX_SSE_BOOTSTRAP_MAX_EVENTS: usize = 16;
 const CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS: u64 = 4 * 60 * 1000;
-const CODEX_SSE_PEEK_BYTES: usize = 64 * 1024;
+const CODEX_SSE_PEEK_BYTES: usize = 2 * 1024 * 1024;
 const CODEX_MODEL_CAPACITY_MESSAGE: &str = "Selected model is at capacity";
 
 const CODEX_SSE_HANDSHAKE_TYPES: &[&str] = &[
@@ -310,18 +310,25 @@ pub fn split_sse_frames(pending: &mut String, decoded: &str) -> Vec<String> {
     parts
 }
 
+const CODEX_OVERLOAD_PATTERNS: &[&str] = &[
+    "selected model is at capacity",
+    "model_at_capacity",
+    "server_is_overloaded",
+    "service_unavailable_error",
+    "servers are currently overloaded",
+    "currently overloaded",
+    "server is overloaded",
+    "temporarily overloaded",
+    "system is overloaded",
+];
+
 fn codex_overload_pattern(error_body: Option<&Value>) -> Option<String> {
     let eb = error_body?;
     if let Some(s) = eb.as_str() {
         let lower = s.to_ascii_lowercase();
-        for p in [
-            "selected model is at capacity",
-            "model_at_capacity",
-            "server_is_overloaded",
-            "service_unavailable_error",
-        ] {
+        for p in CODEX_OVERLOAD_PATTERNS {
             if lower.contains(p) {
-                return Some(p.to_owned());
+                return Some((*p).to_owned());
             }
         }
         return None;
@@ -336,14 +343,12 @@ fn codex_overload_pattern(error_body: Option<&Value>) -> Option<String> {
     }
     let msg = eb.get("message").and_then(Value::as_str).unwrap_or("");
     let combined = format!("{typ} {code} {msg}").to_ascii_lowercase();
-    for p in [
-        "selected model is at capacity",
-        "model_at_capacity",
-        "server_is_overloaded",
-        "service_unavailable_error",
-    ] {
+    if code == "server_error" && combined.contains("overloaded") {
+        return Some("server_is_overloaded".to_owned());
+    }
+    for p in CODEX_OVERLOAD_PATTERNS {
         if combined.contains(p) {
-            return Some(p.to_owned());
+            return Some((*p).to_owned());
         }
     }
     None
@@ -767,6 +772,34 @@ mod tests {
         assert!(matches!(
             peek_startup_overload(resp, false).await,
             CodexPeekResult::Overload { account_fallback: true, .. }
+        ));
+    }
+
+    #[test]
+    fn bootstrap_classifier_matches_server_error_currently_overloaded() {
+        let frame = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}";
+        assert!(matches!(
+            classify_bootstrap_frame(frame),
+            BootstrapFrameKind::Overload { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn peek_startup_overload_handles_large_handshake_over_64kb() {
+        let pad = "x".repeat(70 * 1024);
+        let sse = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"pad\":\"{pad}\"}}\n\nevent: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"pad\":\"{pad}\"}}\n\nevent: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}}\n\n"
+        );
+        let resp = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::from(sse))
+                .unwrap(),
+        );
+        assert!(matches!(
+            peek_startup_overload(resp, false).await,
+            CodexPeekResult::Overload { account_fallback: false, .. }
         ));
     }
 
