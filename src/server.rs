@@ -516,6 +516,19 @@ async fn api_auth(
             let provider_as_model = path == "/v1/search" || path == "/v1/web/fetch";
             let allowed = auto || (!requested.is_empty() && if provider_as_model { access.allows_provider(&s.db, &requested).await } else { access.allows(&s.db, target).await });
             if !allowed { return crate::handlers::chat::error_response(403, &format!("This API key is not allowed to use model \"{requested}\"")); }
+            if crate::services::client_detector::is_messages_endpoint(Some(&path)) {
+                let hdr_map: std::collections::HashMap<String, String> = parts
+                    .headers
+                    .iter()
+                    .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_owned(), s.to_owned())))
+                    .collect();
+                if let Some(compact) = crate::services::client_detector::get_claude_compact_model(Some(&path), &hdr_map, &value) {
+                    let compact_target = crate::handlers::chat::strip_model_context_marker(&compact);
+                    if compact_target != target && !access.allows(&s.db, compact_target).await {
+                        return crate::handlers::chat::error_response(403, &format!("This API key is not allowed to use model \"{compact_target}\""));
+                    }
+                }
+            }
             request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
         }
         request.extensions_mut().insert(access);
@@ -1557,6 +1570,29 @@ impl ChatHooks for Hooks {
             let caveman_level = Some(settings.get("cavemanLevel").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("full").to_owned());
             let ponytail_enabled = settings.get("ponytailEnabled").and_then(Value::as_bool).unwrap_or(false);
             let ponytail_level = Some(settings.get("ponytailLevel").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("full").to_owned());
+            let custom_prompt_enabled = settings.get("customPromptEnabled").and_then(Value::as_bool).unwrap_or(false);
+            let active_preset = custom_prompt_enabled.then(|| {
+                let cfg = settings.get("customPromptConfig")?;
+                let active = cfg.get("active")?.as_str()?;
+                cfg.get("presets")?.as_array()?.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(active))
+            }).flatten();
+            let custom_prompt = active_preset
+                .and_then(|p| p.get("system").and_then(Value::as_str))
+                .or_else(|| settings.get("customPrompt").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let custom_prompt_pairs = active_preset
+                .and_then(|p| p.get("pairs").and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let user = pair.get("user").and_then(Value::as_str)?.to_owned();
+                            let assistant = pair.get("assistant").and_then(Value::as_str)?.to_owned();
+                            Some(crate::services::rtk_custom_prompt::CustomPromptPair { user, assistant })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let by_model = crate::db::kv_get(&self.state.db, "briefMode", "byModel")
                 .await.ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1590,6 +1626,9 @@ impl ChatHooks for Hooks {
                 brief_level,
                 ponytail_enabled,
                 ponytail_level,
+                custom_prompt_enabled,
+                custom_prompt,
+                custom_prompt_pairs,
             })
         })
     }

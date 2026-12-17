@@ -346,10 +346,38 @@ async fn handle_chat_nested(
     mut body: Value, headers: &HeaderMap, endpoint_path: Option<&str>, executor: &dyn Executor,
     hooks: Arc<dyn ChatHooks>, member_context: Option<(String, Option<String>)>, nested: bool,
 ) -> Response {
+    let mut client_headers: std::collections::HashMap<String, String> = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
+    let compact_model = if !nested {
+        crate::services::client_detector::get_claude_compact_model(
+            endpoint_path,
+            &client_headers,
+            &body,
+        )
+    } else {
+        None
+    };
+    client_headers.retain(|k, _| {
+        !k.eq_ignore_ascii_case(crate::services::client_detector::CLAUDE_COMPACT_HEADER)
+    });
+
     let Some(raw_model) = body.get("model").and_then(|v| v.as_str()).map(str::to_string) else {
         return error_response(400, "Missing model");
     };
-    let model_str = strip_model_context_marker(&raw_model).to_string();
+    let mut model_str = strip_model_context_marker(&raw_model).to_string();
+    if let Some(cm) = compact_model {
+        let next = strip_model_context_marker(&cm).to_string();
+        if !next.is_empty() {
+            model_str = next;
+        }
+    }
     if model_str != raw_model
         && let Some(obj) = body.as_object_mut()
     {
@@ -474,9 +502,6 @@ async fn handle_chat_nested(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let client_headers = headers.iter().filter_map(|(name, value)| {
-        value.to_str().ok().map(|value| (name.as_str().to_owned(), value.to_owned()))
-    }).collect();
     let client_tool = crate::services::client_detector::detect_client_tool(&client_headers, &body)
         .map(str::to_owned);
     let started = Instant::now();
@@ -1415,5 +1440,64 @@ mod tests {
         assert_eq!(resp.status(), 200);
         assert_eq!(refreshed_flag.load(Ordering::SeqCst), 1);
         assert_eq!(executor.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn claude_compact_header_routes_compaction_and_always_strips() {
+        let executor = FakeExecutor::new(|req, _| {
+            assert!(!req.credentials.raw_headers.keys().any(|k| k.eq_ignore_ascii_case("x-9router-compact-model")));
+            Ok(ExecutorResponse {
+                status: 200,
+                headers: vec![],
+                body: ExecutorBody::Json(json!({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "stop_reason": "end_turn"
+                })),
+                url: None,
+                response_format: None,
+            })
+        });
+        let hooks: Arc<dyn ChatHooks> = Arc::new(SingleCredHooks { credentials: test_creds("compact-conn") });
+
+        let mut compact_headers = HeaderMap::new();
+        compact_headers.insert("user-agent", "claude-cli/2.1.0".parse().unwrap());
+        compact_headers.insert("x-claude-code-compaction", "auto".parse().unwrap());
+        compact_headers.insert("x-9router-compact-model", "anthropic/claude-haiku-4-5[1m]".parse().unwrap());
+        let resp = handle_chat(
+            json!({
+                "model": "anthropic/claude-opus-4-5",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "summarize" }]
+            }),
+            &compact_headers,
+            Some("/v1/messages"),
+            &executor,
+            Arc::clone(&hooks),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+
+        let mut normal_headers = HeaderMap::new();
+        normal_headers.insert("user-agent", "claude-cli/2.1.0".parse().unwrap());
+        normal_headers.insert("x-9router-compact-model", "anthropic/claude-haiku-4-5".parse().unwrap());
+        let resp = handle_chat(
+            json!({
+                "model": "anthropic/claude-opus-4-5",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }),
+            &normal_headers,
+            Some("/v1/messages"),
+            &executor,
+            hooks,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls[0].model, "claude-haiku-4-5");
+        assert_eq!(calls[1].model, "claude-opus-4-5");
     }
 }

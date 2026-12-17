@@ -63,6 +63,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/cli-tools/cowork-mcp-tools", post(cowork_mcp_tools))
         .route("/api/cli-tools/devin-settings", get(devin_get))
         .route(
+            "/api/cli-tools/claude-settings",
+            get(claude_settings_get)
+                .post(claude_settings_post)
+                .delete(|s| tool_delete(s, "claude")),
+        )
+        .route(
             "/api/cli-tools/opencode-settings",
             get(|s| tool_get(s, "opencode"))
                 .post(|s, b| tool_post(s, "opencode", b))
@@ -71,7 +77,6 @@ pub fn router() -> Router<AppState> {
         );
 
     for &(route_suffix, tool_id) in &[
-        ("claude-settings", "claude"),
         ("cline-settings", "cline"),
         ("codewhale-settings", "codewhale"),
         ("codex-settings", "codex"),
@@ -124,6 +129,68 @@ async fn devin_get(State(s): State<AppState>) -> Response {
 
 async fn tool_get(State(s): State<AppState>, tool_id: &'static str) -> Response {
     Json(read_tool_status(&s.db, tool_id).await).into_response()
+}
+
+async fn claude_settings_get(State(s): State<AppState>) -> Response {
+    let mut status = read_tool_status(&s.db, "claude").await;
+    let compact_model =
+        crate::services::client_detector::read_compact_headers(status["settings"].get("env")).0;
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("compactModel".into(), Value::String(compact_model));
+    }
+    Json(status).into_response()
+}
+
+async fn claude_settings_post(State(s): State<AppState>, Json(mut body): Json<Value>) -> Response {
+    let compact_model = match body.get("compactModel") {
+        None => None,
+        Some(v) => {
+            let Some(cm) = v.as_str() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid compact model" })),
+                )
+                    .into_response();
+            };
+            if !cm.is_empty()
+                && !crate::services::client_detector::is_valid_claude_compact_model(cm)
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid compact model" })),
+                )
+                    .into_response();
+            }
+            Some(cm.trim().to_owned())
+        }
+    };
+    let Some(cm) = compact_model else {
+        let _ = crate::db::kv_set(&s.db, "cli_tool", "claude", &body.to_string()).await;
+        return Json(json!({ "success": true, "settings": body })).into_response();
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("compactModel");
+    }
+    let mut existing = crate::db::kv_get(&s.db, "cli_tool", "claude")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    if !existing.is_object() {
+        existing = json!({});
+    }
+    if let (Some(dst), Some(src)) = (existing.as_object_mut(), body.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    crate::services::client_detector::apply_compact_model_settings(&mut existing, &cm);
+    let _ = crate::db::kv_set(&s.db, "cli_tool", "claude", &existing.to_string()).await;
+    let stored_cm =
+        crate::services::client_detector::read_compact_headers(existing.get("env")).0;
+    Json(json!({ "success": true, "settings": existing, "compactModel": stored_cm }))
+        .into_response()
 }
 
 async fn tool_post(
@@ -987,6 +1054,47 @@ mod tests {
             serde_json::from_slice(&to_bytes(r.into_body(), 16384).await.unwrap()).unwrap();
         assert_eq!(body["claude"]["has9Router"], true);
         assert_eq!(body["codex"]["has9Router"], false);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/api/cli-tools/claude-settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "compactModel": "bad\nmodel" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/api/cli-tools/claude-settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "compactModel": "cc/claude-haiku-4-5" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(body["compactModel"], "cc/claude-haiku-4-5");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/api/cli-tools/claude-settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(body["compactModel"], "cc/claude-haiku-4-5");
     }
 
     #[tokio::test]

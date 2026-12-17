@@ -8,10 +8,33 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Upstream PENDING_TIMEOUT_MS: a stuck request stops showing after this long.
-const PENDING_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Upstream PENDING_IDLE_TIMEOUT_MS: a stuck request stops showing after this long.
+const PENDING_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Upstream errorProvider window.
 const ERROR_WINDOW: Duration = Duration::from_secs(10);
+
+fn activity_tx() -> &'static tokio::sync::broadcast::Sender<()> {
+    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<()>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::broadcast::channel(32).0)
+}
+
+pub fn subscribe_activity() -> tokio::sync::broadcast::Receiver<()> {
+    activity_tx().subscribe()
+}
+
+pub fn active_providers() -> Vec<String> {
+    let s = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut providers: Vec<String> = s
+        .live
+        .values()
+        .filter(|e| e.started.elapsed() < PENDING_TIMEOUT && !e.provider.is_empty())
+        .map(|e| e.provider.clone())
+        .collect();
+    providers.sort();
+    providers.dedup();
+    providers
+}
 
 struct Entry {
     connection_id: String,
@@ -47,21 +70,54 @@ impl PendingGuard {
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        if let Ok(mut s) = state().lock() {
+        let notify_activity = if let Ok(mut s) = state().lock() {
             s.live.remove(&self.id);
             if self.error && !self.provider.is_empty() {
                 s.last_error = Some((self.provider.to_lowercase(), Instant::now()));
             }
+            !self.provider.is_empty()
+                && !s
+                    .live
+                    .values()
+                    .any(|e| e.started.elapsed() < PENDING_TIMEOUT && e.provider == self.provider)
+        } else {
+            false
+        };
+        if notify_activity {
+            let _ = activity_tx().send(());
         }
     }
 }
 
 pub fn start(connection_id: &str, model: &str, provider: &str) -> PendingGuard {
-    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
-    s.next += 1;
-    let id = s.next;
-    s.live.insert(id, Entry { connection_id: connection_id.into(), model: model.into(), provider: provider.into(), started: Instant::now() });
-    PendingGuard { id, provider: provider.into(), error: false }
+    let (id, notify_activity) = {
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        let first_for_provider = !provider.is_empty()
+            && !s
+                .live
+                .values()
+                .any(|e| e.started.elapsed() < PENDING_TIMEOUT && e.provider == provider);
+        s.next += 1;
+        let id = s.next;
+        s.live.insert(
+            id,
+            Entry {
+                connection_id: connection_id.into(),
+                model: model.into(),
+                provider: provider.into(),
+                started: Instant::now(),
+            },
+        );
+        (id, first_for_provider)
+    };
+    if notify_activity {
+        let _ = activity_tx().send(());
+    }
+    PendingGuard {
+        id,
+        provider: provider.into(),
+        error: false,
+    }
 }
 
 /// `(activeRequests, pending, errorProvider)` in upstream's shapes. `names` maps connectionId -> account.
@@ -113,5 +169,23 @@ mod tests {
         let (active, _, err) = snapshot(&names);
         assert!(!active.as_array().unwrap().iter().any(|a| a["account"] == "a@b.c"));
         assert_eq!(err, "zz-test-prov");
+    }
+
+    #[test]
+    fn active_providers_and_activity_events_track_transitions() {
+        let mut rx = subscribe_activity();
+        while rx.try_recv().is_ok() {}
+        let g1 = start("conn-a", "m1", "zz-act-prov");
+        assert!(rx.try_recv().is_ok());
+        assert!(active_providers().contains(&"zz-act-prov".to_string()));
+        while rx.try_recv().is_ok() {}
+        let g2 = start("conn-b", "m1", "zz-act-prov");
+        assert!(active_providers().contains(&"zz-act-prov".to_string()));
+        drop(g1);
+        assert!(active_providers().contains(&"zz-act-prov".to_string()));
+        while rx.try_recv().is_ok() {}
+        drop(g2);
+        assert!(rx.try_recv().is_ok());
+        assert!(!active_providers().contains(&"zz-act-prov".to_string()));
     }
 }

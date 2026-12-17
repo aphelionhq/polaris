@@ -1217,19 +1217,36 @@ fn classify_test_stage(status: Option<u16>, error: Option<&str>) -> &'static str
     }
 }
 
+async fn pick_test_api_key(db: &sqlx::PgPool, model: &str) -> Option<String> {
+    let access_model = crate::handlers::chat::strip_model_context_marker(model);
+    let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT key, COALESCE(accessRestricted, 0)::bigint, accessAllow
+         FROM apiKeys
+         WHERE isActive = 1 AND key IS NOT NULL AND key <> ''
+         ORDER BY COALESCE(accessRestricted, 0), createdAt",
+    )
+    .fetch_all(db)
+    .await
+    .ok()?;
+    if let Some((key, 0, _)) = rows.first() {
+        return Some(key.clone());
+    }
+    for (key, _, allow) in &rows {
+        let access = crate::services::key_access::KeyAccess::load(db, allow.clone()).await;
+        if access.allows(db, access_model).await {
+            return Some(key.clone());
+        }
+    }
+    rows.first().map(|(k, _, _)| k.clone())
+}
+
 async fn models_test(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
     // Upstream api/models/test/ping.js: ping through the router itself (/v1/chat/completions with an
     // internal API key), so combos, connection rotation, locks and per-provider auth all apply.
     let Some(model) = body["model"].as_str().filter(|s| !s.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "Model required");
     };
-    let key: Option<String> = sqlx::query_scalar(
-        "SELECT key FROM apiKeys WHERE isActive = 1 ORDER BY COALESCE(accessRestricted, 0), createdAt LIMIT 1",
-    )
-    .fetch_optional(&s.db)
-    .await
-    .ok()
-    .flatten();
+    let key = pick_test_api_key(&s.db, model).await;
     let port = crate::config::port();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -1655,5 +1672,41 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(res.into_body(), 10000).await.unwrap()).unwrap();
         assert_eq!(body["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn pick_test_api_key_prefers_unrestricted_then_allowed_restricted() {
+        let db = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT INTO apiKeys(id,name,key,machineId,createdAt,isActive,accessRestricted,accessAllow)
+             VALUES('k1','r1','sk-denied','m1','2026-01-01',1,1,$1),
+                   ('k2','r2','sk-allowed','m1','2026-01-02',1,1,$2)",
+        )
+        .bind(r#"["openai/gpt-4o"]"#)
+        .bind(r#"["anthropic/claude-opus-4-6"]"#)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            pick_test_api_key(&db, "anthropic/claude-opus-4-6[1m]").await.as_deref(),
+            Some("sk-allowed")
+        );
+        assert_eq!(
+            pick_test_api_key(&db, "gemini/gemini-2.5-pro").await.as_deref(),
+            Some("sk-denied")
+        );
+
+        sqlx::query(
+            "INSERT INTO apiKeys(id,name,key,machineId,createdAt,isActive,accessRestricted,accessAllow)
+             VALUES('k3','open','sk-open','m1','2026-01-03',1,0,NULL)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            pick_test_api_key(&db, "gemini/gemini-2.5-pro").await.as_deref(),
+            Some("sk-open")
+        );
     }
 }

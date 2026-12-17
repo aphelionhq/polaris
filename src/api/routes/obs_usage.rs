@@ -955,30 +955,53 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
             self.0.poll_recv(cx)
         }
     }
-    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let mut activity_rx = crate::services::pending::subscribe_activity();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
+        let initial_activity = json!(crate::services::pending::active_providers()).to_string();
+        if tx
+            .send(Ok(Event::default().event("activity").data(initial_activity)))
+            .await
+            .is_err()
+        {
+            return;
+        }
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut first = true;
         loop {
-            interval.tick().await;
-            let data = if first {
-                first = false;
-                build_usage_stats(&state.db, "all", None, None).await
-            } else {
-                let names: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-                    "SELECT id, COALESCE(NULLIF(email,''), name, id) FROM providerConnections",
-                )
-                .fetch_all(&state.db)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-                let (active, pending, err) = crate::services::pending::snapshot(&names);
-                json!({"activeRequests": active, "recentRequests": recent_requests(&state.db).await, "errorProvider": err, "pending": pending})
-            };
-            if tx.send(Ok(Event::default().data(data.to_string()))).await.is_err() {
-                break;
+            tokio::select! {
+                _ = interval.tick() => {
+                    let data = if first {
+                        first = false;
+                        build_usage_stats(&state.db, "all", None, None).await
+                    } else {
+                        let names: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+                            "SELECT id, COALESCE(NULLIF(email,''), name, id) FROM providerConnections",
+                        )
+                        .fetch_all(&state.db)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                        let (active, pending, err) = crate::services::pending::snapshot(&names);
+                        json!({"activeRequests": active, "recentRequests": recent_requests(&state.db).await, "errorProvider": err, "pending": pending})
+                    };
+                    if tx.send(Ok(Event::default().data(data.to_string()))).await.is_err() {
+                        break;
+                    }
+                }
+                res = activity_rx.recv() => {
+                    match res {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let providers = json!(crate::services::pending::active_providers()).to_string();
+                            if tx.send(Ok(Event::default().event("activity").data(providers))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
         }
     });

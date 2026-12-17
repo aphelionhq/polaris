@@ -18,6 +18,105 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 const WEBHOOK_EVENT_TYPES: &[&str] = &["usage", "quota", "error"];
+const MAX_PROMPT_CONFIG_BYTES: usize = 1024 * 1024;
+
+fn validate_and_normalize_prompt_config(val: &Value) -> Result<Value, &'static str> {
+    let Some(obj) = val.as_object() else {
+        return Err("Invalid prompt presets");
+    };
+    let Some(presets) = obj.get("presets").and_then(Value::as_array) else {
+        return Err("Invalid prompt presets");
+    };
+    let Some(active) = obj.get("active").and_then(Value::as_str) else {
+        return Err("Invalid prompt presets");
+    };
+    if val.to_string().len() > MAX_PROMPT_CONFIG_BYTES {
+        return Err("Prompt presets exceed 1 MB");
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut norm_presets = Vec::with_capacity(presets.len());
+    for preset in presets {
+        let Some(p) = preset.as_object() else {
+            return Err("Invalid prompt preset");
+        };
+        let Some(name) = p.get("name").and_then(Value::as_str) else {
+            return Err("Enter a preset name");
+        };
+        if name.trim().is_empty() || name != name.trim() {
+            return Err("Enter a preset name");
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err("Preset names must be unique");
+        }
+        let Some(system) = p.get("system").and_then(Value::as_str) else {
+            return Err("Invalid prompt preset");
+        };
+        let Some(pairs) = p.get("pairs").and_then(Value::as_array) else {
+            return Err("Invalid prompt preset");
+        };
+        let mut norm_pairs = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let user = pair.get("user").and_then(Value::as_str).unwrap_or("");
+            let assistant = pair.get("assistant").and_then(Value::as_str).unwrap_or("");
+            if user.trim().is_empty() || assistant.trim().is_empty() {
+                return Err("Complete both messages in each pair");
+            }
+            norm_pairs.push(json!({ "user": user, "assistant": assistant }));
+        }
+        norm_presets.push(json!({ "name": name, "system": system, "pairs": norm_pairs }));
+    }
+    if presets.is_empty() {
+        if !active.is_empty() {
+            return Err("Invalid active preset");
+        }
+    } else if !presets
+        .iter()
+        .any(|p| p.get("name").and_then(Value::as_str) == Some(active))
+    {
+        return Err("Invalid active preset");
+    }
+    Ok(json!({ "active": active, "presets": norm_presets }))
+}
+
+fn sync_custom_prompt_fields(map: &mut Map<String, Value>) {
+    let has_presets = map
+        .get("customPromptConfig")
+        .and_then(|c| c.get("presets"))
+        .and_then(Value::as_array)
+        .is_some();
+    if has_presets {
+        let active = map
+            .get("customPromptConfig")
+            .and_then(|c| c.get("active"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sys = map
+            .get("customPromptConfig")
+            .and_then(|c| c.get("presets"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("name").and_then(Value::as_str) == Some(active))
+            })
+            .and_then(|p| p.get("system"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        map.insert("customPrompt".into(), Value::String(sys));
+    } else {
+        let sys = map
+            .get("customPrompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        map.insert(
+            "customPromptConfig".into(),
+            crate::db::legacy_prompt_config(&sys),
+        );
+        map.entry("customPrompt".to_string())
+            .or_insert_with(|| Value::String(sys));
+    }
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -82,6 +181,7 @@ async fn safe_settings_map_conn(conn: &mut PgConnection) -> Value {
     map.entry("requireLogin".to_string())
         .or_insert(Value::Bool(true));
     map.insert("hasPassword".into(), Value::Bool(has_pw));
+    sync_custom_prompt_fields(&mut map);
     Value::Object(map)
 }
 
@@ -100,6 +200,20 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
     let Some(patch) = body.as_object() else {
         return err(StatusCode::BAD_REQUEST, "Invalid settings object");
     };
+    let normalized_prompt_config = match patch.get("customPromptConfig") {
+        Some(cfg) => match validate_and_normalize_prompt_config(cfg) {
+            Ok(v) => Some(v),
+            Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
+    if patch
+        .get("customPromptEnabled")
+        .is_some_and(|v| !v.is_boolean())
+        || patch.get("customPrompt").is_some_and(|v| !v.is_string())
+    {
+        return err(StatusCode::BAD_REQUEST, "Invalid custom prompt settings");
+    }
     let mut map = crate::db::settings_get_raw(&s.db)
         .await
         .ok()
@@ -161,7 +275,49 @@ async fn patch_settings(State(s): State<AppState>, Json(body): Json<Value>) -> R
             map.insert(k.clone(), Value::Object(config));
             continue;
         }
+        if k == "customPromptConfig" {
+            if let Some(cfg) = &normalized_prompt_config {
+                map.insert(k.clone(), cfg.clone());
+            }
+            continue;
+        }
+        if k == "customPrompt" && !patch.contains_key("customPromptConfig") {
+            if let Some(sys) = v.as_str() {
+                let updated = if let Some(cfg) =
+                    map.get_mut("customPromptConfig").and_then(Value::as_object_mut)
+                {
+                    let active = cfg
+                        .get("active")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some(presets) = cfg.get_mut("presets").and_then(Value::as_array_mut)
+                        && let Some(p) = presets.iter_mut().find(|p| {
+                            p.get("name").and_then(Value::as_str) == Some(active.as_str())
+                        })
+                        && let Some(p_obj) = p.as_object_mut()
+                    {
+                        p_obj.insert("system".into(), Value::String(sys.to_owned()));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !updated {
+                    map.insert(
+                        "customPromptConfig".into(),
+                        crate::db::legacy_prompt_config(sys),
+                    );
+                }
+            }
+            continue;
+        }
         map.insert(k.clone(), v.clone());
+    }
+    if map.get("customPromptConfig").is_some_and(|v| !v.is_null()) {
+        map.remove("customPrompt");
     }
     if crate::db::settings_put(&s.db, &Value::Object(map)).await.is_err() {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update settings");
@@ -1267,5 +1423,71 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(wh["events"]["usage"], true);
         assert_eq!(wh["events"]["error"], true);
+    }
+
+    #[tokio::test]
+    async fn patch_settings_validates_and_syncs_custom_prompt_presets() {
+        let (app, _) = settings_app().await;
+
+        let (st, bad) = call(
+            app.clone(),
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"customPromptConfig":{"active":"Missing","presets":[{"name":"A","system":"s","pairs":[]}]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad["error"], "Invalid active preset");
+
+        let (st, bad_pair) = call(
+            app.clone(),
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"customPromptConfig":{"active":"A","presets":[{"name":"A","system":"s","pairs":[{"user":"q","assistant":" "}]}]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_pair["error"], "Complete both messages in each pair");
+
+        let (st, ok) = call(
+            app.clone(),
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"customPromptEnabled":true,"customPromptConfig":{"active":"Work","presets":[{"name":"Work","system":"be sharp","pairs":[{"user":"u1","assistant":"a1"}]}]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ok["customPrompt"], "be sharp");
+        assert_eq!(ok["customPromptConfig"]["presets"][0]["pairs"][0]["user"], "u1");
+
+        // Legacy customPrompt PATCH updates system text while preserving pairs
+        let (st, legacy) = call(
+            app,
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"customPrompt":"be brief"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(legacy["customPrompt"], "be brief");
+        assert_eq!(legacy["customPromptConfig"]["presets"][0]["pairs"][0]["user"], "u1");
     }
 }

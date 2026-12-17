@@ -1902,7 +1902,7 @@ mod tests {
         assert_eq!(result["authorization"], "Bearer user_secret");
         assert_eq!(result["body"]["stream"], true);
         assert_eq!(result["headers"]["user-agent"], "cli");
-        assert_eq!(result["headers"]["x-command-code-version"], "1.88.0");
+        assert_eq!(result["headers"]["x-command-code-version"], "1.96.1");
         assert_eq!(result["headers"]["x-session-id"], "thread-abc");
         assert_eq!(result["headers"]["x-cli-environment"], "production");
         assert_eq!(result["headers"]["x-cli-surface"], "cli");

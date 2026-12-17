@@ -672,12 +672,24 @@ fn default_settings() -> serde_json::Value {
         "rtkEnabled": true, "headroomEnabled": false, "headroomUrl": headroom,
         "headroomCompressUserMessages": false, "headroomTimeoutMs": 3000,
         "cavemanEnabled": false, "cavemanLevel": "full", "ponytailEnabled": false, "ponytailLevel": "full",
+        "customPromptEnabled": false, "customPrompt": "", "customPromptConfig": {"active": "", "presets": []},
         "pxpipeEnabled": false, "pxpipeAutoInstall": true, "pxpipeMinChars": 25000, "pxpipeTimeoutMs": 15000,
         "providerOverrides": {},
         "responseCache": {"enabled": false, "ttlSeconds": 3600, "maxEntries": 1000,
             "semantic": {"enabled": false, "threshold": 0.8, "ttlSeconds": 3600}},
         "dbMaintenance": {"enabled": true, "retentionDays": 90, "lastRunAt": null, "lastResult": null}
     })
+}
+
+pub(crate) fn legacy_prompt_config(system: &str) -> serde_json::Value {
+    if system.is_empty() {
+        serde_json::json!({ "active": "", "presets": [] })
+    } else {
+        serde_json::json!({
+            "active": "Default",
+            "presets": [{ "name": "Default", "system": system, "pairs": [] }]
+        })
+    }
 }
 
 /// Upstream mergeWithDefaults: stored keys win; missing keys take the default
@@ -697,6 +709,38 @@ fn merge_with_defaults(stored: serde_json::Value) -> serde_json::Value {
     }
     for (k, v) in raw {
         m.insert(k.clone(), v.clone());
+    }
+    let raw_has_presets = raw
+        .get("customPromptConfig")
+        .and_then(|c| c.get("presets"))
+        .and_then(|p| p.as_array())
+        .is_some();
+    if raw_has_presets {
+        let active = m
+            .get("customPromptConfig")
+            .and_then(|c| c.get("active"))
+            .and_then(|a| a.as_str())
+            .unwrap_or("");
+        let sys = m
+            .get("customPromptConfig")
+            .and_then(|c| c.get("presets"))
+            .and_then(|p| p.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(active))
+            })
+            .and_then(|p| p.get("system"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_owned();
+        m.insert("customPrompt".into(), serde_json::json!(sys));
+    } else {
+        let sys = m
+            .get("customPrompt")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_owned();
+        m.insert("customPromptConfig".into(), legacy_prompt_config(&sys));
     }
     merged
 }
