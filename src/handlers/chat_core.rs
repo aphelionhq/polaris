@@ -72,6 +72,9 @@ pub struct TokenSaverConfig {
     pub brief_level: Option<String>,
     pub ponytail_enabled: bool,
     pub ponytail_level: Option<String>,
+    pub custom_prompt_enabled: bool,
+    pub custom_prompt: String,
+    pub custom_prompt_pairs: Vec<crate::services::rtk_custom_prompt::CustomPromptPair>,
 }
 
 #[derive(Debug, Clone)]
@@ -1231,6 +1234,55 @@ pub async fn handle_chat_core(
         && let Some(level) = ts_cfg.ponytail_level.as_deref()
     {
         crate::services::rtk_caveman::inject_ponytail(&mut translated_body, &target_format, level);
+    }
+    if ts_cfg.token_saver_enabled && ts_cfg.custom_prompt_enabled {
+        let has_continuity = options
+            .body
+            .get("previous_response_id")
+            .is_some_and(|v| !v.is_null() && v != false && v.as_str().is_none_or(|s| !s.is_empty()))
+            || options
+                .body
+                .get("conversation")
+                .is_some_and(|v| !v.is_null() && v != false && v.as_str().is_none_or(|s| !s.is_empty()));
+        let pairs: &[crate::services::rtk_custom_prompt::CustomPromptPair] = if has_continuity {
+            &[]
+        } else {
+            &ts_cfg.custom_prompt_pairs
+        };
+        let (prev_input, pre_seed) = if options.provider == "codex"
+            && !pairs.is_empty()
+            && translated_body.get("prompt_cache_key").is_none()
+        {
+            let seed = crate::services::systemone_router::client_session_id(&Default::default(), &options.body)
+                .or_else(|| {
+                    crate::services::systemone_router::client_session_id(
+                        &Default::default(),
+                        &translated_body,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    crate::services::systemone_router::session_id(&Default::default(), &translated_body)
+                });
+            (translated_body.get("input").cloned(), seed)
+        } else {
+            (None, String::new())
+        };
+        let applied = crate::services::rtk_custom_prompt::inject_custom_prompt(
+            &mut translated_body,
+            &target_format,
+            &ts_cfg.custom_prompt,
+            pairs,
+        );
+        if applied
+            && options.provider == "codex"
+            && !pairs.is_empty()
+            && translated_body.get("input") != prev_input.as_ref()
+            && translated_body.get("prompt_cache_key").is_none()
+            && !pre_seed.is_empty()
+            && pre_seed != options.credentials.connection_id
+        {
+            translated_body["prompt_cache_key"] = json!(pre_seed);
+        }
     }
     for position in ["append", "prepend"] {
         let prompt = options.prompt_injections.iter()

@@ -51,6 +51,7 @@ pub mod rtk_autodetect;
 pub mod rtk_caveman;
 pub mod rtk_caveman_prompts;
 pub mod rtk_constants;
+pub mod rtk_custom_prompt;
 pub mod rtk_filters;
 pub mod rtk_index;
 pub mod headroom;

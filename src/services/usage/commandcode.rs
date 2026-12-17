@@ -23,7 +23,7 @@ async fn get(
         .header("accept", "application/json")
         .header("content-type", "application/json")
         .header("user-agent", "cli")
-        .header("x-command-code-version", "1.88.0")
+        .header("x-command-code-version", "1.96.1")
         .header("x-cli-environment", "production")
         .header("x-cli-surface", "cli")
         .header("x-taste-learning", "false")

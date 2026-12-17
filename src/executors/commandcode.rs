@@ -41,7 +41,7 @@ pub(super) fn prepare(body: &mut Value) -> anyhow::Result<Vec<(&'static str, Str
 
     Ok(vec![
         ("user-agent", "cli".into()),
-        ("x-command-code-version", "1.88.0".into()),
+        ("x-command-code-version", "1.96.1".into()),
         ("x-cli-environment", "production".into()),
         ("x-cli-surface", "cli".into()),
         ("x-taste-learning", "false".into()),
