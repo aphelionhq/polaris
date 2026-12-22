@@ -73,3 +73,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #77 | `PLS-074/chore-bump-1-3-0` | chore(release): bump version to 1.3.0 | 2026-12-17 |
 | #79 | `PLS-079/feat-9router-v0-6-5-parity` | feat(parity): port 9router v0.6.4 and v0.6.5 backend updates | 2026-12-22 |
 | #80 | `PLS-080/chore-bump-1-4-0` | chore(release): bump version to 1.4.0 | 2026-12-22 |
+| #81 | `PLS-081/docs-agent-guide` | docs: add agent guide with claude and gemini pointers | 2026-12-22 |
