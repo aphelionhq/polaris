@@ -32,7 +32,7 @@ pub fn is_real_signature(sig: &str) -> bool {
     !t.is_empty()
         && t != SKIP_THOUGHT_SIGNATURE
         && !t.starts_with(PACKED_SIGNATURE_PREFIX)
-        && !crate::services::thought_signature_store::is_placeholder_signature(t)
+        && !crate::services::replay::is_placeholder_signature(t)
 }
 
 pub fn pack_signature(thoughts: &[String], own: Option<&str>) -> String {

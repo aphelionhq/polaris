@@ -2,6 +2,7 @@
 use anyhow::{Context, bail};
 use serde_json::Value;
 mod antigravity;
+pub use antigravity::is_image_model as is_antigravity_image_model;
 pub(crate) mod azure;
 pub(crate) mod deepseek_web_done_terminator;
 pub(crate) mod bedrock;
@@ -2243,7 +2244,8 @@ mod tests {
         assert!(!sys.contains("x-anthropic-billing-header"));
         let parts = body["request"]["contents"][0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
-        assert!(parts[0]["thoughtSignature"].is_string());
+        // services::replay adds signatures before the executor runs, so none is made up here.
+        assert!(parts[0].get("thoughtSignature").is_none());
         assert_eq!(
             body["request"]["tools"][0]["functionDeclarations"][0]["name"],
             "my_tool_"

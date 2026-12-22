@@ -724,9 +724,7 @@ pub fn should_use_mid_conversation_system(body: &Value, model: &str) -> bool {
 
 pub fn prepare_claude_passthrough_thinking(
     body: &mut Value,
-    model: &str,
     provider: Option<&str>,
-    connection_id: Option<&str>,
 ) {
     let prov = provider.unwrap_or("claude");
     let keep_signed_empty = matches!(prov, "claude" | "anthropic");
@@ -738,15 +736,13 @@ pub fn prepare_claude_passthrough_thinking(
             let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
                 continue;
             };
-            blocks.retain(|block| {
+            blocks.retain_mut(|block| {
+                // The replay store marks signatures this gateway issued. Those may use a format we do not know.
+                let issued = block.as_object_mut().is_some_and(|b| b.remove(crate::services::replay::ISSUED).is_some());
                 match block["type"].as_str() {
                     Some("thinking") => {
                         let sig = block["signature"].as_str().unwrap_or("");
-                        let ok = crate::services::claude_thinking_store::is_keepable_claude_signature(
-                            sig,
-                            Some(prov),
-                            Some(model),
-                        );
+                        let ok = issued || crate::services::claude_signature::is_valid_claude_signature(sig);
                         if !ok {
                             return false;
                         }
@@ -761,88 +757,12 @@ pub fn prepare_claude_passthrough_thinking(
             });
         }
     }
-    if prov == "claude" {
-        restore_claude_thinking_in_body(body, model, prov, connection_id);
-    }
-}
-
-pub fn restore_claude_thinking_in_body(
-    body: &mut Value,
-    model: &str,
-    provider: &str,
-    connection_id: Option<&str>,
-) {
-    let Some(cid) = connection_id.filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let thinking_type = body.pointer("/thinking/type").and_then(Value::as_str);
-    if !matches!(thinking_type, Some("enabled" | "adaptive")) {
-        return;
-    }
-    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for msg in messages.iter_mut() {
-        if msg["role"] != "assistant" {
-            continue;
-        }
-        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let has_kept_thinking = blocks
-            .iter()
-            .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
-        if has_kept_thinking {
-            continue;
-        }
-        let tool_use_ids: Vec<String> = blocks
-            .iter()
-            .filter_map(|b| {
-                (b["type"].as_str() == Some("tool_use"))
-                    .then(|| b["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
-        if tool_use_ids.is_empty() {
-            continue;
-        }
-        let Some(segments) = crate::services::claude_thinking_store::restore_claude_thinking(
-            provider,
-            model,
-            cid,
-            &tool_use_ids,
-        ) else {
-            continue;
-        };
-        let mut cursor = 0usize;
-        for seg in segments {
-            let Some(rel) = blocks[cursor..]
-                .iter()
-                .position(|b| b["type"].as_str() == Some("tool_use") && b["id"].as_str() == Some(seg.tool_use_id.as_str()))
-            else {
-                continue;
-            };
-            let owner = cursor + rel;
-            let count = seg.blocks.len();
-            blocks.splice(owner..owner, seg.blocks);
-            cursor = owner + count + 1;
-        }
-    }
 }
 
 /// Normalize passthrough Claude request bodies: filter thinking blocks and fold mid-conversation
 /// `role: "system"` turns into neighbouring user turns unless `provider == "claude"` supports them.
 pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &str) {
-    normalize_claude_passthrough_with_connection(body, model, provider, None);
-}
-
-pub fn normalize_claude_passthrough_with_connection(
-    body: &mut Value,
-    model: &str,
-    provider: &str,
-    connection_id: Option<&str>,
-) {
-    prepare_claude_passthrough_thinking(body, model, Some(provider), connection_id);
+    prepare_claude_passthrough_thinking(body, Some(provider));
     let Some(obj) = body.as_object_mut() else {
         return;
     };

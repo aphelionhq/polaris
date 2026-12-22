@@ -5,6 +5,13 @@
       "value": "TEXT NOT NULL"
     }
   },
+  "thinkingCache": {
+    "columns": {
+      "key": "TEXT PRIMARY KEY",
+      "expiresAt": "INTEGER NOT NULL",
+      "payload": "TEXT NOT NULL"
+    }
+  },
   "settings": {
     "columns": {
       "id": "INTEGER PRIMARY KEY CHECK (id = 1)",
