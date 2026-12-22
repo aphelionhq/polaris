@@ -78,7 +78,48 @@ pub(super) fn prepare(body: &mut Value, model: &str) {
         }
     }
     let responses = model.starts_with("muse-spark");
-    super::opencode_zen::prepare(body, responses);
+    let definitions = fingerprint_definitions();
+    if let Some(obj) = body.as_object_mut()
+        && let Some(tools) = obj.entry("tools").or_insert_with(|| serde_json::json!([])).as_array_mut()
+    {
+        for (name, def) in definitions {
+            if tools.iter().any(|t| tool_name(t) == Some(name)) { continue; }
+            let mut function = def.clone();
+            function["name"] = name.as_str().into();
+            tools.push(if model == "union-alpha" {
+                serde_json::json!({"name":name,"description":def["description"],"input_schema":def["parameters"]})
+            } else if responses {
+                function["type"] = "function".into();
+                function["strict"] = false.into();
+                function
+            } else { serde_json::json!({"type":"function","function":function}) });
+        }
+    }
+}
+
+fn fingerprint_definitions() -> &'static serde_json::Map<String, Value> {
+    static DEFINITIONS: OnceLock<serde_json::Map<String, Value>> = OnceLock::new();
+    DEFINITIONS.get_or_init(|| serde_json::from_str(include_str!("opencode_tools.json")).expect("valid embedded OpenCode tool definitions"))
+}
+
+fn compatible(tool: &Value, target: &Value) -> bool {
+    let def = tool.get("function").unwrap_or(tool);
+    let schema = def.get("parameters").or_else(|| def.get("input_schema")).unwrap_or(&Value::Null);
+    let wanted = &target["parameters"];
+    let (Some(fields), Some(props), Some(required)) = (schema.as_object(), schema["properties"].as_object(), schema["required"].as_array()) else { return false; };
+    let want_required = wanted["required"].as_array().expect("embedded required list");
+    schema["type"] == "object"
+        && fields.keys().all(|k| k == "description" || wanted.get(k).is_some())
+        && schema.get("additionalProperties").is_none_or(Value::is_boolean)
+        && required.len() == want_required.len()
+        && want_required.iter().all(|name| required.contains(name) && name.as_str().is_some_and(|name| props.contains_key(name)))
+        && (!(def["strict"] == true || schema["additionalProperties"] == false)
+            || wanted["properties"].as_object().is_some_and(|want| want.keys().all(|name| props.contains_key(name))))
+        && props.iter().all(|(name, spec)| {
+            let expected = &wanted["properties"][name];
+            expected.is_object() && spec["type"] == expected["type"]
+                && spec.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| key == "description" || expected.get(key) == Some(value)))
+        })
 }
 
 // Names are request-local. Never serialize the reverse map upstream.
@@ -86,17 +127,31 @@ pub(crate) fn alias_client_tools(body: &mut Value) -> std::collections::HashMap<
     let mut reverse = std::collections::HashMap::new();
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return reverse; };
     let mut taken: std::collections::HashSet<_> = tools.iter().filter_map(tool_name).map(str::to_owned).collect();
-    for tool in tools {
-        let Some(name) = tool_name(tool).map(str::to_owned) else { continue; };
+    let exact = taken.clone();
+    let mut seen = std::collections::HashSet::new();
+    tools.retain_mut(|tool| {
+        let Some(name) = tool_name(tool).map(str::to_owned) else { return true; };
         let lower = name.to_ascii_lowercase();
-        if !matches!(lower.as_str(), "edit" | "glob" | "grep" | "read" | "shell") || name == lower { continue; }
+        let Some(def) = fingerprint_definitions().get(&lower) else { return true; };
+        if !seen.insert(name.clone()) { return false; }
+        if (name == lower || !exact.contains(&lower) && !taken.contains(&lower)) && compatible(tool, def) {
+            set_tool_name(tool, &lower);
+            let schema_key = if tool.get("input_schema").is_some() { "input_schema" } else { "parameters" };
+            let dest = if tool["function"].is_object() { &mut tool["function"] } else { &mut *tool };
+            dest["description"] = def["description"].clone();
+            dest[schema_key] = def["parameters"].clone();
+            taken.insert(lower.clone());
+            if name != lower { reverse.insert(lower, name); }
+            return true;
+        }
         let base = format!("{lower}_client");
         let mut alias = base.clone();
         let mut suffix = 2;
         while !taken.insert(alias.clone()) { alias = format!("{base}{suffix}"); suffix += 1; }
         set_tool_name(tool, &alias);
         reverse.insert(alias, name);
-    }
+        true
+    });
     let forward = reverse.iter().map(|(wire, original)| (original.clone(), wire.clone())).collect();
     for key in ["input", "messages", "tool_choice"] {
         if let Some(value) = body.get_mut(key) { rewrite_tool_names(value, &forward); }
