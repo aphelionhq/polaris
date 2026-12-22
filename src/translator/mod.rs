@@ -100,6 +100,7 @@ pub struct TranslateState {
     pub responses_item_id: Option<String>,
     pub responses_output_index: usize,
     pub responses_reasoning_buffer: String,
+    pub(crate) responses_namespace_tools: openai_responses::NamespaceTools,
     pub responses_tool_calls: HashMap<usize, ResponsesToolCallState>,
     pub responses_completed_sent: bool,
     pub responses_usage: Option<Value>,

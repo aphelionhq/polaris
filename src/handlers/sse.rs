@@ -95,6 +95,7 @@ pub(crate) fn translate_sse_with_tool_maps(
     tokio::spawn(async move {
         let mut raw_buf: Vec<u8> = Vec::new();
         let mut state = init_state(&source_format);
+        state.responses_namespace_tools = namespace_tools.clone();
         let mut done_sent = false;
         let mut seen_tool_call_ids = std::collections::HashMap::new();
         let responses_passthrough = matches!(

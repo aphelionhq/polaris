@@ -871,7 +871,8 @@ pub fn openai_to_openai_responses_response(
                         .to_string();
                     let out_idx = state.responses_output_index;
                     state.responses_output_index += 1;
-                    let item_id = format!("fc_{}", call_id);
+                    let prefix = if state.responses_namespace_tools.get(&name).is_some_and(|t| t.2) { "ctc" } else { "fc" };
+                    let item_id = format!("{prefix}_{call_id}");
                     state.responses_tool_calls.insert(
                         tc_idx,
                         ResponsesToolCallState {
@@ -905,6 +906,7 @@ pub fn openai_to_openai_responses_response(
                     if !args.is_empty() {
                         if let Some(tc_state) = state.responses_tool_calls.get_mut(&tc_idx) {
                             tc_state.arguments.push_str(args);
+                            if state.responses_namespace_tools.get(&tc_state.name).is_some_and(|t| t.2) { continue; }
                             let item_id = tc_state.item_id.clone();
                             let out_idx = tc_state.output_index;
                             let seq = next_seq_num(state);
@@ -998,6 +1000,13 @@ fn finalize_responses_stream(
     }
 
     for (_, tc) in tc_entries {
+        if state.responses_namespace_tools.get(&tc.name).is_some_and(|t| t.2) {
+            let parsed = serde_json::from_str::<Value>(&tc.arguments).unwrap_or(Value::Null);
+            let input = parsed["input"].as_str().unwrap_or(&tc.arguments);
+            for (event, field) in [("response.custom_tool_call_input.delta", "delta"), ("response.custom_tool_call_input.done", "input")] {
+                results.push(json!({"type":event,"sequence_number":next_seq_num(state),"item_id":tc.item_id,"output_index":tc.output_index, (field):input}));
+            }
+        } else {
         let seq1 = next_seq_num(state);
         results.push(json!({
             "type": responses_event::FUNCTION_CALL_ARGS_DONE,
@@ -1006,6 +1015,7 @@ fn finalize_responses_stream(
             "output_index": tc.output_index,
             "arguments": tc.arguments
         }));
+        }
         let item = json!({
             "id": tc.item_id,
             "type": responses_item::FUNCTION_CALL,
