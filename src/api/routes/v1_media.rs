@@ -219,6 +219,42 @@ async fn web_search(State(s): State<AppState>, headers: HeaderMap, Json(body): J
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let (url, trusted_origins) = match provider.as_str() {
+                    "jina-reader" => {
+                        let base = base_override.as_deref().unwrap_or("https://s.jina.ai");
+                        let Some(url) = jina_search_url(base, body) else {
+                            let message = "Invalid Jina search URL".to_owned();
+                            return AttemptOutcome::Failure { status: StatusCode::BAD_REQUEST, response: err(StatusCode::BAD_REQUEST, &message, "invalid_request_error"), message };
+                        };
+                        let trusted: Vec<_> = base_override.as_deref().and_then(crate::ssrf::url_origin).into_iter().collect();
+                        let mut request_headers = HeaderMap::new();
+                        request_headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+                        request_headers.insert("x-respond-with", HeaderValue::from_static("no-content"));
+                        match HeaderValue::from_str(&format!("Bearer {token}")) {
+                            Ok(value) => request_headers.insert(header::AUTHORIZATION, value),
+                            Err(_) => {
+                                let message = "Invalid Jina credentials".to_owned();
+                                return AttemptOutcome::Failure { status: StatusCode::UNAUTHORIZED, response: err(StatusCode::UNAUTHORIZED, &message, "upstream_error"), message };
+                            }
+                        };
+                        let upstream = async {
+                            let response = crate::ssrf::send_public(&s.executor.client, reqwest::Method::GET, url.as_str(), request_headers, None, &trusted, 0).await.ok()?;
+                            let status = response.status();
+                            if !status.is_success() { return Some(Err(status)); }
+                            Some(response.json::<Value>().await.map_err(|_| StatusCode::BAD_GATEWAY))
+                        };
+                        match tokio::time::timeout(std::time::Duration::from_secs(20), upstream).await {
+                            Ok(Some(Ok(payload))) => {
+                                let key_id = crate::server::api_key_id(s, headers).await;
+                                crate::services::modality_usage::record_search_usage(s, provider, Some(&creds.connection_id), key_id.as_deref(), None).await;
+                                return AttemptOutcome::Success(Json(normalize_jina_search(&payload)).into_response());
+                            }
+                            failure => {
+                                let status = match failure { Ok(Some(Err(status))) => status, Err(_) => StatusCode::GATEWAY_TIMEOUT, _ => StatusCode::BAD_GATEWAY };
+                                let message = format!("Jina search failed ({status})");
+                                return AttemptOutcome::Failure { status, response: err(status, &message, "upstream_error"), message };
+                            }
+                        }
+                    }
                     "desearch" => {
                         if let Some(off) = body.get("offset").filter(|v| !v.is_null()) {
                             let valid = off.as_u64().is_some_and(|n| n <= 100);
@@ -500,6 +536,43 @@ fn redact_search_token(text: &str, token: &str) -> String {
         text.to_string()
     };
     redacted.chars().take(200).collect()
+}
+
+fn jina_search_url(base: &str, body: &Value) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base).ok()?;
+    url.path_segments_mut().ok()?.pop_if_empty().push(body["query"].as_str()?);
+    let mut params = url.query_pairs_mut();
+    params.append_pair("num", &body["max_results"].as_u64().unwrap_or(5).clamp(1, 20).to_string());
+    for domain in body["domain_filter"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let domain = domain.trim();
+        if !domain.is_empty() && !domain.starts_with('-') { params.append_pair("site", domain); }
+    }
+    if body["search_type"] == "news" { params.append_pair("type", "news"); }
+    if let Some(value) = body["country"].as_str() { params.append_pair("gl", &value.to_ascii_lowercase()); }
+    if let Some(value) = body["language"].as_str() { params.append_pair("hl", value); }
+    drop(params);
+    Some(url)
+}
+
+fn normalize_jina_search(data: &Value) -> Value {
+    let Some(items) = data["data"].as_array() else { return json!({"results":[],"totalResults":null}); };
+    let now = crate::db::now_iso();
+    let results: Vec<_> = items.iter().enumerate().map(|(idx, item)| json!({
+        "title": item["title"], "url": item["url"], "snippet": item["description"],
+        "published_at": item["date"], "source": "jina-reader", "position": idx + 1, "fetchedAt": now,
+    })).collect();
+    json!({"totalResults":results.len(),"results":results})
+}
+
+#[test]
+fn jina_search_encodes_query_and_normalizes_results() {
+    let input = json!({"query":"rust/a b", "max_results":50,"domain_filter":["rust-lang.org","-example.com"],"search_type":"news","country":"US","language":"en"});
+    let url = jina_search_url("https://s.jina.ai", &input).unwrap();
+    assert_eq!(url.as_str(), "https://s.jina.ai/rust%2Fa%20b?num=20&site=rust-lang.org&type=news&gl=us&hl=en");
+    let result = normalize_jina_search(&json!({"data":[{"description":"result","date":"2026-01-01"}]}));
+    assert_eq!(result["totalResults"], 1);
+    assert_eq!(result["results"][0]["snippet"], "result");
+    assert_eq!(result["results"][0]["published_at"], "2026-01-01");
 }
 
 fn normalize_desearch_results(data: &Value) -> Value {
