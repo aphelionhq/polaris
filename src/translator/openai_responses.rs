@@ -12,7 +12,7 @@ use crate::translator::schema::{
 };
 use crate::translator::{ResponsesToolCallState, TranslateState};
 
-pub(crate) type NamespaceTools = std::collections::HashMap<String, (String, String)>;
+pub(crate) type NamespaceTools = std::collections::HashMap<String, (String, String, bool)>;
 
 pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
     use std::collections::{HashMap, HashSet};
@@ -43,11 +43,19 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
         let Some(children) = group["tools"].as_array() else { continue; };
         for tool in children {
             let Some(name) = tool["name"].as_str().filter(|n| !n.trim().is_empty()) else { continue; };
-            if tool["type"] != "function" { continue; }
+            let custom = tool["type"] == "custom";
+            if !custom && tool["type"] != "function" { continue; }
             let wire = alias(ns, name);
-            if map.insert(wire.clone(), (ns.to_owned(), name.to_owned())).is_none() {
+            if map.insert(wire.clone(), (ns.to_owned(), name.to_owned(), custom)).is_none() {
                 let mut tool = tool.clone();
                 tool["name"] = json!(wire);
+                if custom {
+                    tool["type"] = json!("function");
+                    tool["parameters"] = json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false});
+                    if let Some(format) = tool.as_object_mut().and_then(|obj| obj.remove("format")) {
+                        tool["description"] = json!(format!("{}\n{}", tool["description"].as_str().unwrap_or(""), format["definition"].as_str().unwrap_or("")));
+                    }
+                }
                 flat.push(tool);
             }
         }
@@ -63,9 +71,23 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
     };
     if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
         items.retain(|i| i["type"] != "additional_tools");
-        for item in items.iter_mut().filter(|i| i["type"] == "function_call") { rewrite(item, &mut alias); }
+        for item in items {
+            match item["type"].as_str() {
+                Some("function_call") => rewrite(item, &mut alias),
+                Some("custom_tool_call") => {
+                    rewrite(item, &mut alias);
+                    item["type"] = json!("function_call");
+                    item["arguments"] = json!({"input":item["input"].as_str().unwrap_or("")});
+                }
+                Some("custom_tool_call_output") => item["type"] = json!("function_call_output"),
+                _ => {}
+            }
+        }
     }
-    if let Some(choice) = body.get_mut("tool_choice") { rewrite(choice, &mut alias); }
+    if let Some(choice) = body.get_mut("tool_choice") {
+        rewrite(choice, &mut alias);
+        if choice["type"] == "custom" { choice["type"] = json!("function"); }
+    }
     if let Some(obj) = body.as_object_mut() && (!flat.is_empty() || obj.contains_key("tools")) {
         obj.insert("tools".into(), Value::Array(flat));
     }
@@ -74,9 +96,17 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
 
 pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
     if map.is_empty() { return; }
-    if body["type"] == "function_call" && let Some((ns, name)) = body["name"].as_str().and_then(|name| map.get(name)) {
+    if body["type"] == "function_call" && let Some((ns, name, custom)) = body["name"].as_str().and_then(|name| map.get(name)) {
         body["namespace"] = json!(ns);
         body["name"] = json!(name);
+        if *custom {
+            body["type"] = json!("custom_tool_call");
+            if let Some(args) = body.as_object_mut().and_then(|obj| obj.remove("arguments")) {
+                let raw = args.as_str().unwrap_or("");
+                let parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+                body["input"] = json!(parsed["input"].as_str().unwrap_or(raw));
+            }
+        }
     }
     if let Some(items) = body.get_mut("output").and_then(Value::as_array_mut) {
         for item in items { restore_namespace_tools(item, map); }
