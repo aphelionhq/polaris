@@ -873,6 +873,9 @@ pub(crate) async fn build_models_list_filtered(
                     obj.insert("context_length".into(), json!(caps.context_window));
                     obj.insert("max_completion_tokens".into(), json!(caps.max_output));
                     obj.insert("capabilities".into(), caps.to_v1_json());
+                    if let Some(levels) = crate::services::thinking_levels::thinking_levels(&provider, &id, &caps) {
+                        obj.insert("thinking_levels".into(), json!(levels));
+                    }
                 }
             } else if let Some(obj) = entry.as_object_mut() {
                 obj.insert("kind".into(), json!(kind));

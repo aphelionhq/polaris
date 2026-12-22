@@ -1188,6 +1188,7 @@ pub async fn handle_chat_core(
         &options.provider,
         options.credentials.access_token.as_deref().filter(|s| !s.is_empty()).or(options.credentials.api_key.as_deref()),
     );
+    crate::services::thinking_levels::clamp_effort(&options.provider, &upstream_model, &mut translated_body);
     strip_continuity_fields(&mut translated_body);
     if let Some(tools) = translated_body.get_mut("tools").and_then(Value::as_array_mut) {
         let (deduped, _) = crate::services::tool_deduper::dedupe_tools(

@@ -59,6 +59,7 @@ pub mod rtk_ponytail_prompt;
 pub mod rtk_system_inject;
 pub mod stream_helpers;
 pub mod systemone_router;
+pub mod thinking_levels;
 pub mod thought_signature_store;
 pub mod tool_deduper;
 pub mod upstream_headers;

@@ -45,12 +45,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_catalog_matches_upstream_0_5_119() {
+    fn codex_catalog_matches_upstream_0_6_5() {
         let provider = lookup("cx").unwrap();
         assert_eq!(provider.id, "codex");
         let mut actual: Vec<_> = provider.models.iter().map(|m| m.id.as_str()).collect();
         let mut expected = vec![
-            "gpt-6.3-astra", "gpt-6.3-astra[1m]",
+            "gpt-6.3-astra", "gpt-6.3-astra[1m]", "gpt-6.2-astra", "gpt-6.2-astra[1m]",
+            "gpt-6.2-sol", "gpt-6.2-sol[1m]",
             "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-astra[1m]",
             "gpt-6-sol", "gpt-6-sol[1m]", "gpt-6-luna", "gpt-6-luna[1m]",
             "gpt-5.6-sol", "gpt-5.6-sol[1m]", "gpt-5.6-sol-review",
@@ -90,8 +91,10 @@ mod tests {
             ("claude-fable-5-2", "Claude Fable 5.2"),
             ("claude-fable-5-1", "Claude Fable 5.1"),
             ("claude-fable-5", "Claude Fable 5"),
+            ("claude-opus-5-6", "Claude Opus 5.6"),
             ("claude-opus-5-5", "Claude Opus 5.5"),
             ("claude-opus-5", "Claude Opus 5"),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
             ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
             ("claude-sonnet-5", "Claude Sonnet 5"),
             ("claude-haiku-5-5", "Claude Haiku 5.5"),
