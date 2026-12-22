@@ -15,6 +15,7 @@ pub mod client_detector;
 pub mod clinepass_models;
 pub mod codex_quota_recovery;
 pub mod connection_proxy;
+pub mod console_log;
 pub mod copilot_models;
 pub mod cursor_models;
 pub mod cursor_session;
