@@ -25,6 +25,7 @@ use std::{
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/usage/stats", get(usage_stats))
+        .route("/api/usage/keys", get(usage_keys))
         .route("/api/usage/chart", get(usage_chart))
         .route("/api/usage/providers", get(usage_providers))
         .route("/api/usage/by-key", get(usage_by_key))
@@ -90,7 +91,10 @@ fn period_bounds(
     match period {
         "all" => Some((None, None)),
         "today" => Some((
-            Some(format!("{}T00:00:00.000Z", crate::db::local_date_offset_days(0))),
+            Some(format!(
+                "{}T00:00:00.000Z",
+                crate::db::local_date_offset_days(0)
+            )),
             None,
         )),
         "24h" => Some((Some(crate::db::iso_offset_days(-1)), None)),
@@ -116,7 +120,11 @@ fn stats_bounds(
 ) -> Option<(Option<String>, Option<String>)> {
     match period {
         "7d" | "30d" | "60d" => {
-            let days = match period { "7d" => 7, "30d" => 30, _ => 60 };
+            let days = match period {
+                "7d" => 7,
+                "30d" => 30,
+                _ => 60,
+            };
             let cutoff = crate::db::local_date_offset_days(-(days - 1));
             Some((Some(cutoff), None))
         }
@@ -141,12 +149,11 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
     }
 
     let mut conn_map: HashMap<String, String> = HashMap::new();
-    if let Ok(rows) =
-        sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-            "SELECT id, name, email FROM providerConnections",
-        )
-        .fetch_all(db)
-        .await
+    if let Ok(rows) = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT id, name, email FROM providerConnections",
+    )
+    .fetch_all(db)
+    .await
     {
         for (id, name, email) in rows {
             if let Some(n) = name.or(email) {
@@ -166,10 +173,11 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
     }
 
     let mut key_map: HashMap<String, String> = HashMap::new();
-    if let Ok(rows) =
-        sqlx::query_as::<_, (String, String)>("SELECT key, name FROM apiKeys WHERE name IS NOT NULL")
-            .fetch_all(db)
-            .await
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT key, name FROM apiKeys WHERE name IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await
     {
         key_map.extend(rows);
     }
@@ -201,7 +209,18 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
         .fetch_all(db)
         .await
     {
-        for (ts, prov_opt, model_opt, conn_id, api_key, endpoint_opt, pt_opt, ct_opt, cost_opt, tk_str) in rows
+        for (
+            ts,
+            prov_opt,
+            model_opt,
+            conn_id,
+            api_key,
+            endpoint_opt,
+            pt_opt,
+            ct_opt,
+            cost_opt,
+            tk_str,
+        ) in rows
         {
             let pt = pt_opt.unwrap_or(0);
             let ct = ct_opt.unwrap_or(0);
@@ -233,8 +252,7 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
             p_entry["promptTokens"] = json!(p_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
             p_entry["completionTokens"] =
                 json!(p_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-            p_entry["cachedTokens"] =
-                json!(p_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+            p_entry["cachedTokens"] = json!(p_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
             p_entry["cost"] = json!(p_entry["cost"].as_f64().unwrap_or(0.0) + cost);
 
             let m_key = format!("{model} ({prov})");
@@ -245,8 +263,7 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
             m_entry["promptTokens"] = json!(m_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
             m_entry["completionTokens"] =
                 json!(m_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
-            m_entry["cachedTokens"] =
-                json!(m_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
+            m_entry["cachedTokens"] = json!(m_entry["cachedTokens"].as_i64().unwrap_or(0) + cached);
             m_entry["cost"] = json!(m_entry["cost"].as_f64().unwrap_or(0.0) + cost);
 
             if let Some(cid) = conn_id {
@@ -259,8 +276,7 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
                     json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"connectionId":cid,"accountName":acc_name,"lastUsed":ts})
                 });
                 a_entry["requests"] = json!(a_entry["requests"].as_i64().unwrap_or(0) + 1);
-                a_entry["promptTokens"] =
-                    json!(a_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+                a_entry["promptTokens"] = json!(a_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
                 a_entry["completionTokens"] =
                     json!(a_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
                 a_entry["cachedTokens"] =
@@ -291,8 +307,7 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
                 json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"apiKeyMasked":ak_masked,"keyName":key_name,"apiKeyKey":ak_key_id,"lastUsed":ts})
             });
             ak_entry["requests"] = json!(ak_entry["requests"].as_i64().unwrap_or(0) + 1);
-            ak_entry["promptTokens"] =
-                json!(ak_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+            ak_entry["promptTokens"] = json!(ak_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
             ak_entry["completionTokens"] =
                 json!(ak_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
             ak_entry["cachedTokens"] =
@@ -305,8 +320,7 @@ async fn build_usage_stats_old(db: &PgPool, start: Option<&str>, end: Option<&st
                 json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0.0,"endpoint":ep,"rawModel":model,"provider":prov_disp,"providerRaw":prov,"lastUsed":ts})
             });
             ep_entry["requests"] = json!(ep_entry["requests"].as_i64().unwrap_or(0) + 1);
-            ep_entry["promptTokens"] =
-                json!(ep_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
+            ep_entry["promptTokens"] = json!(ep_entry["promptTokens"].as_i64().unwrap_or(0) + pt);
             ep_entry["completionTokens"] =
                 json!(ep_entry["completionTokens"].as_i64().unwrap_or(0) + ct);
             ep_entry["cachedTokens"] =
@@ -345,6 +359,82 @@ struct PeriodQuery {
     period: Option<String>,
     start: Option<String>,
     end: Option<String>,
+    #[serde(rename = "keyId")]
+    key_id: Option<String>,
+}
+
+fn key_id(value: Option<&str>) -> Result<Option<&str>, (StatusCode, Json<Value>)> {
+    match value.map(str::trim) {
+        Some("") => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Invalid keyId"})),
+        )),
+        id => Ok(id),
+    }
+}
+
+fn history_start(period: &str) -> Option<String> {
+    use chrono::{Days, Local, TimeZone};
+    let days = match period {
+        "7d" => 6,
+        "30d" => 29,
+        "60d" => 59,
+        "today" => return Some(crate::db::local_day_start_utc_iso()),
+        "24h" => return Some(crate::db::iso_offset_days(-1)),
+        _ => return None,
+    };
+    let midnight = Local::now()
+        .date_naive()
+        .checked_sub_days(Days::new(days))?
+        .and_hms_opt(0, 0, 0)?;
+    Some(
+        Local
+            .from_local_datetime(&midnight)
+            .earliest()
+            .unwrap_or_else(|| midnight.and_utc().with_timezone(&Local))
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true),
+    )
+}
+
+async fn usage_keys(State(state): State<AppState>, Query(q): Query<PeriodQuery>) -> Response {
+    let period = q.period.as_deref().unwrap_or("7d");
+    if !matches!(period, "today" | "24h" | "7d" | "30d" | "60d" | "all") {
+        return no_store_json(StatusCode::BAD_REQUEST, json!({"error":"Invalid period"}))
+            .into_response();
+    }
+    let id = match key_id(q.key_id.as_deref()) {
+        Ok(id) => id,
+        Err((status, Json(body))) => return no_store_json(status, body).into_response(),
+    };
+    let (status, body) = match key_report(&state.db, period, id).await {
+        Ok(keys) if id.is_some() && keys.is_empty() => {
+            (StatusCode::NOT_FOUND, json!({"error":"Unknown keyId"}))
+        }
+        Ok(keys) => (StatusCode::OK, json!({"period":period,"keys":keys})),
+        Err(error) => {
+            tracing::warn!(%error, "usage key report failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error":"Usage report unavailable"}),
+            )
+        }
+    };
+    no_store_json(status, body).into_response()
+}
+
+async fn key_report(db: &PgPool, period: &str, id: Option<&str>) -> sqlx::Result<Vec<Value>> {
+    let mut qb = QueryBuilder::new(
+        "SELECT k.id, k.name, COUNT(h.id), COALESCE(SUM(h.promptTokens),0)::bigint, COALESCE(SUM(h.completionTokens),0)::bigint, COALESCE(SUM(h.cost),0)::double precision, MAX(h.timestamp) FROM apiKeys k LEFT JOIN usageHistory h ON h.apiKey IN (k.key, k.id)",
+    );
+    if let Some(start) = history_start(period) {
+        qb.push(" AND h.timestamp >= ").push_bind(start);
+    }
+    if let Some(id) = id {
+        qb.push(" WHERE k.id = ").push_bind(id);
+    }
+    qb.push(" GROUP BY k.id, k.name, k.createdAt ORDER BY k.createdAt, k.id");
+    Ok(qb.build_query_as::<(String, Option<String>, i64, i64, i64, f64, Option<String>)>().fetch_all(db).await?.into_iter().map(|(id,name,r,p,c,cost,last)| json!({"keyId":id,"keyName":name,"requests":r,"promptTokens":p,"completionTokens":c,"cost":cost,"lastUsed":last})).collect())
 }
 
 async fn usage_stats(
@@ -373,8 +463,7 @@ async fn usage_stats(
             );
         }
     }
-    let Some((start, end)) = stats_bounds(period, q.start.as_deref(), q.end.as_deref())
-    else {
+    let Some((start, end)) = stats_bounds(period, q.start.as_deref(), q.end.as_deref()) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Invalid period" })),
@@ -390,6 +479,55 @@ async fn usage_stats(
     } else {
         start
     };
+    match key_id(q.key_id.as_deref()) {
+        Err(err) => return err,
+        Ok(Some(id)) => {
+            let raw = match sqlx::query_scalar::<_, String>("SELECT key FROM apiKeys WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await
+            {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error":"Unknown keyId"})),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "usage key lookup failed");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error":"Usage stats unavailable"})),
+                    );
+                }
+            };
+            let (start, end) = if period == "custom" {
+                period_bounds(period, q.start.as_deref(), q.end.as_deref()).unwrap_or_default()
+            } else {
+                (history_start(period), None)
+            };
+            return match stats::build_key_stats(
+                &state.db,
+                start.as_deref(),
+                end.as_deref(),
+                id,
+                &raw,
+            )
+            .await
+            {
+                Ok(stats) => (StatusCode::OK, Json(stats)),
+                Err(error) => {
+                    tracing::warn!(%error, "scoped usage stats failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error":"Usage stats unavailable"})),
+                    )
+                }
+            };
+        }
+        Ok(None) => {}
+    }
     let stats = build_usage_stats(&state.db, period, start.as_deref(), end.as_deref()).await;
     (StatusCode::OK, Json(stats))
 }
@@ -468,10 +606,11 @@ async fn usage_chart(
         _ => 30,
     };
     let mut day_map: HashMap<String, Value> = HashMap::new();
-    if let Ok(rows) =
-        sqlx::query_as::<_, (String, String)>("SELECT dateKey, data FROM usageDaily ORDER BY dateKey ASC")
-            .fetch_all(&state.db)
-            .await
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT dateKey, data FROM usageDaily ORDER BY dateKey ASC",
+    )
+    .fetch_all(&state.db)
+    .await
     {
         for (dk, ds) in rows {
             if let Ok(v) = serde_json::from_str::<Value>(&ds) {
@@ -603,7 +742,8 @@ async fn usage_by_key(
         raw_key = Some(raw);
     }
 
-    let (start, end) = period_bounds(period, q.start.as_deref(), q.end.as_deref()).unwrap_or((None, None));
+    let (start, end) =
+        period_bounds(period, q.start.as_deref(), q.end.as_deref()).unwrap_or((None, None));
     let rk = raw_key.as_deref();
     let s_ref = start.as_deref();
     let e_ref = end.as_deref();
@@ -691,9 +831,10 @@ async fn usage_latency(
         "30d" => Some(crate::db::iso_offset_days(-30)),
         _ => None,
     };
-    let stats = crate::services::latency_stats::get_latency_stats(&state.db, since.as_deref(), 5000)
-        .await
-        .unwrap_or_else(|_| crate::services::latency_stats::compute_latency_stats(&[]));
+    let stats =
+        crate::services::latency_stats::get_latency_stats(&state.db, since.as_deref(), 5000)
+            .await
+            .unwrap_or_else(|_| crate::services::latency_stats::compute_latency_stats(&[]));
     let obs = is_observability_enabled(&state.db).await;
     no_store_json(
         StatusCode::OK,
@@ -779,7 +920,10 @@ fn push_details_filters<'a>(
         sep = " AND ";
     }
     if let Some(pat) = model_pat {
-        qb.push(sep).push("model LIKE ").push_bind(pat).push(" ESCAPE '\\'");
+        qb.push(sep)
+            .push("model LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\'");
         sep = " AND ";
     }
     if let Some(v) = request_id {
@@ -832,7 +976,10 @@ async fn usage_request_details(
 
     let prov = q.provider.filter(|s| !s.is_empty());
     let model_pat = q.model.filter(|s| !s.is_empty()).map(|v| {
-        let escaped = v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let escaped = v
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
         format!("%{escaped}%")
     });
     let req_id = q.request_id.filter(|s| !s.is_empty());
@@ -926,11 +1073,17 @@ async fn usage_request_details(
 /// Upstream getActiveRequests recentRequests: newest 20 completed requests, deduped per minute
 /// on (model, provider, prompt, completion). Status "200" maps to "ok" like the ring writes it.
 async fn recent_requests(db: &PgPool) -> Value {
+    recent_requests_for(db, None, None).await
+}
+
+async fn recent_requests_for(db: &PgPool, raw_key: Option<&str>, id: Option<&str>) -> Value {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let Ok(rows) = sqlx::query_as::<_, (String, String, String, i64, i64, String, Option<String>)>(
-        "SELECT timestamp, COALESCE(model,''), COALESCE(provider,''), COALESCE(promptTokens,0)::bigint, COALESCE(completionTokens,0)::bigint, COALESCE(status,''), meta FROM usageHistory ORDER BY timestamp DESC LIMIT 200",
+        "SELECT timestamp, COALESCE(model,''), COALESCE(provider,''), COALESCE(promptTokens,0)::bigint, COALESCE(completionTokens,0)::bigint, COALESCE(status,''), meta FROM usageHistory WHERE ($1::text IS NULL OR apiKey IN ($1, $2)) ORDER BY timestamp DESC LIMIT 200",
     )
+    .bind(raw_key)
+    .bind(id)
     .fetch_all(db)
     .await
     else {
@@ -938,11 +1091,23 @@ async fn recent_requests(db: &PgPool) -> Value {
     };
     for (ts, model, provider, pt, ct, status, meta) in rows {
         let minute: String = ts.chars().take(16).collect();
-        if !seen.insert(format!("{model}|{provider}|{pt}|{ct}|{minute}")) { continue; }
-        let latency = meta.and_then(|m| serde_json::from_str::<Value>(&m).ok()).and_then(|m| m["latencyMs"].as_f64()).map(|v| json!(v)).unwrap_or(Value::Null);
-        let status = if status == "200" || status.is_empty() { "ok".to_string() } else { status };
+        if !seen.insert(format!("{model}|{provider}|{pt}|{ct}|{minute}")) {
+            continue;
+        }
+        let latency = meta
+            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+            .and_then(|m| m["latencyMs"].as_f64())
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null);
+        let status = if status == "200" || status.is_empty() {
+            "ok".to_string()
+        } else {
+            status
+        };
         out.push(json!({"timestamp": ts, "model": model, "provider": provider, "promptTokens": pt, "completionTokens": ct, "status": status, "latencyMs": latency}));
-        if out.len() == 20 { break; }
+        if out.len() == 20 {
+            break;
+        }
     }
     json!(out)
 }
@@ -960,7 +1125,9 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
     tokio::spawn(async move {
         let initial_activity = json!(crate::services::pending::active_providers()).to_string();
         if tx
-            .send(Ok(Event::default().event("activity").data(initial_activity)))
+            .send(Ok(Event::default()
+                .event("activity")
+                .data(initial_activity)))
             .await
             .is_err()
         {
@@ -971,6 +1138,8 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
         let mut first = true;
         loop {
             tokio::select! {
+                biased;
+                _ = tx.closed() => break;
                 _ = interval.tick() => {
                     let data = if first {
                         first = false;
@@ -1355,7 +1524,10 @@ async fn codex_reset_credits_post(
 mod tests {
     use super::*;
     use crate::api::executor::HttpExecutor;
-    use axum::{body::{Body, to_bytes}, http::Request};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -1383,7 +1555,11 @@ mod tests {
                 request_id: "r1".into(),
                 ..Default::default()
             },
-            &crate::services::pricing::TokenCounts { prompt_tokens: 10, completion_tokens: 5, ..Default::default() },
+            &crate::services::pricing::TokenCounts {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                ..Default::default()
+            },
             None,
         )
         .await

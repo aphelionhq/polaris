@@ -349,3 +349,22 @@ async fn daily_timing_76k() {
         assert!(!out["recentRequests"].as_array().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn key_report_combines_legacy_and_id_attribution_without_exposing_secrets() {
+    let db = crate::db::test_pool().await;
+    seed(&db, 0).await;
+    let ts = crate::db::now_iso();
+    sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,model,promptTokens) VALUES ($1,'k0','current',3),($1,'abcdefgh-first-1234','legacy',2),($1,NULL,'local',8)")
+        .bind(ts).execute(&db).await.unwrap();
+    let rows = super::super::key_report(&db, "all", None).await.unwrap();
+    assert_eq!(rows[0]["requests"], 2);
+    assert_eq!(rows[0]["promptTokens"], 5);
+    assert_eq!(rows[1]["requests"], 0);
+    assert!(rows[1]["lastUsed"].is_null());
+    let stats = build_key_stats(&db, None, None, "k0", "abcdefgh-first-1234").await.unwrap();
+    assert_eq!(stats["totalRequests"], 2);
+    assert_eq!(stats["recentRequests"].as_array().unwrap().len(), 2);
+    assert!(!stats.to_string().contains("abcdefgh-first-1234"));
+    assert!(!json!(rows).to_string().contains("abcdefgh-first-1234"));
+}

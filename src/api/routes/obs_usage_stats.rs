@@ -58,7 +58,7 @@ pub(super) async fn build_usage_stats(
         Some(v) => v,
         None => {
             let value = if matches!(period, "today" | "24h") {
-                aggregate(db, start, end, &conn_names).await
+                aggregate(db, start, end, &conn_names, None).await
             } else {
                 daily::aggregate_daily(db, start, end, &conn_names).await
             };
@@ -83,11 +83,32 @@ pub(super) async fn build_usage_stats(
     out["pending"] = pending;
     out["errorProvider"] = error;
     out["recentRequests"] = recent_requests(db).await;
-    out["last10Minutes"] = last_ten_minutes(db).await;
+    out["last10Minutes"] = last_ten_minutes(db, None, None).await;
     out
 }
 
-async fn last_ten_minutes(db: &PgPool) -> Value {
+pub(super) async fn build_key_stats(
+    db: &PgPool,
+    start: Option<&str>,
+    end: Option<&str>,
+    id: &str,
+    raw: &str,
+) -> sqlx::Result<Value> {
+    let conn_names = names(
+        db,
+        "SELECT id, COALESCE(NULLIF(name,''),NULLIF(email,''),id) FROM providerConnections",
+    )
+    .await;
+    let mut out = aggregate(db, start, end, &conn_names, Some((id, raw))).await?;
+    out["activeRequests"] = json!([]);
+    out["pending"] = json!({"byAccount":{},"byModel":{}});
+    out["errorProvider"] = json!("");
+    out["recentRequests"] = super::recent_requests_for(db, Some(raw), Some(id)).await;
+    out["last10Minutes"] = last_ten_minutes(db, Some(raw), Some(id)).await;
+    Ok(out)
+}
+
+async fn last_ten_minutes(db: &PgPool, raw_key: Option<&str>, id: Option<&str>) -> Value {
     let mut buckets = vec![(0i64, 0i64, 0i64, 0.0f64); 10];
     let now_dt = Utc::now();
     let now_min = now_dt.timestamp().div_euclid(60);
@@ -97,10 +118,12 @@ async fn last_ten_minutes(db: &PgPool) -> Value {
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     let end_iso = crate::db::now_iso();
     match sqlx::query_as::<_, (String, Option<i64>, Option<i64>, Option<f64>)>(
-        "SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= $1 AND timestamp <= $2",
+        "SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= $1 AND timestamp <= $2 AND ($3::text IS NULL OR apiKey IN ($3, $4))",
     )
     .bind(&start_iso)
     .bind(&end_iso)
+    .bind(raw_key)
+    .bind(id)
     .fetch_all(db)
     .await
     {
@@ -159,20 +182,31 @@ async fn aggregate(
     start: Option<&str>,
     end: Option<&str>,
     connections: &HashMap<String, String>,
+    selected: Option<(&str, &str)>,
 ) -> sqlx::Result<Value> {
-    let mut tx = db.begin().await?;
-    let nodes = names(db, "SELECT id, name FROM providerNodes WHERE name IS NOT NULL").await;
+    let nodes = names(
+        db,
+        "SELECT id, name FROM providerNodes WHERE name IS NOT NULL",
+    )
+    .await;
     let keys = names(db, "SELECT key, name FROM apiKeys WHERE name IS NOT NULL").await;
     let mut qb: QueryBuilder<'_, sqlx::Postgres> = QueryBuilder::new(
         "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory",
     );
-    let mut sep = " WHERE ";
-    if let Some(s) = start {
-        qb.push(sep).push("timestamp >= ").push_bind(s);
-        sep = " AND ";
-    }
-    if let Some(e) = end {
-        qb.push(sep).push("timestamp <= ").push_bind(e);
+    if let Some((id, raw)) = selected {
+        qb.push(" WHERE apiKey IN (")
+            .push_bind(id)
+            .push(", ")
+            .push_bind(raw)
+            .push(")");
+        if let Some(start) = start {
+            qb.push(" AND timestamp >= ").push_bind(start);
+        }
+        if let Some(end) = end {
+            qb.push(" AND timestamp <= ").push_bind(end);
+        }
+    } else {
+        super::push_usage_key_filters(&mut qb, None, start, end);
     }
     let rows: Vec<(
         String,
@@ -185,8 +219,7 @@ async fn aggregate(
         Option<i64>,
         Option<f64>,
         Option<String>,
-    )> = qb.build_query_as().fetch_all(&mut *tx).await?;
-    tx.commit().await?;
+    )> = qb.build_query_as().fetch_all(db).await?;
 
     let mut total_requests = 0i64;
     let mut total_prompt = 0i64;
@@ -197,7 +230,19 @@ async fn aggregate(
     let mut bucket_ids: HashMap<(&'static str, String), usize> = HashMap::new();
     let mut groups: HashMap<Dimensions, Vec<usize>> = HashMap::new();
 
-    for (ts, prov_opt, model_opt, conn_id, api_key, endpoint_opt, pt_opt, ct_opt, cost_opt, tk_str) in rows {
+    for (
+        ts,
+        prov_opt,
+        model_opt,
+        conn_id,
+        api_key,
+        endpoint_opt,
+        pt_opt,
+        ct_opt,
+        cost_opt,
+        tk_str,
+    ) in rows
+    {
         let pt = pt_opt.unwrap_or(0);
         let ct = ct_opt.unwrap_or(0);
         let cost = cost_opt.unwrap_or(0.0);
@@ -241,11 +286,12 @@ async fn aggregate(
             let mut meta = metadata.clone();
             let bucket = match dims.3.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
                 Some(k) => {
+                    let k = selected.map_or(k, |(_, raw)| raw);
                     let masked = mask_api_key(k);
                     meta["apiKeyMasked"] = json!(masked);
                     meta["keyName"] = json!(keys.get(k).unwrap_or(&masked));
                     meta["apiKeyKey"] = json!(masked);
-                    masked
+                    selected.map_or(masked, |(id, _)| id.to_owned())
                 }
                 None => {
                     meta["apiKeyMasked"] = Value::Null;
