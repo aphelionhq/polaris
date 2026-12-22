@@ -170,8 +170,10 @@ fn set_tool_name(tool: &mut Value, name: &str) {
 
 pub(crate) fn rewrite_tool_names(value: &mut Value, names: &std::collections::HashMap<String, String>) {
     if names.is_empty() { return; }
-    if matches!(value["type"].as_str(), Some("function" | "custom" | "function_call" | "custom_tool_call" | "tool_use" | "tool")) || value["function"].is_object() {
-        if let Some(name) = tool_name(value).and_then(|name| names.get(name)) { set_tool_name(value, name); }
+    if (matches!(value["type"].as_str(), Some("function" | "custom" | "function_call" | "custom_tool_call" | "tool_use" | "tool")) || value["function"].is_object())
+        && let Some(name) = tool_name(value).and_then(|name| names.get(name))
+    {
+        set_tool_name(value, name);
     }
     if let Some(items) = value.as_array_mut() {
         for item in items { rewrite_tool_names(item, names); }
