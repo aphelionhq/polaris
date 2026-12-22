@@ -201,6 +201,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn rejected_names_preserve_existing_alias_and_restore_chat_calls() {
+        let mut body = json!({"tools":[{"type":"function","function":{"name":"run_command"}},{"type":"function","function":{"name":"Terminal"}},{"type":"function","function":{"name":"ReportFindings"}}],"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"Terminal"}}]}]});
+        let names = alias_client_tools(&mut body);
+        assert_eq!(body["tools"][0]["function"]["name"], "run_command");
+        assert_eq!(body["tools"][2]["function"]["name"], "run_command3");
+        assert_eq!(body["messages"][0]["tool_calls"][0]["function"]["name"], "run_command2");
+        let mut chunk = json!({"choices":[{"delta":{"tool_calls":[{"function":{"name":"run_command2"}}]}}]});
+        rewrite_tool_names(&mut chunk, &names);
+        assert_eq!(chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "Terminal");
+    }
+
+    #[test]
     fn compatible_variant_uses_canonical_definition_without_duplicate() {
         let mut body = json!({"tools":[{"type":"function","name":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]});
         let names = alias_client_tools(&mut body);
