@@ -188,6 +188,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn compatible_variant_uses_canonical_definition_without_duplicate() {
+        let mut body = json!({"tools":[{"type":"function","name":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]});
+        let names = alias_client_tools(&mut body);
+        prepare(&mut body, "muse-spark");
+        assert_eq!(names.get("read").map(String::as_str), Some("Read"));
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), fingerprint_definitions().len());
+        assert_eq!(tools[0]["parameters"], fingerprint_definitions()["read"]["parameters"]);
+    }
+
+    #[test]
     fn opencode_alias_preserves_client_schema_and_round_trips() {
         let mut body = json!({"tools":[{"type":"function","name":"Read","parameters":{"required":["file_path"]}},{"type":"function","name":"read_client"}],"input":[{"type":"function_call","name":"Read"}],"tool_choice":{"type":"allowed_tools","tools":[{"type":"function","name":"Read"}]}});
         let aliases = alias_client_tools(&mut body);
