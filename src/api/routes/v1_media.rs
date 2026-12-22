@@ -240,7 +240,8 @@ async fn web_search(State(s): State<AppState>, headers: HeaderMap, Json(body): J
                             let response = crate::ssrf::send_public(&s.executor.client, reqwest::Method::GET, url.as_str(), request_headers, None, &trusted, 0).await.ok()?;
                             let status = response.status();
                             if !status.is_success() { return Some(Err(status)); }
-                            Some(response.json::<Value>().await.map_err(|_| StatusCode::BAD_GATEWAY))
+                            let bytes = response.bytes().await.ok()?;
+                            Some(serde_json::from_slice::<Value>(&bytes).map_err(|_| StatusCode::BAD_GATEWAY))
                         };
                         match tokio::time::timeout(std::time::Duration::from_secs(20), upstream).await {
                             Ok(Some(Ok(payload))) => {
