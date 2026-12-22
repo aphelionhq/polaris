@@ -50,12 +50,13 @@ async fn read(r: RequestBuilder) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("invalid OAuth identity response"))?;
     serde_json::from_slice(&b).map_err(|_| anyhow::anyhow!("invalid OAuth identity JSON"))
 }
-fn google_load(c: &Client, p: &str, token: &str, url: &str) -> RequestBuilder {
+fn google_load(c: &Client, p: &str, token: &str, url: &str, project: Option<&str>) -> RequestBuilder {
     let mut body = json!({"metadata":metadata()});
     if p == "gemini-cli" {
         body["mode"] = json!(1);
     } else if p == "antigravity" {
         body["mode"] = json!("FULL_ELIGIBILITY_CHECK");
+        if let Some(project) = project { body["cloudaicompanionProject"] = json!(project); }
     }
     let mut r = c
         .post(url)
@@ -147,13 +148,21 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
                     "/load",
                     "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
                 ),
+                None,
             ))
             .await;
             let load = if p == "antigravity" { load? } else { load.unwrap_or(json!({})) };
             let project = extract_project_id(&load).to_owned();
             v["projectId"] = json!(project);
             if p == "antigravity" {
-                let tier = antigravity_tier(&load)?;
+                let mut tier = antigravity_tier(&load)?.to_owned();
+                if !project.is_empty() && load["paidTier"].is_null() && load["paid_tier"].is_null() {
+                    let confirmed = read(google_load(c, p, &access, &endpoint("/load", "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"), Some(&project))).await?;
+                    let confirmed_tier = antigravity_tier(&confirmed)?;
+                    if !confirmed_tier.is_empty() { tier = confirmed_tier.to_owned(); }
+                    let confirmed_project = extract_project_id(&confirmed);
+                    ensure!(confirmed_project.is_empty() || confirmed_project == project, "Antigravity project confirmation mismatch");
+                }
                 v["providerSpecificData"]["tierId"] = json!(tier);
                 let url = endpoint(
                     "/onboard",
@@ -335,7 +344,7 @@ mod tests {
     fn google_request_metadata() {
         let c = Client::new();
         for p in ["antigravity", "gemini-cli"] {
-            let r = google_load(&c, p, "token", "https://example.com/load")
+            let r = google_load(&c, p, "token", "https://example.com/load", None)
                 .build()
                 .unwrap();
             let v: Value = serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
