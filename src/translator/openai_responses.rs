@@ -126,6 +126,16 @@ pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
 }
 
 #[test]
+fn namespaced_custom_tool_stream_emits_raw_input() {
+    let mut state = crate::translator::init_state(FORMAT_OPENAI_RESPONSES);
+    state.responses_namespace_tools.insert("alias".into(), ("files".into(), "patch".into(), true));
+    let chunk = json!({"id":"chat1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","function":{"name":"alias","arguments":"{\"input\":\"patch text\"}"}}]},"finish_reason":"tool_calls"}]});
+    let events = openai_to_openai_responses_response(Some(&chunk), &mut state);
+    assert!(events.iter().any(|event| event["type"] == "response.custom_tool_call_input.done" && event["input"] == "patch text"));
+    assert!(!events.iter().any(|event| event["type"] == responses_event::FUNCTION_CALL_ARGS_DELTA));
+}
+
+#[test]
 fn namespace_alias_matches_history_choice_and_final_event() {
     let mut body = json!({
         "input": [{"type":"function_call","namespace":"files","name":"read","call_id":"c1"}],
