@@ -61,6 +61,7 @@ pub struct ClaudeBlockState {
 #[derive(Debug, Clone, Default)]
 pub struct ResponsesToolCallState {
     pub item_id: String,
+    pub emitted: bool,
     pub call_id: String,
     pub name: String,
     pub arguments: String,
