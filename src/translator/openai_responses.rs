@@ -51,9 +51,14 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> Result<NamespaceTools
                 if *previous_custom != custom { return Err("Conflicting namespaced tool types"); }
                 continue;
             }
-            if map.insert(wire.clone(), (ns.to_owned(), name.to_owned(), custom)).is_none() {
+            {
+                map.insert(wire.clone(), (ns.to_owned(), name.to_owned(), custom));
                 let mut tool = tool.clone();
                 tool["name"] = json!(wire);
+                let prefix = format!("Namespace: {ns}.");
+                let description = [Some(prefix.as_str()), group["description"].as_str(), tool["description"].as_str()]
+                    .into_iter().flatten().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n");
+                tool["description"] = json!(description);
                 if custom {
                     tool["type"] = json!("function");
                     tool["parameters"] = json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false});
@@ -332,17 +337,19 @@ pub fn openai_responses_to_openai_request(
             .iter()
             .filter_map(|t| {
                 let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if ttype == openai_block::FUNCTION || t.get("name").is_some() {
+                if ttype == openai_block::FUNCTION || (ttype.is_empty() && t.get("name").is_some()) {
                     let f = t.get("function").unwrap_or(t);
                     let name = f.get("name").and_then(|v| v.as_str())?;
-                    Some(json!({
+                    let mut tool = json!({
                         "type": openai_block::FUNCTION,
                         "function": {
                             "name": name,
                             "description": f.get("description").cloned().unwrap_or(json!("")),
                             "parameters": f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
                         }
-                    }))
+                    });
+                    if let Some(strict) = f.get("strict") { tool["function"]["strict"] = strict.clone(); }
+                    Some(tool)
                 } else {
                     None
                 }
