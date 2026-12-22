@@ -23,6 +23,7 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> Result<NamespaceTools
         tools.extend(input.iter().filter(|i| i["type"] == "additional_tools").filter_map(|i| i["tools"].as_array()).flatten().cloned());
     }
     let mut reserved: HashSet<String> = tools.iter().filter(|t| t["type"] != "namespace").filter_map(|t| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).map(str::to_owned)).collect();
+    let declared = reserved.clone();
     let mut alias = |ns: &str, name: &str| {
         aliases.entry((ns.to_owned(), name.to_owned())).or_insert_with(|| {
             let key = json!([ns, name]);
@@ -99,6 +100,18 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> Result<NamespaceTools
     }
     if let Some(obj) = body.as_object_mut() && (!flat.is_empty() || obj.contains_key("tools")) {
         obj.insert("tools".into(), Value::Array(flat));
+    }
+    let mut spellings = HashMap::new();
+    for tool in map.values() {
+        let (namespace, name, _) = tool;
+        for spelling in [Some(format!("{namespace}.{name}")), (namespace == "functions").then(|| name.clone())].into_iter().flatten() {
+            if !declared.contains(&spelling) {
+                spellings.entry(spelling).and_modify(|entry| *entry = None).or_insert_with(|| Some(tool.clone()));
+            }
+        }
+    }
+    for (spelling, tool) in spellings {
+        if let Some(tool) = tool { map.entry(spelling).or_insert(tool); }
     }
     Ok(map)
 }

@@ -1470,7 +1470,9 @@ pub async fn handle_chat_core(
             ExecutorBody::Bytes(b) => {
                 if let Ok(v) = serde_json::from_slice::<Value>(&b) {
                     v
-                } else if options.provider == "zed" {
+                } else if options.provider == "zed"
+                    || (resp_format == FORMAT_OPENAI && !namespace_tools.is_empty())
+                {
                     openai_stream_to_json(&String::from_utf8_lossy(&b), &options.model)
                 } else if resp_format == FORMAT_OPENAI_RESPONSES {
                     // Upstream streamToJsonConverter.js: forced-stream Responses (codex) is folded, not last-line.
@@ -1511,7 +1513,9 @@ pub async fn handle_chat_core(
                 };
                 if let Ok(v) = serde_json::from_slice::<Value>(&b) {
                     v
-                } else if options.provider == "zed" {
+                } else if options.provider == "zed"
+                    || (resp_format == FORMAT_OPENAI && !namespace_tools.is_empty())
+                {
                     openai_stream_to_json(&String::from_utf8_lossy(&b), &options.model)
                 } else if resp_format == FORMAT_OPENAI_RESPONSES {
                     responses_stream_to_json(&String::from_utf8_lossy(&b), &options.model)
