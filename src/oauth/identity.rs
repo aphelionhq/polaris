@@ -54,6 +54,8 @@ fn google_load(c: &Client, p: &str, token: &str, url: &str) -> RequestBuilder {
     let mut body = json!({"metadata":metadata()});
     if p == "gemini-cli" {
         body["mode"] = json!(1);
+    } else if p == "antigravity" {
+        body["mode"] = json!("FULL_ELIGIBILITY_CHECK");
     }
     let mut r = c
         .post(url)
@@ -66,6 +68,26 @@ fn google_load(c: &Client, p: &str, token: &str, url: &str) -> RequestBuilder {
             .header("x-request-source", "local");
     }
     r
+}
+
+fn antigravity_tier(data: &Value) -> Result<&str> {
+    ensure!(data.is_object() && data["error"].is_null(), "Invalid Antigravity eligibility response");
+    ensure!(data["projectValidationError"].is_null() && data["project_validation_error"].is_null(), "Antigravity project validation failed");
+    let valid = |id: &str| !id.is_empty() && id.len() <= 64 && id.as_bytes()[0].is_ascii_alphanumeric() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let allowed = data.get("allowedTiers").or_else(|| data.get("allowed_tiers"));
+    ensure!(allowed.is_none_or(Value::is_array), "Invalid Antigravity tier list");
+    let selected = ["paidTier", "paid_tier", "currentTier", "current_tier"].into_iter().map(|key| &data[key]).chain(allowed.and_then(Value::as_array).into_iter().flatten().filter(|t| t["isDefault"] == true || t["is_default"] == true)).filter_map(|t| t["id"].as_str()).find(|id| valid(id)).unwrap_or("");
+    for key in ["ineligibleTiers", "ineligible_tiers"] {
+        if let Some(denials) = data.get(key) {
+            let denials = denials.as_array().ok_or_else(|| anyhow::anyhow!("Invalid Antigravity eligibility response"))?;
+            for denial in denials {
+                let id = denial.get("tierId").or_else(|| denial.get("tier_id")).and_then(Value::as_str).unwrap_or("");
+                let reason = denial.get("reasonCode").or_else(|| denial.get("reason_code")).and_then(Value::as_str).unwrap_or("");
+                ensure!(!selected.is_empty() && valid(id) && !id.eq_ignore_ascii_case(selected) && denial.get("tier_id").is_none_or(|v| v == id) && denial.get("reason_code").is_none_or(|v| v == reason) && matches!(reason,"DASHER_USER" | "INELIGIBLE_ACCOUNT" | "NON_USER_ACCOUNT" | "RESTRICTED_AGE" | "RESTRICTED_NETWORK" | "UNKNOWN_LOCATION" | "UNSUPPORTED_CLIENT" | "UNSUPPORTED_LOCATION" | "VALIDATION_REQUIRED"), "Google did not confirm Antigravity access for this account, plan or region");
+            }
+        }
+    }
+    Ok(selected)
 }
 pub async fn enrich(provider: &str, v: Value) -> Result<Value> {
     let c = Client::builder()
@@ -126,24 +148,19 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
                     "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
                 ),
             ))
-            .await
-            .unwrap_or(json!({}));
+            .await;
+            let load = if p == "antigravity" { load? } else { load.unwrap_or(json!({})) };
             let project = extract_project_id(&load).to_owned();
             v["projectId"] = json!(project);
             if p == "antigravity" {
-                let tier = load["allowedTiers"]
-                    .as_array()
-                    .and_then(|ts| ts.iter().find(|t| t["isDefault"] == true))
-                    .and_then(|t| t["id"].as_str())
-                    .unwrap_or("legacy-tier")
-                    .trim()
-                    .to_owned();
+                let tier = antigravity_tier(&load)?;
                 v["providerSpecificData"]["tierId"] = json!(tier);
                 let url = endpoint(
                     "/onboard",
                     "https://cloudcode-pa.googleapis.com/v1internal:onboardUser",
                 );
                 if project.is_empty() {
+                    ensure!(!tier.is_empty(), "Google did not confirm an Antigravity onboarding tier");
                     let mut provisioned = String::new();
                     for attempt in 0..ANTIGRAVITY_ONBOARD_ATTEMPTS {
                         let req = c
@@ -156,6 +173,7 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
                             .body(json!({"tier_id":tier,"metadata":metadata()}).to_string());
                         if let Ok(resp) = read(req).await {
                             if resp["done"] == true {
+                                antigravity_tier(&resp["response"])?;
                                 let pid = extract_project_id(&resp["response"]);
                                 if !pid.is_empty() {
                                     provisioned = pid.to_owned();
@@ -172,32 +190,9 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
                             tokio::time::sleep(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_POLL_MS)).await;
                         }
                     }
-                    if !provisioned.is_empty() {
-                        v["projectId"] = json!(provisioned);
-                    }
-                } else {
-                    let c = c.clone();
-                    let token = access.clone();
-                    tokio::spawn(async move {
-                        for _ in 0..ANTIGRAVITY_ONBOARD_ATTEMPTS {
-                            let result = read(
-                                c.post(&url)
-                                    .bearer_auth(&token)
-                                    .header("Content-Type", "application/json")
-                                    .header("User-Agent", "antigravity/hub/2.24.0 darwin/arm64")
-                                    .header("x-request-source", "local")
-                                    .timeout(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_TIMEOUT_MS))
-                                    .body(json!({"tier_id":tier,"metadata":metadata()}).to_string()),
-                            )
-                            .await;
-                            match result {
-                                Ok(v) if v["done"] == true => break,
-                                Err(_) => break,
-                                _ => {}
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_POLL_MS)).await;
-                        }
-                    });
+                    ensure!(!provisioned.is_empty(), "Antigravity did not confirm a Google Cloud project");
+                    v["projectId"] = json!(provisioned);
+
                 }
             }
         }
@@ -404,4 +399,12 @@ mod tests {
         assert!(saw_tier_id.load(std::sync::atomic::Ordering::SeqCst));
         task.abort();
     }
+}
+
+#[test]
+fn antigravity_rejects_denial_for_selected_tier() {
+    let mut response = json!({"currentTier":{"id":"free-tier"},"ineligibleTiers":[{"tierId":"paid-tier","reasonCode":"INELIGIBLE_ACCOUNT"}]});
+    assert_eq!(antigravity_tier(&response).unwrap(), "free-tier");
+    response["ineligibleTiers"][0]["tierId"] = json!("FREE-TIER");
+    assert!(antigravity_tier(&response).is_err());
 }
