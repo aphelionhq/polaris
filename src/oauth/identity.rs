@@ -161,38 +161,32 @@ async fn enrich_with(c: &Client, p: &str, mut v: Value, test_base: Option<&str>)
                 );
                 if project.is_empty() {
                     ensure!(!tier.is_empty(), "Google did not confirm an Antigravity onboarding tier");
-                    let mut provisioned = String::new();
-                    for attempt in 0..ANTIGRAVITY_ONBOARD_ATTEMPTS {
-                        let req = c
-                            .post(&url)
-                            .bearer_auth(&access)
-                            .header("Content-Type", "application/json")
-                            .header("User-Agent", "antigravity/hub/2.24.0 darwin/arm64")
-                            .header("x-request-source", "local")
-                            .timeout(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_TIMEOUT_MS))
-                            .body(json!({"tier_id":tier,"metadata":metadata()}).to_string());
-                        if let Ok(resp) = read(req).await {
-                            if resp["done"] == true {
-                                antigravity_tier(&resp["response"])?;
-                                let pid = extract_project_id(&resp["response"]);
-                                if !pid.is_empty() {
-                                    provisioned = pid.to_owned();
-                                } else {
-                                    let top = extract_project_id(&resp);
-                                    if !top.is_empty() {
-                                        provisioned = top.to_owned();
-                                    }
-                                }
-                                break;
+                    let auth = |req: RequestBuilder| req.bearer_auth(&access)
+                        .header("User-Agent", "antigravity/hub/2.24.0 darwin/arm64")
+                        .header("x-request-source", "local");
+                    let mut op = tokio::time::timeout(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_TIMEOUT_MS), async {
+                        let mut op = read(auth(c.post(&url)).header("Content-Type", "application/json")
+                            .body(json!({"tierId":tier,"metadata":metadata()}).to_string())).await?;
+                        if op["done"] != true {
+                            let name = op["name"].as_str().unwrap_or("").trim_start_matches('/');
+                            let name = name.strip_prefix("v1internal/").unwrap_or(name);
+                            ensure!(name.len() <= 512 && name.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:~-".contains(&b))), "Invalid Antigravity operation name");
+                            let mut poll_url = reqwest::Url::parse(&url)?;
+                            poll_url.set_path(&format!("/v1internal/{name}"));
+                            for _ in 0..ANTIGRAVITY_ONBOARD_ATTEMPTS {
+                                tokio::time::sleep(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_POLL_MS)).await;
+                                op = read(auth(c.get(poll_url.clone()))).await?;
+                                if op["done"] == true { break; }
                             }
                         }
-                        if attempt + 1 < ANTIGRAVITY_ONBOARD_ATTEMPTS {
-                            tokio::time::sleep(std::time::Duration::from_millis(ANTIGRAVITY_ONBOARD_POLL_MS)).await;
-                        }
-                    }
+                        Ok::<_, anyhow::Error>(op)
+                    }).await??;
+                    ensure!(op["done"] == true && op["error"].is_null(), "Antigravity project setup did not complete");
+                    let response = op["response"].take();
+                    antigravity_tier(&response)?;
+                    let provisioned = extract_project_id(&response);
                     ensure!(!provisioned.is_empty(), "Antigravity did not confirm a Google Cloud project");
                     v["projectId"] = json!(provisioned);
-
                 }
             }
         }
@@ -380,7 +374,7 @@ mod tests {
             .route("/onboard", post(move |Json(body): Json<Value>| {
                 let flag = flag.clone();
                 async move {
-                    if body["tier_id"].as_str() == Some("standard-tier") {
+                    if body["tierId"].as_str() == Some("standard-tier") {
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     Json(json!({
