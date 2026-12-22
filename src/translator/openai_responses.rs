@@ -14,7 +14,7 @@ use crate::translator::{ResponsesToolCallState, TranslateState};
 
 pub(crate) type NamespaceTools = std::collections::HashMap<String, (String, String, bool)>;
 
-pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
+pub(crate) fn flatten_namespace_tools(body: &mut Value) -> Result<NamespaceTools, &'static str> {
     use std::collections::{HashMap, HashSet};
     let mut map = NamespaceTools::new();
     let mut aliases = HashMap::new();
@@ -46,6 +46,10 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
             let custom = tool["type"] == "custom";
             if !custom && tool["type"] != "function" { continue; }
             let wire = alias(ns, name);
+            if let Some((_, _, previous_custom)) = map.get(&wire) {
+                if *previous_custom != custom { return Err("Conflicting namespaced tool types"); }
+                continue;
+            }
             if map.insert(wire.clone(), (ns.to_owned(), name.to_owned(), custom)).is_none() {
                 let mut tool = tool.clone();
                 tool["name"] = json!(wire);
@@ -85,13 +89,18 @@ pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
         }
     }
     if let Some(choice) = body.get_mut("tool_choice") {
+        let custom = choice["type"] == "custom";
+        let namespaced = choice.get("namespace").is_some();
         rewrite(choice, &mut alias);
-        if choice["type"] == "custom" { choice["type"] = json!("function"); }
+        if namespaced && !choice["name"].as_str().and_then(|name| map.get(name)).is_some_and(|(_, _, kind)| *kind == custom) {
+            return Err("Invalid namespaced tool choice");
+        }
+        if custom { choice["type"] = json!("function"); }
     }
     if let Some(obj) = body.as_object_mut() && (!flat.is_empty() || obj.contains_key("tools")) {
         obj.insert("tools".into(), Value::Array(flat));
     }
-    map
+    Ok(map)
 }
 
 pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
@@ -123,7 +132,7 @@ fn namespace_alias_matches_history_choice_and_final_event() {
         "tools": [{"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}],
         "tool_choice": {"type":"function","namespace":"files","name":"read"}
     });
-    let map = flatten_namespace_tools(&mut body);
+    let map = flatten_namespace_tools(&mut body).unwrap();
     let name = &body["tools"][0]["name"];
     assert_ne!(name, "read");
     assert_eq!(body["input"][0]["name"], *name);

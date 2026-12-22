@@ -1151,7 +1151,12 @@ pub async fn handle_chat_core(
     });
     let mut request_body = options.body.clone();
     let namespace_tools = if source_format == FORMAT_OPENAI_RESPONSES && source_format != target_format && !passthrough {
-        crate::translator::openai_responses::flatten_namespace_tools(&mut request_body)
+        match crate::translator::openai_responses::flatten_namespace_tools(&mut request_body) {
+            Ok(map) => map,
+            Err(message) => return ChatCoreResult::Error {
+                status: 400, message: message.into(), headers: vec![], retry_after: None,
+            },
+        }
     } else {
         Default::default()
     };
