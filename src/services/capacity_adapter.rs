@@ -269,10 +269,33 @@ pub fn strip_history_for_context(body: &Value, context_window: Option<u64>) -> V
         ends.push(i);
     }
     let Some(last) = rest.iter().rposition(|m| is_assistant(m)) else { return body.clone(); };
+    let mut calls = std::collections::HashMap::new();
+    let mut exchanges = Vec::new();
+    for (idx, msg) in rest.iter().enumerate() {
+        let mut track = |call: Option<&str>, result: Option<&str>| {
+            if let Some(id) = call { calls.insert(id.to_owned(), idx); }
+            if let Some(start) = result.and_then(|id| calls.get(id)) { exchanges.push((*start, idx)); }
+        };
+        track(
+            msg["call_id"].as_str().filter(|_| is_call(msg)),
+            msg["tool_call_id"].as_str().or_else(|| msg["call_id"].as_str().filter(|_| is_result(msg))),
+        );
+        for call in msg["tool_calls"].as_array().into_iter().flatten() {
+            track(call["id"].as_str(), None);
+        }
+        for block in content_of(msg).as_array().into_iter().flatten() {
+            track(block["id"].as_str().filter(|_| block["type"] == "tool_use"), block["tool_use_id"].as_str());
+        }
+    }
     let mut tail_start = last + 1;
     let end = ends.partition_point(|e| *e <= last);
     if ends[end] > tail_start || rest.get(tail_start).is_some_and(|m| is_result(m)) {
         tail_start = end.checked_sub(1).map_or(0, |prev| ends[prev]);
+    }
+    for &(call, result) in exchanges.iter().rev() {
+        if call < tail_start && result >= tail_start {
+            tail_start = ends.partition_point(|end| *end <= call).checked_sub(1).map_or(0, |prev| ends[prev]);
+        }
     }
     let older = &rest[..tail_start];
     let tail = &rest[tail_start..];
@@ -280,7 +303,8 @@ pub fn strip_history_for_context(body: &Value, context_window: Option<u64>) -> V
     let tail_len = system_len + tail.iter().map(|m| len(m)).sum::<usize>();
     let head = loop {
         let head = keep.checked_sub(1).map_or(0, |prev| ends[prev]);
-        if keep == 0 || (tail_len + older[..head].iter().map(|m| len(m)).sum::<usize>()) as f64 <= budget { break head; }
+        let splits_exchange = exchanges.iter().any(|&(call, result)| call < head && result >= head);
+        if keep == 0 || (!splits_exchange && (tail_len + older[..head].iter().map(|m| len(m)).sum::<usize>()) as f64 <= budget) { break head; }
         keep -= 1;
     };
     if head == older.len() {
