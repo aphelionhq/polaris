@@ -1,6 +1,6 @@
 //! ChatGPT "Sign in with ChatGPT" (SIWC) plan-usage executor.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 pub const CHATGPT_ISSUER: &str = "https://auth.openai.com";
 pub const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";

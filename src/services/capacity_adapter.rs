@@ -235,32 +235,54 @@ pub fn strip_history_for_context(body: &Value, context_window: Option<u64>) -> V
         return body.clone();
     }
     let is_system = |m: &Value| matches!(m["role"].as_str(), Some("system" | "developer"));
-    let is_assistant = |m: &Value| matches!(m["role"].as_str(), Some("assistant" | "model"));
+    let is_call = |m: &Value| {
+        matches!(m["type"].as_str(), Some("function_call" | "custom_tool_call"))
+            || m["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+            || content_of(m).as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "tool_use" || b.get("functionCall").is_some()))
+    };
+    let is_result = |m: &Value| {
+        matches!(m["role"].as_str(), Some("tool" | "function"))
+            || matches!(m["type"].as_str(), Some("function_call_output" | "custom_tool_call_output"))
+            || content_of(m).as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result" || b.get("functionResponse").is_some()))
+    };
+    let is_assistant = |m: &Value| matches!(m["role"].as_str(), Some("assistant" | "model")) || is_call(m);
     let system: Vec<&Value> = arr.iter().filter(|m| is_system(m)).collect();
     let rest: Vec<&Value> = arr.iter().filter(|m| !is_system(m)).collect();
-    if rest.is_empty() {
+    let budget = context_window.filter(|w| *w > 0).unwrap_or(200_000) as f64 * 0.8 * CHARS_PER_TOKEN;
+    let len = |m: &Value| block_len(content_of(m)) + block_len(&m["output"]) + block_len(&m["arguments"]);
+    let system_len = block_len(&body["instructions"]) + block_len(&body["system"]) + system.iter().map(|m| len(m)).sum::<usize>();
+    if (system_len + rest.iter().map(|m| len(m)).sum::<usize>()) as f64 <= budget {
         return body.clone();
     }
-    let Some(last_assistant) = rest.iter().rposition(|m| is_assistant(m)) else {
-        return body.clone();
+    // Keep a call run and its results together at both cut points.
+    let mut ends = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let start = i;
+        i += 1;
+        if is_assistant(rest[start]) || rest[start]["type"] == "reasoning" {
+            while i < rest.len() && (is_assistant(rest[i]) || rest[i]["type"] == "reasoning") { i += 1; }
+            if rest[start..i].iter().any(|m| is_call(m)) {
+                while i < rest.len() && is_result(rest[i]) { i += 1; }
+            }
+        }
+        ends.push(i);
+    }
+    let Some(last) = rest.iter().rposition(|m| is_assistant(m)) else { return body.clone(); };
+    let mut tail_start = last + 1;
+    let end = ends.partition_point(|e| *e <= last);
+    if ends[end] > tail_start || rest.get(tail_start).is_some_and(|m| is_result(m)) {
+        tail_start = end.checked_sub(1).map_or(0, |prev| ends[prev]);
+    }
+    let older = &rest[..tail_start];
+    let tail = &rest[tail_start..];
+    let mut keep = ends.partition_point(|e| *e < HEAD_KEEP).saturating_add(1).min(ends.partition_point(|e| *e <= tail_start));
+    let tail_len = system_len + tail.iter().map(|m| len(m)).sum::<usize>();
+    let head = loop {
+        let head = keep.checked_sub(1).map_or(0, |prev| ends[prev]);
+        if keep == 0 || (tail_len + older[..head].iter().map(|m| len(m)).sum::<usize>()) as f64 <= budget { break head; }
+        keep -= 1;
     };
-    let older = &rest[..=last_assistant];
-    let tail = &rest[last_assistant + 1..];
-    let budget = context_window.filter(|w| *w > 0).unwrap_or(200_000) as f64
-        * 0.8
-        * CHARS_PER_TOKEN;
-
-    let mut head = older.len().min(HEAD_KEEP);
-    let mut total: f64 = system
-        .iter()
-        .chain(&older[..head])
-        .chain(tail)
-        .map(|m| block_len(content_of(m)) as f64)
-        .sum();
-    while total > budget && head > 0 {
-        head -= 1;
-        total -= block_len(content_of(older[head])) as f64;
-    }
     if head == older.len() {
         return body.clone();
     }
