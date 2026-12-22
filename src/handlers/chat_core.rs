@@ -89,7 +89,7 @@ pub struct ChatCoreOptions {
     pub user_agent: Option<String>,
     pub client_tool: Option<String>,
     pub provider_session_id: Option<String>,
-    pub replay: Option<crate::services::claude_thinking_store::ReplayContext>,
+    pub replay: Option<crate::services::replay::ReplayContext>,
     /// Upper bound for upstream response headers. Exceeding it returns status 504.
     pub first_response_timeout: Option<std::time::Duration>,
     pub token_saver: Option<TokenSaverConfig>,
@@ -1088,6 +1088,47 @@ async fn try_refresh_and_retry(
     executor.execute(retry_req).await.ok()
 }
 
+/// Let the replay store read a copy of the provider response. The client gets the original bytes.
+async fn observe_replay(body: ExecutorBody, headers: &[(String, String)], replay: Arc<crate::services::replay::ReplayScope>) -> ExecutorBody {
+    match body {
+        ExecutorBody::Json(value) => {
+            let mut observer = replay.observer(true);
+            observer.push(value.to_string().as_bytes());
+            if let Some(turn) = observer.finish() { replay.remember(turn).await; }
+            ExecutorBody::Json(value)
+        }
+        ExecutorBody::Bytes(bytes) => {
+            let json = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+            let mut observer = replay.observer(json);
+            if let Some(turn) = observer.push(&bytes).or_else(|| observer.finish()) { replay.remember(turn).await; }
+            ExecutorBody::Bytes(bytes)
+        }
+        ExecutorBody::Stream(mut upstream) => {
+            let json = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("application/json"));
+            let mut observer = replay.observer(json);
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                loop {
+                    let item = tokio::select! {
+                        _ = tx.closed() => break,
+                        item = upstream.recv() => item,
+                    };
+                    // Save before the last event leaves, so a fast next turn finds this one.
+                    let turn = match &item {
+                        Some(Ok(chunk)) => observer.push(chunk),
+                        Some(Err(_)) => None,
+                        None => observer.finish(),
+                    };
+                    if let Some(turn) = turn { replay.remember(turn).await; }
+                    let Some(item) = item else { break };
+                    if tx.send(item).await.is_err() { break; }
+                }
+            });
+            ExecutorBody::Stream(rx)
+        }
+    }
+}
+
 /// Core chat handler: source-format detection, request translation, executor dispatch,
 /// 401/403 token refresh + retry, and streaming/non-streaming response translation.
 pub async fn handle_chat_core(
@@ -1150,14 +1191,23 @@ pub async fn handle_chat_core(
     let passthrough = options.client_tool.as_deref().is_some_and(|client| {
         crate::services::client_detector::is_native_passthrough(client, &options.provider)
     });
+    // Registry alias -> wire id (e.g. gemini-3.1-pro-high -> gemini-pro-agent), antigravity only.
+    let wire_model = if options.provider == "antigravity" {
+        strip_thinking_suffix(&crate::providers::upstream_model_id(&options.provider, &options.model, &options.body)).to_string()
+    } else { upstream_model.clone() };
+    let mut replay = crate::services::replay::ReplayScope::new(crate::services::replay::ScopeInput {
+        provider: &options.provider, model: &wire_model, source: &source_format, target: &target_format,
+        body: &options.body, credentials: &options.credentials, client_tool: options.client_tool.as_deref(),
+        context: options.replay.as_ref(),
+    });
+    replay.isolate(&mut options.body).await;
     let mut translated_body = if passthrough {
         let mut body = options.body.clone();
         if target_format == FORMAT_CLAUDE {
-            crate::translator::claude::normalize_claude_passthrough_with_connection(
+            crate::translator::claude::normalize_claude_passthrough(
                 &mut body,
                 &upstream_model,
                 &options.provider,
-                Some(options.credentials.connection_id.as_str()).filter(|s| !s.is_empty()),
             );
         }
         body
@@ -1177,8 +1227,7 @@ pub async fn handle_chat_core(
         // stripped from body.model; the executor still derives thinking from the registry id.
         // ponytail: antigravity only for now; other providers already map inside their executors.
         if options.provider == "antigravity" {
-            let wire = crate::providers::upstream_model_id(&options.provider, &options.model, &options.body);
-            obj.insert("model".to_string(), json!(strip_thinking_suffix(&wire)));
+            obj.insert("model".to_string(), json!(wire_model));
         }
         if stream && source_format == FORMAT_CLAUDE && target_format == FORMAT_OPENAI {
             obj.entry("stream_options").or_insert_with(|| json!({"include_usage": true}));
@@ -1295,6 +1344,12 @@ pub async fn handle_chat_core(
         .filter_map(|p| p["turns"].as_array()).flatten().cloned().collect();
     crate::services::rtk_system_inject::inject_chat_turns(&mut translated_body, &target_format, &turns);
 
+    // Restore after every prompt and tool transform, so changed history cannot match an old turn.
+    if !(options.provider == "antigravity" && crate::executors::is_antigravity_image_model(&options.model)) {
+        replay.prepare(&mut translated_body).await;
+    }
+    let replay = Arc::new(replay);
+
     let exec_req = ExecutorRequest {
         provider: options.provider.clone(),
         model: options.model.clone(),
@@ -1302,8 +1357,8 @@ pub async fn handle_chat_core(
         stream,
         client_requested_streaming: client_requested_stream,
         credentials: options.credentials.clone(),
-        provider_session_id: options.provider_session_id.clone().or_else(|| crate::services::systemone_router::client_session_id(&Default::default(), &options.body)),
-        replay: options.replay.clone(),
+        provider_session_id: options.provider_session_id.clone(),
+        replay: Some(Arc::clone(&replay)),
         client_tool: options.client_tool.clone(),
     };
 
@@ -1409,6 +1464,10 @@ pub async fn handle_chat_core(
             headers,
             retry_after,
         };
+    }
+
+    if replay.observes() && resp_format == target_format {
+        provider_resp.body = observe_replay(provider_resp.body, &provider_resp.headers, Arc::clone(&replay)).await;
     }
 
     if fold_forced && let ExecutorBody::Stream(_) | ExecutorBody::Bytes(_) = &provider_resp.body {

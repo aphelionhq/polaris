@@ -782,15 +782,7 @@ fn build_gemini_core(model: &str, body: &Value, is_cli_or_ag: bool) -> Value {
             }
             role::ASSISTANT => {
                 let mut parts: Vec<Value> = Vec::new();
-                if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
-                    if !rc.is_empty() {
-                        parts.push(json!({
-                            "text": rc,
-                            "thought": true,
-                            "thoughtSignature": defaults::DEFAULT_THINKING_GEMINI_CLI_SIGNATURE
-                        }));
-                    }
-                }
+                // Signed parts are restored by services::replay once the whole turn is normalized.
                 if let Some(c) = msg.get("content") {
                     parts.extend(convert_openai_content_to_gemini_parts(c));
                 }
@@ -807,20 +799,11 @@ fn build_gemini_core(model: &str, body: &Value, is_cli_or_ag: bool) -> Value {
                             _ => json!({}),
                         };
                         let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
-                        let stored_sig = (!tc_id.is_empty())
-                            .then(|| crate::services::thought_signature_store::get_thought_signature(tc_id, None, None))
-                            .flatten();
-                        let sig = stored_sig
-                            .as_deref()
-                            .unwrap_or(defaults::DEFAULT_THINKING_GEMINI_CLI_SIGNATURE);
                         let mut fc_obj = json!({ "name": name, "args": args });
                         if !tc_id.is_empty() {
                             fc_obj["id"] = json!(tc_id);
                         }
-                        parts.push(json!({
-                            "functionCall": fc_obj,
-                            "thoughtSignature": sig
-                        }));
+                        parts.push(json!({ "functionCall": fc_obj }));
                     }
                 }
                 if !parts.is_empty() {

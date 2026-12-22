@@ -108,8 +108,7 @@ impl Executor for HttpExecutor {
             };
             let provider_name = req.provider.clone();
             let available_account_count = req.credentials.available_account_count;
-            let session_id = req.body.get("request").and_then(|r| r.get("sessionId")).and_then(|v| v.as_str()).map(str::to_owned);
-            let replay = req.replay.clone().zip(connection_id.clone()).zip(req.provider_session_id.clone());
+            let replay = req.replay.clone();
             let active_client = proxy_client.as_ref().unwrap_or(&self.client);
             let mut exec_req = crate::executors::ExecutorRequest {
                 provider: req.provider,
@@ -125,15 +124,35 @@ impl Executor for HttpExecutor {
                 raw_headers: req.credentials.raw_headers,
             };
             let buffers_json = !req.client_requested_streaming;
-            if provider_name == "claude" && let Some(((context, connection), session)) = &replay {
-                context.restore_claude(connection, session, &model, &mut exec_req.body).await;
-            }
             let mut codex_overload_attempt = 0usize;
+            let mut codex_recovered = false;
+            let invalid_reasoning = || ExecutorResponse {
+                status: 400,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: ExecutorBody::Json(serde_json::json!({
+                    "error": { "type": "invalid_request_error", "code": crate::executors::codex::INVALID_REASONING, "message": crate::executors::codex::INVALID_REASONING }
+                })),
+                url: None,
+                response_format: None,
+            };
             let (mut response, codex_prefix) = loop {
                 let resp = crate::executors::execute(active_client, exec_req.clone())
                     .await
                     .map_err(|e| e.to_string())?;
                 let st = resp.status().as_u16();
+                if provider_name == "codex" && st == 400 {
+                    let head: Vec<(String, String)> = resp.headers().iter()
+                        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string()))).collect();
+                    let url = (!relay).then(|| resp.url().to_string());
+                    let raw = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                    let error: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+                    let refused = crate::executors::codex::rejected_reasoning(if error["error"].is_null() { &error } else { &error["error"] });
+                    if refused && let Some(body) = codex_retry_body(&replay, &exec_req.body, &mut codex_recovered).await {
+                        exec_req.body = body;
+                        continue;
+                    }
+                    return Ok(ExecutorResponse { status: st, headers: head, body: ExecutorBody::Bytes(raw), url, response_format: None });
+                }
                 if provider_name == "codex"
                     && req.stream
                     && (200..300).contains(&st)
@@ -164,6 +183,13 @@ impl Executor for HttpExecutor {
                                 response_format: None,
                             });
                         }
+                        crate::executors::codex::CodexPeekResult::InvalidReasoning => {
+                            if let Some(body) = codex_retry_body(&replay, &exec_req.body, &mut codex_recovered).await {
+                                exec_req.body = body;
+                                continue;
+                            }
+                            return Ok(invalid_reasoning());
+                        }
                         crate::executors::codex::CodexPeekResult::Timeout(message) => {
                             return Ok(ExecutorResponse {
                                 status: 504,
@@ -193,7 +219,7 @@ impl Executor for HttpExecutor {
                 let raw_err = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
                 let err_txt = String::from_utf8_lossy(&raw_err);
                 if let Some(recovery_body) =
-                    crate::services::claude_thinking_store::build_thinking_recovery_body(&err_txt, &exec_req.body)
+                    match &replay { Some(scope) => scope.claude_recovery(&err_txt, &exec_req.body).await, None => None }
                 {
                     tracing::warn!("claude | retrying once after stripping rejected stored thinking blocks");
                     exec_req.body = recovery_body;
@@ -308,21 +334,15 @@ impl Executor for HttpExecutor {
                 let (tx, rx) = tokio::sync::mpsc::channel(16);
                 tokio::spawn(async move {
                     let mut response = response;
-                    let is_antigravity = provider_name == "antigravity";
-                    let is_claude_ok = provider_name == "claude" && (200..300).contains(&status);
-                    let mut claude_asm = is_claude_ok
-                        .then(crate::services::claude_thinking_store::ClaudeSseThinkingAssembler::default);
-                    let mut ag_sig_buf = Vec::new();
                     if let Some(prefix) = codex_prefix
                         && tx.send(Ok(prefix)).await.is_err()
                     {
                         return;
                     }
-                    if let Some(first) = first_ag_chunk {
-                        record_ag_sse_signatures(&mut ag_sig_buf, &first, session_id.as_deref(), &model);
-                        if !first.is_empty() && tx.send(Ok(first)).await.is_err() {
-                            return;
-                        }
+                    if let Some(first) = first_ag_chunk
+                        && tx.send(Ok(first)).await.is_err()
+                    {
+                        return;
                     }
                     let mut decoder = bedrock_stream
                         .then(|| crate::executors::bedrock::Decoder::new(bedrock_xai));
@@ -351,12 +371,6 @@ impl Executor for HttpExecutor {
                         };
                         match next_chunk {
                             Ok(Some(bytes)) => {
-                                if is_antigravity {
-                                    record_ag_sse_signatures(&mut ag_sig_buf, &bytes, session_id.as_deref(), &model);
-                                }
-                                if let Some(asm) = claude_asm.as_mut() {
-                                    asm.push(&bytes);
-                                }
                                 let bytes = if let Some(decoder) = decoder.as_mut() {
                                     match decoder.push(&bytes) {
                                         Ok(bytes) => bytes,
@@ -496,11 +510,6 @@ impl Executor for HttpExecutor {
                                         let _ = tx.send(Ok(tail)).await;
                                     }
                                 }
-                                if let Some(asm) = claude_asm.take() {
-                                    if let Some(((context, connection), session)) = &replay {
-                                        context.remember_claude(connection, session, &model, &asm.into_content()).await;
-                                    }
-                                }
                                 break;
                             }
                             Err(e) => {
@@ -513,26 +522,6 @@ impl Executor for HttpExecutor {
                 ExecutorBody::Stream(rx)
             } else {
                 let raw = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
-                if provider_name == "antigravity"
-                    && (200..300).contains(&status)
-                    && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-                {
-                    crate::services::thought_signature_store::record_signatures_from_response_json(
-                        &parsed,
-                        session_id.as_deref(),
-                        Some(&model),
-                    );
-                }
-                if provider_name == "claude"
-                    && (200..300).contains(&status)
-                    && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-                {
-                    if let Some(((context, connection), session)) = &replay
-                        && let Some(content) = parsed["content"].as_array()
-                    {
-                        context.remember_claude(connection, session, &model, content).await;
-                    }
-                }
                 if trae_ok {
                     ExecutorBody::Bytes(crate::executors::trae::decode_non_stream(&raw, &model))
                 } else if windsurf_ok {
@@ -579,29 +568,19 @@ impl Executor for HttpExecutor {
     }
 }
 
-fn record_ag_sse_signatures(buf: &mut Vec<u8>, chunk: &[u8], session_id: Option<&str>, model: &str) {
-    if chunk.is_empty() {
-        return;
+/// One retry without the encrypted reasoning Codex refused. Compaction requests are left alone.
+async fn codex_retry_body(
+    replay: &Option<std::sync::Arc<crate::services::replay::ReplayScope>>,
+    body: &serde_json::Value,
+    recovered: &mut bool,
+) -> Option<serde_json::Value> {
+    if *recovered || body["_compact"] == true {
+        return None;
     }
-    buf.extend_from_slice(chunk);
-    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-        let line: Vec<u8> = buf.drain(..=pos).collect();
-        let text = String::from_utf8_lossy(&line);
-        let trimmed = text.trim();
-        let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
-            continue;
-        };
-        if data.is_empty() || data == "[DONE]" || !data.contains("thoughtSignature") {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-            crate::services::thought_signature_store::record_signatures_from_response_json(
-                &v,
-                session_id,
-                Some(model),
-            );
-        }
-    }
+    let body = replay.as_ref()?.codex_recovery(body).await?;
+    *recovered = true;
+    tracing::warn!("codex | retrying once without rejected encrypted reasoning");
+    Some(body)
 }
 
 async fn handle_google_ai_plan_response(

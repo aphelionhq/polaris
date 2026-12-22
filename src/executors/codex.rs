@@ -280,6 +280,7 @@ const CODEX_SSE_HEARTBEAT_TYPES: &[&str] = &["keepalive"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapFrameKind {
+    InvalidReasoning,
     Comment,
     Heartbeat,
     Handshake,
@@ -292,7 +293,22 @@ pub enum CodexPeekResult {
     Overload { message: String, account_fallback: bool },
     Timeout(String),
     Stream { buffered: Vec<u8>, response: reqwest::Response },
+    /// The provider refused encrypted reasoning before producing output.
+    InvalidReasoning,
     Error(String),
+}
+
+pub const INVALID_REASONING: &str = "invalid_encrypted_content";
+
+/// True when an error body says encrypted reasoning belongs elsewhere or cannot be read.
+pub fn rejected_reasoning(error: &Value) -> bool {
+    if error["code"] == INVALID_REASONING { return true; }
+    let Some(message) = error.as_str().or_else(|| error["message"].as_str()) else { return false };
+    let message: String = message.chars().take(2000).collect::<String>().to_ascii_lowercase();
+    ["encrypted content", "encrypted_content"].iter().filter_map(|p| message.find(p).map(|at| &message[at + p.len()..])).any(|rest| {
+        ["could not be verified", "could not be decrypted", "was not issued to this caller"].iter()
+            .any(|p| rest.find(p).is_some_and(|at| at <= 200))
+    })
 }
 
 pub fn split_sse_frames(pending: &mut String, decoded: &str) -> Vec<String> {
@@ -390,6 +406,9 @@ pub fn classify_bootstrap_frame(frame: &str) -> BootstrapFrameKind {
             .get("error")
             .or_else(|| (payload.get("type").and_then(Value::as_str) == Some("error")).then_some(&payload))
     };
+    if error_body.is_some_and(rejected_reasoning) {
+        return BootstrapFrameKind::InvalidReasoning;
+    }
     if error_body.is_some() || event_type == "error" || event_type == "response.failed" {
         if let Some(matched) = codex_overload_pattern(error_body) {
             let message = error_body
@@ -483,6 +502,7 @@ pub(crate) async fn peek_startup_overload(
                                 account_fallback,
                             };
                         }
+                        BootstrapFrameKind::InvalidReasoning => return CodexPeekResult::InvalidReasoning,
                         BootstrapFrameKind::Comment | BootstrapFrameKind::Heartbeat => {
                             if started.elapsed().as_millis() as u64 >= CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS {
                                 release = true;
@@ -509,6 +529,9 @@ pub(crate) async fn peek_startup_overload(
                 }
             }
             Ok(None) => {
+                if matches!(classify_bootstrap_frame(&pending), BootstrapFrameKind::InvalidReasoning) {
+                    return CodexPeekResult::InvalidReasoning;
+                }
                 if !pending.trim().is_empty()
                     && let BootstrapFrameKind::Overload { matched, message } =
                         classify_bootstrap_frame(&pending)

@@ -230,9 +230,7 @@ pub fn translate_request(
         if tgt == FORMAT_CLAUDE {
             crate::translator::claude::prepare_claude_passthrough_thinking(
                 &mut result,
-                model,
                 provider,
-                credentials.and_then(|c| c.get("connectionId").and_then(Value::as_str)),
             );
         }
         return result;
@@ -256,12 +254,6 @@ pub fn translate_request(
                     }
                 }
             }
-            crate::translator::claude::restore_claude_thinking_in_body(
-                &mut out,
-                model,
-                "claude",
-                credentials.and_then(|c| c.get("connectionId").and_then(Value::as_str)),
-            );
         }
         return out;
     }

@@ -295,89 +295,105 @@ pub async fn schema_version(pool: &PgPool) -> Result<i64> {
     Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
 }
 
-// Replay entries are disposable. Missing key, invalid scope, or corrupt data are cache misses.
+// ---- reasoning replay ----
+// Entries are disposable: a wrong key, tampered row or expired entry is a cache miss.
+
+const REPLAY_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 const REPLAY_MAX_BYTES: usize = 3 * 1024 * 1024;
+const REPLAY_MAX_ROWS: i64 = 30_000;
+const REPLAY_MAX_TOTAL: i64 = 128 * 1024 * 1024;
 
-fn replay_key(scope: &[&str], kind: &str, id: &str) -> Option<String> {
-    if scope.is_empty() || scope.iter().any(|s| s.trim().is_empty()) || kind.is_empty() || id.is_empty() {
-        return None;
-    }
-    let tuple = serde_json::to_vec(&(scope, kind, id)).ok()?;
-    let hash = ring::digest::digest(&ring::digest::SHA256, &tuple);
-    Some(hash.as_ref().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-pub async fn read_replay(pool: &PgPool, secret: &[u8; 32], scope: &[&str], kind: &str, id: &str) -> Option<Value> {
-    let key = replay_key(scope, kind, id)?;
-    let (expires, payload): (i64, String) = sqlx::query_as(
-        "SELECT expiresat, payload FROM thinkingcache WHERE key = $1 AND expiresat > $2 AND octet_length(payload) <= $3",
+pub async fn read_replay(pool: &PgPool, secret: &[u8; 32], keys: &[String]) -> Result<std::collections::HashMap<String, Value>> {
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT key, expiresat, payload FROM thinkingcache WHERE key = ANY($1) AND expiresat > $2",
     )
-    .bind(&key)
+    .bind(keys)
     .bind(Utc::now().timestamp())
-    .bind(REPLAY_MAX_BYTES as i32)
-    .fetch_optional(pool).await.ok()??;
-    let plain = crate::crypto::decrypt_with(secret, &payload)?;
-    let (bound_key, bound_expiry, value): (String, i64, Value) = serde_json::from_str(&plain).ok()?;
-    (bound_key == key && bound_expiry == expires).then_some(value)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(key, expires, payload)| {
+            // The key and expiry are sealed with the value, so a row cannot be moved to another scope.
+            let plain = crate::crypto::decrypt_with(secret, &payload)?;
+            let (bound_key, bound_expiry, value): (String, i64, Value) = serde_json::from_str(&plain).ok()?;
+            (bound_key == key && bound_expiry == expires).then_some((key, value))
+        })
+        .collect())
 }
 
-pub async fn write_replay(pool: &PgPool, secret: &[u8; 32], scope: &[&str], kind: &str, id: &str, value: &Value) -> Option<()> {
-    let key = replay_key(scope, kind, id)?;
-    let now = Utc::now().timestamp();
-    let expires = now + 7 * 24 * 60 * 60;
-    let plain = serde_json::to_string(&(&key, expires, value)).ok()?;
-    if plain.len() > REPLAY_MAX_BYTES {
-        return None;
+/// Save one completed turn atomically. `None` deletes an entry.
+pub async fn write_replay(pool: &PgPool, secret: &[u8; 32], changes: &[(String, Option<Value>)]) -> Result<()> {
+    let expires = Utc::now().timestamp() + REPLAY_TTL_SECS;
+    let mut sealed = Vec::with_capacity(changes.len());
+    for (key, value) in changes {
+        let payload = match value {
+            None => None,
+            Some(value) => {
+                let plain = serde_json::to_string(&(key, expires, value))?;
+                let payload = crate::crypto::encrypt_with(secret, &plain).ok_or_else(|| anyhow::anyhow!("encryption failed"))?;
+                anyhow::ensure!(payload.len() <= REPLAY_MAX_BYTES, "oversized entry");
+                Some(payload)
+            }
+        };
+        sealed.push((key, payload));
     }
-    let payload = crate::crypto::encrypt_with(secret, &plain)?;
-    if payload.len() > REPLAY_MAX_BYTES {
-        return None;
+    // One lock order for every writer, so two turns with the same signatures cannot deadlock.
+    sealed.sort_by_key(|(key, _)| *key);
+    let mut tx = pool.begin().await?;
+    for (key, payload) in sealed {
+        match payload {
+            None => sqlx::query("DELETE FROM thinkingcache WHERE key = $1").bind(key).execute(&mut *tx).await?,
+            Some(payload) => sqlx::query(
+                "INSERT INTO thinkingcache (key, expiresat, payload) VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO UPDATE SET expiresat = excluded.expiresat, payload = excluded.payload",
+            )
+            .bind(key).bind(expires).bind(payload).execute(&mut *tx).await?,
+        };
     }
-    let mut tx = pool.begin().await.ok()?;
-    // Serialize cache writers so concurrent inserts cannot exceed the storage budget.
-    sqlx::query("SELECT pg_advisory_xact_lock(741905183)").execute(&mut *tx).await.ok()?;
-    sqlx::query("INSERT INTO thinkingcache (key, expiresat, payload) VALUES ($1, $2, $3)
-                 ON CONFLICT (key) DO UPDATE SET expiresat = excluded.expiresat, payload = excluded.payload")
-        .bind(key).bind(expires).bind(payload).execute(&mut *tx).await.ok()?;
-    sqlx::query("DELETE FROM thinkingcache WHERE expiresat <= $1 OR key IN (
-        SELECT key FROM (SELECT key, row_number() OVER recent AS position,
-            sum(octet_length(payload)) OVER recent AS bytes FROM thinkingcache
-            WINDOW recent AS (ORDER BY expiresat DESC, key)) ranked
-        WHERE position > 10000 OR bytes > 33554432)")
-        .bind(now).execute(&mut *tx).await.ok()?;
-    tx.commit().await.ok()
+    tx.commit().await?;
+    // ponytail: prune every 64 writes, so the table can pass its limit by at most 64 turns.
+    static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+        prune_replay(pool).await?;
+    }
+    Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn replay_key_isolates_scope_components() {
-    let base = replay_key(&["api-a", "conn-a", "session-a"], "claude", "turn").unwrap();
-    for scope in [["api-b", "conn-a", "session-a"], ["api-a", "conn-b", "session-a"], ["api-a", "conn-a", "session-b"]] {
-        assert_ne!(replay_key(&scope, "claude", "turn").as_deref(), Some(base.as_str()));
-    }
-    assert!(replay_key(&["api-a", "conn-a", ""], "claude", "turn").is_none());
+/// Remove expired entries, then the oldest ones above the row and size limits.
+pub async fn prune_replay(pool: &PgPool) -> Result<()> {
+    sqlx::query("DELETE FROM thinkingcache WHERE expiresat <= $1").bind(Utc::now().timestamp()).execute(pool).await?;
+    sqlx::query(
+        "DELETE FROM thinkingcache WHERE key IN (
+            SELECT key FROM (SELECT key, row_number() OVER recent AS position,
+                sum(octet_length(payload)) OVER recent AS bytes FROM thinkingcache
+                WINDOW recent AS (ORDER BY expiresat DESC, key)) ranked
+            WHERE position > $1 OR bytes > $2)",
+    )
+    .bind(REPLAY_MAX_ROWS).bind(REPLAY_MAX_TOTAL).execute(pool).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 #[tokio::test]
-async fn replay_roundtrip_is_encrypted_and_scope_bound() {
+async fn replay_rows_are_encrypted_key_bound_and_expire() {
     let pool = test_pool().await;
     let secret = [61; 32];
-    let scope = ["api-a", "conn-a", "session-a"];
     let value = serde_json::json!({"signature":"secret-provider-signed-turn"});
-    write_replay(&pool, &secret, &scope, "claude", "turn", &value).await.unwrap();
-    assert_eq!(read_replay(&pool, &secret, &scope, "claude", "turn").await, Some(value));
-    assert_eq!(read_replay(&pool, &[62; 32], &scope, "claude", "turn").await, None);
-    let other = ["api-b", "conn-a", "session-a"];
-    let other_key = replay_key(&other, "claude", "turn").unwrap();
-    let payload: String = sqlx::query_scalar("SELECT payload FROM thinkingcache")
-        .fetch_one(&pool).await.unwrap();
-    assert!(crate::crypto::is_envelope(&payload));
-    assert!(!payload.contains("secret-provider-signed-turn"));
-    sqlx::query("INSERT INTO thinkingcache (key, expiresat, payload)
-                 SELECT $1, expiresat, payload FROM thinkingcache")
-        .bind(other_key).execute(&pool).await.unwrap();
-    assert_eq!(read_replay(&pool, &secret, &other, "claude", "turn").await, None);
+    let keys = ["a".to_string(), "b".to_string()];
+    write_replay(&pool, &secret, &[(keys[0].clone(), Some(value.clone()))]).await.unwrap();
+    assert_eq!(read_replay(&pool, &secret, &keys).await.unwrap(), std::collections::HashMap::from([(keys[0].clone(), value)]));
+    assert!(read_replay(&pool, &[62; 32], &keys).await.unwrap().is_empty());
+    let payload: String = sqlx::query_scalar("SELECT payload FROM thinkingcache").fetch_one(&pool).await.unwrap();
+    assert!(crate::crypto::is_envelope(&payload) && !payload.contains("secret-provider-signed-turn"));
+    // A row copied onto another key must not decrypt into that scope.
+    sqlx::query("INSERT INTO thinkingcache (key, expiresat, payload) SELECT 'b', expiresat, payload FROM thinkingcache").execute(&pool).await.unwrap();
+    assert!(!read_replay(&pool, &secret, &keys).await.unwrap().contains_key("b"));
+    sqlx::query("UPDATE thinkingcache SET expiresat = 1 WHERE key = 'a'").execute(&pool).await.unwrap();
+    assert!(!read_replay(&pool, &secret, &keys).await.unwrap().contains_key("a"));
+    prune_replay(&pool).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT key FROM thinkingcache").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, ["b"]);
 }
 
 // ---- kv repo ----

@@ -190,7 +190,7 @@ async fn probe_flaky_response(response: Response) -> (Response, bool) {
 
 /// Hooks for credential lookup, persistence, and account failover in `handle_chat`.
 pub trait ChatHooks: Send + Sync {
-    fn replay_context(&self) -> Option<crate::services::claude_thinking_store::ReplayContext> { None }
+    fn replay_context(&self) -> Option<crate::services::replay::ReplayContext> { None }
     fn filter_adapter_models<'a>(&'a self, augmented: Vec<String>, _original: &'a [String]) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move { augmented })
     }
@@ -638,7 +638,7 @@ async fn handle_chat_nested(
                 user_agent: user_agent.clone(),
                 client_tool: client_tool.clone(),
                 provider_session_id: None,
-                replay: hooks.replay_context(),
+                replay: hooks.replay_context().map(|mut c| { c.account_changed = !excluded.is_empty(); c }),
                 first_response_timeout,
                 token_saver,
                 prompt_injections: {
