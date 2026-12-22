@@ -738,8 +738,21 @@ async fn oauth_post(
             {
                 return err_resp;
             }
-            let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
-            if code.starts_with("eyJ") && code.contains('.') {
+            let code = payload.get("code").and_then(Value::as_str).unwrap_or("").trim();
+            let strict = matches!(provider.as_str(), "google-ai-plan" | "antigravity");
+            let callback_code;
+            let code = if provider == "google-ai-plan" && code.contains("://") {
+                let parsed = reqwest::Url::parse(code).ok();
+                let pairs: Vec<_> = parsed.iter().flat_map(|url| url.query_pairs()).collect();
+                let states: Vec<_> = pairs.iter().filter(|(key, _)| key == "state").collect();
+                let codes: Vec<_> = pairs.iter().filter(|(key, _)| key == "code").collect();
+                if states.len() != 1 || codes.len() != 1 || payload["state"].as_str() != Some(states[0].1.as_ref()) || codes[0].1.is_empty() {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid OAuth callback URL or state"}))).into_response();
+                }
+                callback_code = codes[0].1.to_string();
+                callback_code.as_str()
+            } else { code };
+            if !strict && code.starts_with("eyJ") && code.contains('.') {
                 let claims = decode_jwt_payload(code).unwrap_or(json!({}));
                 let email = claims.get("email").and_then(Value::as_str);
                 let mut psd = json!({ "authMethod": "access_token" });
@@ -816,12 +829,15 @@ async fn oauth_post(
                 _ => None,
             };
 
-            let redirect_uri = payload
+            if strict && session.is_none() {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid or expired OAuth state"}))).into_response();
+            }
+            let redirect_uri = if strict { session.as_ref().map(|s| s.redirect_uri.clone()).unwrap_or_default() } else { payload
                 .get("redirectUri")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| session.as_ref().map(|s| s.redirect_uri.clone()))
-                .unwrap_or_default();
+                .unwrap_or_default() };
             let verifier = session
                 .as_ref()
                 .map(|s| s.code_verifier.clone())
@@ -895,7 +911,7 @@ async fn oauth_post(
                     code,
                     v_str,
                     &redirect_uri,
-                    None,
+                    session.as_ref().and_then(|s| s.nonce.as_deref()),
                 )
                 .await
                 {
