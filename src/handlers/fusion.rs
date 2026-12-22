@@ -62,6 +62,7 @@ fn judge_prompt(answers: &[String]) -> String {
     format!("You are the JUDGE in a model-fusion panel. {} expert models independently answered the user's most recent request. Their responses are below, anonymized by source.\n\nDo NOT mention that multiple models were used, and do NOT refer to the sources. Produce ONE authoritative final answer addressed directly to the user.\n\nFirst, internally analyze the panel along these dimensions: consensus (points most sources agree on — treat as higher-confidence), contradictions (where they disagree — resolve with your own judgment), partial coverage, unique insights only one source surfaced, and blind spots every source missed. Then write the best possible final answer grounded in that analysis — more complete and correct than any single response, with no filler.\n\n=== PANEL RESPONSES ===\n{}\n=== END PANEL RESPONSES ===\n\nNow write the final answer to the user's original request.", answers.len(), panel)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn fusion_chat(body: &Value, models: &[String], targets: &HashMap<String, ModelTarget>, settings: &Value, combo: &str, headers: &HeaderMap, endpoint: Option<&str>, executor: &dyn Executor, hooks: Arc<dyn ChatHooks>, path: &[String], mut defer: Option<&mut Vec<Deferred>>) -> Response {
     if models.is_empty() { return error_response(400, "Fusion combo has no models"); }
     let deferring = defer.is_some();

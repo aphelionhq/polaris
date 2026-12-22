@@ -1159,7 +1159,7 @@ mod tests {
         let fusion = |names: &[&str]| json!({"comboStrategies": names.iter().map(|n| (n.to_string(), json!({"fallbackStrategy":"fusion"}))).collect::<serde_json::Map<_, _>>()});
         let second = "second/gemini-4-hydrogen";
         let other = "other/deepseek-chat";
-        let cases: Vec<(&str, Value, Vec<&str>, Value, Vec<&str>, bool)> = vec![
+        let cases = [
             ("two levels down", json!({"main":["outer",BACKUP],"outer":["pool"],"pool":[PRIMARY]}), vec![], json!({}), vec!["primary"], true),
             ("sibling before text-only", json!({"main":["pool",BACKUP],"pool":[PRIMARY,TEXT]}), vec!["primary"], json!({}), vec!["primary","backup"], true),
             ("text-only is still reached", json!({"main":["pool",BACKUP],"pool":[PRIMARY,TEXT]}), vec!["primary","backup"], json!({}), vec!["primary","backup","plain"], true),
