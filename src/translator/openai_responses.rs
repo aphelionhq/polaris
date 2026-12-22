@@ -12,6 +12,165 @@ use crate::translator::schema::{
 };
 use crate::translator::{ResponsesToolCallState, TranslateState};
 
+pub(crate) type NamespaceTools = std::collections::HashMap<String, (String, String, bool)>;
+
+pub(crate) fn flatten_namespace_tools(body: &mut Value) -> Result<NamespaceTools, &'static str> {
+    use std::collections::{HashMap, HashSet};
+    let mut map = NamespaceTools::new();
+    let mut aliases = HashMap::new();
+    let mut tools = body["tools"].as_array().cloned().unwrap_or_default();
+    if let Some(input) = body["input"].as_array() {
+        tools.extend(input.iter().filter(|i| i["type"] == "additional_tools").filter_map(|i| i["tools"].as_array()).flatten().cloned());
+    }
+    let mut reserved: HashSet<String> = tools.iter().filter(|t| t["type"] != "namespace").filter_map(|t| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).map(str::to_owned)).collect();
+    let declared = reserved.clone();
+    let mut alias = |ns: &str, name: &str| {
+        aliases.entry((ns.to_owned(), name.to_owned())).or_insert_with(|| {
+            let key = json!([ns, name]);
+            let label: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(28).collect();
+            for attempt in 0.. {
+                let hash = ring::digest::digest(&ring::digest::SHA256, format!("{key}:{attempt}").as_bytes());
+                let hex: String = hash.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect();
+                let candidate = format!("ns_{label}_{hex}");
+                if reserved.insert(candidate.clone()) { return candidate; }
+            }
+            unreachable!()
+        }).clone()
+    };
+    let mut flat = Vec::new();
+    for group in tools {
+        if group["type"] != "namespace" { flat.push(group); continue; }
+        let Some(ns) = group["name"].as_str().filter(|n| !n.trim().is_empty()) else { continue; };
+        let Some(children) = group["tools"].as_array() else { continue; };
+        for tool in children {
+            let Some(name) = tool["name"].as_str().filter(|n| !n.trim().is_empty()) else { continue; };
+            let custom = tool["type"] == "custom";
+            if !custom && tool["type"] != "function" { continue; }
+            let wire = alias(ns, name);
+            if let Some((_, _, previous_custom)) = map.get(&wire) {
+                if *previous_custom != custom { return Err("Conflicting namespaced tool types"); }
+                continue;
+            }
+            if map.insert(wire.clone(), (ns.to_owned(), name.to_owned(), custom)).is_none() {
+                let mut tool = tool.clone();
+                tool["name"] = json!(wire);
+                if custom {
+                    tool["type"] = json!("function");
+                    tool["parameters"] = json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false});
+                    if let Some(format) = tool.as_object_mut().and_then(|obj| obj.remove("format")) {
+                        tool["description"] = json!(format!("{}\n{}", tool["description"].as_str().unwrap_or(""), format["definition"].as_str().unwrap_or("")));
+                    }
+                }
+                flat.push(tool);
+            }
+        }
+    }
+    let rewrite = |item: &mut Value, alias: &mut dyn FnMut(&str, &str) -> String| {
+        if let (Some(ns), Some(name)) = (item["namespace"].as_str(), item["name"].as_str()) {
+            let wire = alias(ns, name);
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("namespace");
+                obj.insert("name".into(), json!(wire));
+            }
+        }
+    };
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|i| i["type"] != "additional_tools");
+        for item in items {
+            match item["type"].as_str() {
+                Some("function_call") => rewrite(item, &mut alias),
+                Some("custom_tool_call") => {
+                    rewrite(item, &mut alias);
+                    item["type"] = json!("function_call");
+                    item["arguments"] = json!({"input":item["input"].as_str().unwrap_or("")});
+                }
+                Some("custom_tool_call_output") => item["type"] = json!("function_call_output"),
+                _ => {}
+            }
+        }
+    }
+    if let Some(choice) = body.get_mut("tool_choice") {
+        let custom = choice["type"] == "custom";
+        let namespaced = choice.get("namespace").is_some();
+        rewrite(choice, &mut alias);
+        if namespaced && !choice["name"].as_str().and_then(|name| map.get(name)).is_some_and(|(_, _, kind)| *kind == custom) {
+            return Err("Invalid namespaced tool choice");
+        }
+        if custom { choice["type"] = json!("function"); }
+    }
+    if let Some(obj) = body.as_object_mut() && (!flat.is_empty() || obj.contains_key("tools")) {
+        obj.insert("tools".into(), Value::Array(flat));
+    }
+    let mut spellings = HashMap::new();
+    for tool in map.values() {
+        let (namespace, name, _) = tool;
+        for spelling in [Some(format!("{namespace}.{name}")), (namespace == "functions").then(|| name.clone())].into_iter().flatten() {
+            if !declared.contains(&spelling) {
+                spellings.entry(spelling).and_modify(|entry| *entry = None).or_insert_with(|| Some(tool.clone()));
+            }
+        }
+    }
+    for (spelling, tool) in spellings {
+        if let Some(tool) = tool { map.entry(spelling).or_insert(tool); }
+    }
+    Ok(map)
+}
+
+pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
+    if map.is_empty() { return; }
+    if body["type"] == "function_call" && let Some((ns, name, custom)) = body["name"].as_str().and_then(|name| map.get(name)) {
+        body["namespace"] = json!(ns);
+        body["name"] = json!(name);
+        if *custom {
+            body["type"] = json!("custom_tool_call");
+            if let Some(args) = body.as_object_mut().and_then(|obj| obj.remove("arguments")) {
+                let raw = args.as_str().unwrap_or("");
+                let parsed = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+                body["input"] = json!(parsed["input"].as_str().unwrap_or(raw));
+            }
+        }
+    }
+    if let Some(items) = body.get_mut("output").and_then(Value::as_array_mut) {
+        for item in items { restore_namespace_tools(item, map); }
+    }
+    for key in ["item", "response"] {
+        if let Some(item) = body.get_mut(key) { restore_namespace_tools(item, map); }
+    }
+}
+
+#[test]
+fn unknown_namespace_choice_is_rejected() {
+    let mut body = json!({"input":"hello","tool_choice":{"type":"function","namespace":"files","name":"missing"}});
+    assert_eq!(flatten_namespace_tools(&mut body), Err("Invalid namespaced tool choice"));
+}
+
+#[test]
+fn namespaced_custom_tool_stream_emits_raw_input() {
+    let mut state = crate::translator::init_state(FORMAT_OPENAI_RESPONSES);
+    state.responses_namespace_tools.insert("alias".into(), ("files".into(), "patch".into(), true));
+    let chunk = json!({"id":"chat1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","function":{"name":"alias","arguments":"{\"input\":\"patch text\"}"}}]},"finish_reason":"tool_calls"}]});
+    let events = openai_to_openai_responses_response(Some(&chunk), &mut state);
+    assert!(events.iter().any(|event| event["type"] == "response.custom_tool_call_input.done" && event["input"] == "patch text"));
+    assert!(!events.iter().any(|event| event["type"] == responses_event::FUNCTION_CALL_ARGS_DELTA));
+}
+
+#[test]
+fn namespace_alias_matches_history_choice_and_final_event() {
+    let mut body = json!({
+        "input": [{"type":"function_call","namespace":"files","name":"read","call_id":"c1"}],
+        "tools": [{"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}],
+        "tool_choice": {"type":"function","namespace":"files","name":"read"}
+    });
+    let map = flatten_namespace_tools(&mut body).unwrap();
+    let name = &body["tools"][0]["name"];
+    assert_ne!(name, "read");
+    assert_eq!(body["input"][0]["name"], *name);
+    assert_eq!(body["tool_choice"]["name"], *name);
+    let mut event = json!({"type":"response.completed","response":{"output":[{"type":"function_call","name":name}]}});
+    restore_namespace_tools(&mut event, &map);
+    assert_eq!(event["response"]["output"][0], json!({"type":"function_call","name":"read","namespace":"files"}));
+}
+
 // ============================================================================
 // Request: OpenAI Responses -> OpenAI Chat Completions
 // ============================================================================
@@ -741,7 +900,8 @@ pub fn openai_to_openai_responses_response(
                         .to_string();
                     let out_idx = state.responses_output_index;
                     state.responses_output_index += 1;
-                    let item_id = format!("fc_{}", call_id);
+                    let prefix = if state.responses_namespace_tools.get(&name).is_some_and(|t| t.2) { "ctc" } else { "fc" };
+                    let item_id = format!("{prefix}_{call_id}");
                     state.responses_tool_calls.insert(
                         tc_idx,
                         ResponsesToolCallState {
@@ -775,6 +935,7 @@ pub fn openai_to_openai_responses_response(
                     if !args.is_empty() {
                         if let Some(tc_state) = state.responses_tool_calls.get_mut(&tc_idx) {
                             tc_state.arguments.push_str(args);
+                            if state.responses_namespace_tools.get(&tc_state.name).is_some_and(|t| t.2) { continue; }
                             let item_id = tc_state.item_id.clone();
                             let out_idx = tc_state.output_index;
                             let seq = next_seq_num(state);
@@ -868,6 +1029,13 @@ fn finalize_responses_stream(
     }
 
     for (_, tc) in tc_entries {
+        if state.responses_namespace_tools.get(&tc.name).is_some_and(|t| t.2) {
+            let parsed = serde_json::from_str::<Value>(&tc.arguments).unwrap_or(Value::Null);
+            let input = parsed["input"].as_str().unwrap_or(&tc.arguments);
+            for (event, field) in [("response.custom_tool_call_input.delta", "delta"), ("response.custom_tool_call_input.done", "input")] {
+                results.push(json!({"type":event,"sequence_number":next_seq_num(state),"item_id":tc.item_id,"output_index":tc.output_index, (field):input}));
+            }
+        } else {
         let seq1 = next_seq_num(state);
         results.push(json!({
             "type": responses_event::FUNCTION_CALL_ARGS_DONE,
@@ -876,6 +1044,7 @@ fn finalize_responses_stream(
             "output_index": tc.output_index,
             "arguments": tc.arguments
         }));
+        }
         let item = json!({
             "id": tc.item_id,
             "type": responses_item::FUNCTION_CALL,

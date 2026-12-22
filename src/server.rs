@@ -829,12 +829,21 @@ pub(crate) async fn build_models_list_filtered(
         .unwrap_or_default();
         let saved_by_id: HashMap<&str, &Value> = saved.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
         let scheduled = live_catalog && crate::services::model_sync::is_scheduled();
+        let mut live_kinds = HashMap::new();
         let mut ids: Vec<String> = if let Some(enabled) = enabled {
             enabled
         } else if !saved.is_empty() {
             saved.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect()
         } else if !scheduled && let Some(live) = crate::api::routes::mgmt_providers::live_models(&provider, &conn, false).await.filter(|m| !m.is_empty()) {
-            live.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect()
+            live.iter().filter_map(|m| {
+                let id = m["id"].as_str()?;
+                let canonical = [output_alias, static_alias, provider.as_str()].into_iter()
+                    .find_map(|prefix| id.strip_prefix(&format!("{prefix}/"))).unwrap_or(id);
+                if let Some(kind) = m["kind"].as_str().or_else(|| m["type"].as_str()) {
+                    live_kinds.insert(canonical.to_owned(), kind.to_owned());
+                }
+                Some(id.to_owned())
+            }).collect()
         } else {
             p.map(|p| p.models.iter().filter(|m| {
                 let k = m.metadata.get("kind").or_else(|| m.metadata.get("type")).and_then(Value::as_str).unwrap_or("llm");
@@ -875,7 +884,11 @@ pub(crate) async fn build_models_list_filtered(
         let mut seen = HashSet::new();
         for id in ids {
             if id.trim().is_empty() || !seen.insert(id.clone()) || [output_alias, static_alias, provider.as_str()].iter().any(|a| disabled.get(*a).is_some_and(|list| list.contains(&id))) { continue; }
-            let kind = custom_kinds.get(&id).map(String::as_str).or_else(|| static_kind_by_id.get(id.as_str()).copied()).or_else(|| saved_by_id.get(id.as_str()).and_then(|m| m["kind"].as_str())).unwrap_or("llm");
+            let static_kind = static_kind_by_id.get(id.as_str()).copied();
+            let kind = custom_kinds.get(&id).map(String::as_str)
+                .or(static_kind.filter(|kind| *kind != "llm"))
+                .or_else(|| saved_by_id.get(id.as_str()).and_then(|m| m["kind"].as_str()))
+                .or_else(|| live_kinds.get(&id).map(String::as_str)).unwrap_or("llm");
             if let Some(target) = kind_filter {
                 if kind != target { continue; }
             } else if !matches!(kind, "llm" | "imageToText") {

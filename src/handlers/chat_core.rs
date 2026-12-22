@@ -1201,6 +1201,17 @@ pub async fn handle_chat_core(
         context: options.replay.as_ref(),
     });
     replay.isolate(&mut options.body).await;
+    let mut request_body = options.body.clone();
+    let namespace_tools = if source_format == FORMAT_OPENAI_RESPONSES && source_format != target_format && !passthrough {
+        match crate::translator::openai_responses::flatten_namespace_tools(&mut request_body) {
+            Ok(map) => map,
+            Err(message) => return ChatCoreResult::Error {
+                status: 400, message: message.into(), headers: vec![], retry_after: None,
+            },
+        }
+    } else {
+        Default::default()
+    };
     let mut translated_body = if passthrough {
         let mut body = options.body.clone();
         if target_format == FORMAT_CLAUDE {
@@ -1215,7 +1226,7 @@ pub async fn handle_chat_core(
         &source_format,
         &target_format,
         &upstream_model,
-        &options.body,
+        &request_body,
         stream,
         Some(&creds_val),
         Some(&options.provider),
@@ -1239,6 +1250,7 @@ pub async fn handle_chat_core(
         options.credentials.access_token.as_deref().filter(|s| !s.is_empty()).or(options.credentials.api_key.as_deref()),
     );
     crate::services::thinking_levels::clamp_effort(&options.provider, &upstream_model, &mut translated_body);
+    let opencode_aliases = if options.provider == "opencode" { crate::executors::opencode::alias_client_tools(&mut translated_body) } else { Default::default() };
     strip_continuity_fields(&mut translated_body);
     if let Some(tools) = translated_body.get_mut("tools").and_then(Value::as_array_mut) {
         let (deduped, _) = crate::services::tool_deduper::dedupe_tools(
@@ -1521,7 +1533,9 @@ pub async fn handle_chat_core(
             ExecutorBody::Bytes(b) => {
                 if let Ok(v) = serde_json::from_slice::<Value>(&b) {
                     v
-                } else if options.provider == "zed" {
+                } else if options.provider == "zed"
+                    || (resp_format == FORMAT_OPENAI && !namespace_tools.is_empty())
+                {
                     openai_stream_to_json(&String::from_utf8_lossy(&b), &options.model)
                 } else if resp_format == FORMAT_OPENAI_RESPONSES {
                     // Upstream streamToJsonConverter.js: forced-stream Responses (codex) is folded, not last-line.
@@ -1562,7 +1576,9 @@ pub async fn handle_chat_core(
                 };
                 if let Ok(v) = serde_json::from_slice::<Value>(&b) {
                     v
-                } else if options.provider == "zed" {
+                } else if options.provider == "zed"
+                    || (resp_format == FORMAT_OPENAI && !namespace_tools.is_empty())
+                {
                     openai_stream_to_json(&String::from_utf8_lossy(&b), &options.model)
                 } else if resp_format == FORMAT_OPENAI_RESPONSES {
                     responses_stream_to_json(&String::from_utf8_lossy(&b), &options.model)
@@ -1584,6 +1600,7 @@ pub async fn handle_chat_core(
         }
 
         let mut raw_json = raw_json;
+        crate::executors::opencode::rewrite_tool_names(&mut raw_json, &opencode_aliases);
         if let Some(map) = &tool_name_map {
             crate::services::claude_cloak::decloak_tool_names(&mut raw_json, map);
         }
@@ -1593,6 +1610,8 @@ pub async fn handle_chat_core(
         } else {
             raw_json
         };
+
+        crate::translator::openai_responses::restore_namespace_tools(&mut translated, &namespace_tools);
 
         if source_format == FORMAT_OPENAI
             && let Some(obj) = translated.as_object_mut()
@@ -1671,7 +1690,7 @@ pub async fn handle_chat_core(
         Some(hook) => tap_usage(rx, hook.clone()),
         None => rx,
     };
-    let body = crate::handlers::sse::translate_sse_with_cloaking(rx, resp_format, source_format, tool_name_map);
+    let body = crate::handlers::sse::translate_sse_with_tool_maps(rx, resp_format, source_format, tool_name_map, namespace_tools, opencode_aliases);
     ChatCoreResult::Success(build_sse_response(&provider_resp.headers, body))
 }
 

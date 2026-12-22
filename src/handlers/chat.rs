@@ -420,7 +420,23 @@ async fn handle_chat_nested(
     let settings = hooks.settings().await;
     let required = crate::services::capacity_adapter::detect_required_capabilities(&body);
     let original: Vec<String> = if is_combo { hooks.get_combo_models(&model_str).await.unwrap_or_default().into_iter().filter(|m| member_targets.contains_key(m)).collect() } else { targets.iter().map(|t| format!("{}/{}", t.provider, t.model)).collect() };
+    let mut nested_leaves = std::collections::HashMap::new();
+    if !required.is_empty() {
+        for name in &nested_members {
+            let mut leaves = Vec::new();
+            for member in hooks.get_combo_models(name).await.unwrap_or_default() {
+                let backing = if member.contains('/') { member } else { hooks.variant_backing(&member).await.unwrap_or(member) };
+                if let Some(target) = parse_model_target(&backing) {
+                    leaves.push(format!("{}/{}", target.provider, target.model));
+                }
+            }
+            nested_leaves.insert(name.clone(), leaves);
+        }
+    }
     let satisfies = |name: &str, caps: &[&str]| {
+        if let Some(leaves) = nested_leaves.get(name) {
+            return leaves.iter().any(|leaf| crate::services::capacity_adapter::model_satisfies(leaf, caps));
+        }
         let backing = member_targets.get(name).map(|t| format!("{}/{}", t.provider, t.model)).unwrap_or_else(|| name.to_owned());
         crate::services::capacity_adapter::model_satisfies(&backing, caps)
     };

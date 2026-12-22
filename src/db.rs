@@ -354,7 +354,7 @@ pub async fn write_replay(pool: &PgPool, secret: &[u8; 32], changes: &[(String, 
     tx.commit().await?;
     // ponytail: prune every 64 writes, so the table can pass its limit by at most 64 turns.
     static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+    if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(64) {
         prune_replay(pool).await?;
     }
     Ok(())
