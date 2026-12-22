@@ -332,21 +332,61 @@ pub async fn handle_chat(
     executor: &dyn Executor,
     hooks: Arc<dyn ChatHooks>,
 ) -> Response {
-    handle_chat_inner(body, headers, endpoint_path, executor, hooks, None).await
+    handle_chat_nested(body, headers, endpoint_path, executor, hooks, None, Nest::default(), None).await
 }
 
-async fn handle_chat_inner(
-    body: Value, headers: &HeaderMap, endpoint_path: Option<&str>, executor: &dyn Executor,
-    hooks: Arc<dyn ChatHooks>, member_context: Option<(String, Option<String>)>,
-) -> Response {
-    handle_chat_nested(body, headers, endpoint_path, executor, hooks, member_context, false).await
+/// Where a request sits inside other combos. The default is a request straight from the client.
+#[derive(Clone, Default)]
+struct Nest {
+    /// Combos being dispatched above this one, outermost first. A member already here is a cycle.
+    path: Vec<String>,
+    /// Run just these members, in this order. Set for members a nested combo put off.
+    only: Option<Vec<String>>,
+    /// The caller still has other members to try, so an empty answer must count as a failure.
+    more: bool,
+    /// Smart-session model to forget if it fails.
+    sticky: Option<String>,
 }
 
-/// `nested`: upstream chat.js nested-combo branch (dispatchCombo with recordBreakerSuccess=false).
+/// Members that cannot read the request's media. A nested combo hands them to its parent, which
+/// tries its own capable members first (chat.js `deferUnsupported`).
+struct Deferred {
+    combo: String,
+    context: Option<(String, Option<String>)>,
+    nest: Nest,
+}
+
+enum Attempt {
+    Model(ModelTarget),
+    Deferred(Deferred),
+}
+
+/// Every model a combo can reach, leaving out combos already being dispatched.
+async fn combo_leaves(hooks: &dyn ChatHooks, name: &str, path: &[String]) -> Vec<String> {
+    let mut combos = vec![name.to_owned()];
+    let mut leaves = Vec::new();
+    let mut next = 0;
+    while let Some(combo) = combos.get(next).cloned() {
+        next += 1;
+        for member in hooks.get_combo_models(&combo).await.unwrap_or_default() {
+            if path.contains(&member) || combos.contains(&member) { continue; }
+            let backing = if member.contains('/') { member.clone() } else { hooks.variant_backing(&member).await.unwrap_or_else(|| member.clone()) };
+            match parse_model_target(&backing) {
+                Some(target) => leaves.push(format!("{}/{}", target.provider, target.model)),
+                None => combos.push(member),
+            }
+        }
+    }
+    leaves
+}
+
+/// A non-empty `nest.path` is upstream's nested-combo branch (dispatchCombo with recordBreakerSuccess=false).
+#[allow(clippy::too_many_arguments)]
 async fn handle_chat_nested(
     mut body: Value, headers: &HeaderMap, endpoint_path: Option<&str>, executor: &dyn Executor,
-    hooks: Arc<dyn ChatHooks>, member_context: Option<(String, Option<String>)>, nested: bool,
+    hooks: Arc<dyn ChatHooks>, member_context: Option<(String, Option<String>)>, nest: Nest, mut defer: Option<&mut Vec<Deferred>>,
 ) -> Response {
+    let nested = !nest.path.is_empty();
     let mut client_headers: std::collections::HashMap<String, String> = headers
         .iter()
         .filter_map(|(name, value)| {
@@ -388,6 +428,7 @@ async fn handle_chat_nested(
     let is_combo = parse_model_target(&model_str).is_none();
     let mut member_targets = std::collections::HashMap::new();
     let mut nested_members: HashSet<String> = HashSet::new();
+    let mut combo_members = Vec::new();
     let mut targets = if let Some(mut t) = parse_model_target(&model_str) {
         // Upstream getModelInfo: a non-reserved prefix may name a provider node.
         if providers::lookup(&t.provider).is_none()
@@ -396,12 +437,13 @@ async fn handle_chat_nested(
             t.provider = node_id;
         }
         vec![t]
-    } else if let Some(combo_models) = hooks.get_combo_models(&model_str).await {
+    } else if let Some(combo_models) = match nest.only.clone() { Some(only) => Some(only), None => hooks.get_combo_models(&model_str).await } {
+        combo_members = combo_models.clone();
         let mut resolved = Vec::new();
         for member in combo_models {
             let backing = if member.contains('/') { member.clone() } else { hooks.variant_backing(&member).await.unwrap_or_else(|| member.clone()) };
             if let Some(target) = parse_model_target(&backing) { member_targets.insert(member, target.clone()); resolved.push(target); }
-            else if !nested && member != model_str && hooks.get_combo_models(&member).await.is_some() {
+            else if member != model_str && !nest.path.contains(&member) && hooks.get_combo_models(&member).await.is_some() {
                 // Nested combo member: dispatched through its own combo below.
                 nested_members.insert(member.clone());
                 let target = ModelTarget { provider: NESTED_COMBO.into(), model: member.clone() };
@@ -419,18 +461,12 @@ async fn handle_chat_nested(
 
     let settings = hooks.settings().await;
     let required = crate::services::capacity_adapter::detect_required_capabilities(&body);
-    let original: Vec<String> = if is_combo { hooks.get_combo_models(&model_str).await.unwrap_or_default().into_iter().filter(|m| member_targets.contains_key(m)).collect() } else { targets.iter().map(|t| format!("{}/{}", t.provider, t.model)).collect() };
+    let original: Vec<String> = if is_combo { combo_members.into_iter().filter(|m| member_targets.contains_key(m)).collect() } else { targets.iter().map(|t| format!("{}/{}", t.provider, t.model)).collect() };
+    let child_path: Vec<String> = nest.path.iter().cloned().chain([model_str.clone()]).collect();
     let mut nested_leaves = std::collections::HashMap::new();
     if !required.is_empty() {
         for name in &nested_members {
-            let mut leaves = Vec::new();
-            for member in hooks.get_combo_models(name).await.unwrap_or_default() {
-                let backing = if member.contains('/') { member } else { hooks.variant_backing(&member).await.unwrap_or(member) };
-                if let Some(target) = parse_model_target(&backing) {
-                    leaves.push(format!("{}/{}", target.provider, target.model));
-                }
-            }
-            nested_leaves.insert(name.clone(), leaves);
+            nested_leaves.insert(name.clone(), combo_leaves(hooks.as_ref(), name, &child_path).await);
         }
     }
     let satisfies = |name: &str, caps: &[&str]| {
@@ -443,7 +479,9 @@ async fn handle_chat_nested(
     let mut names = crate::services::capacity_adapter::augment_models_with_capacity_adapter(
         &original, &required, &settings, satisfies,
     );
+    if nest.only.is_some() { names = original.clone(); }
     names = hooks.filter_adapter_models(names, &original).await;
+    let hard: Vec<&str> = required.iter().map(String::as_str).filter(|c| crate::services::capacity_adapter::CAPS.contains(c)).collect();
     let adapters: HashSet<String> = names.iter().filter(|n| !original.contains(n)).filter_map(|n| parse_model_target(n)).map(|t| format!("{}/{}", t.provider, t.model)).collect();
     let strategy = if is_combo {
         settings["comboStrategies"][&model_str]["fallbackStrategy"].as_str()
@@ -454,9 +492,20 @@ async fn handle_chat_nested(
         crate::services::capacity_adapter::get_active_adapter_strategy(&required, &settings)
     };
     if is_combo && strategy == "fusion" {
-        return Box::pin(fusion_chat(&body, &original, &member_targets, &settings, &model_str, headers, endpoint_path, executor, hooks)).await;
+        let (panel, rest): (Vec<_>, Vec<_>) = original.into_iter().partition(|m| defer.is_none() || hard.is_empty() || satisfies(m, &hard));
+        let mut later = Vec::new();
+        let response = Box::pin(fusion_chat(&body, &panel, &member_targets, &settings, &model_str, headers, endpoint_path, executor, hooks, &child_path, defer.is_some().then_some(&mut later))).await;
+        if let Some(defer) = defer {
+            defer.append(&mut later);
+            if !rest.is_empty() {
+                defer.push(Deferred { combo: model_str, context: member_context, nest: Nest { only: Some(rest), sticky: None, ..nest } });
+            }
+        }
+        return response;
     }
-    let mut active_sticky: Option<String> = None;
+    // Members put off earlier keep the order their combo already chose.
+    let strategy = if nest.only.is_some() { "fallback" } else { strategy };
+    let mut active_sticky = nest.sticky.clone();
     let session_id = crate::services::systemone_router::session_id(&headers, &body);
     if is_combo && strategy == "smart" && names.len() > 1 {
         use crate::services::systemone_router::{sticky_store, extract_prompt_state, MAX_STATE_CHARS, DEFAULT_SYSTEMONE_ROUTER_MODEL, DEFAULT_SYSTEMONE_TIMEOUT_MS, build_choice_criteria, parse_systemone_route_answer, order_models_by_choice};
@@ -522,7 +571,8 @@ async fn handle_chat_nested(
     let client_tool = crate::services::client_detector::detect_client_tool(&client_headers, &body)
         .map(str::to_owned);
     let started = Instant::now();
-    let targets_len = targets.len();
+    // With other members left to try, one target gets the same checks as a full combo.
+    let targets_len = if nest.more { targets.len().max(2) } else { targets.len() };
     let cooldowns: &Cooldowns = routing::cooldown::global();
     if targets.len() > 1 {
         let names: Vec<String> = targets.iter().map(|t| format!("{}/{}", t.provider, t.model)).collect();
@@ -539,8 +589,49 @@ async fn handle_chat_nested(
     let mut flaky_attempts = 0;
     let (anti_flaky_enabled, max_flaky_retries) = hooks.anti_flaky_config().await;
 
-    for target in targets {
-        let member = member_context.as_ref().map(|c| c.0.clone()).unwrap_or_else(|| ordered_names.iter().find(|name| member_targets.get(*name).is_some_and(|t| t.provider == target.provider && t.model == target.model)).cloned().unwrap_or_else(|| format!("{}/{}", target.provider, target.model)));
+    let seat_name = |target: &ModelTarget| ordered_names.iter().find(|name| member_targets.get(*name).is_some_and(|t| t.provider == target.provider && t.model == target.model)).cloned().unwrap_or_else(|| format!("{}/{}", target.provider, target.model));
+    // Media request: try every member that can read it, nested ones included, before any that cannot.
+    let ranked = is_combo && !hard.is_empty() && strategy != "capacity";
+    let capable = if ranked { targets.iter().position(|t| !satisfies(&seat_name(t), &hard)).unwrap_or(targets.len()) } else { targets.len() };
+    let mut insert_at = capable;
+    let mut handed_off = false;
+    let mut attempts: Vec<Option<Attempt>> = targets.into_iter().map(|t| Some(Attempt::Model(t))).collect();
+    let mut index = 0;
+
+    while index < attempts.len() {
+        if ranked && index >= capable && let Some(defer) = defer.as_deref_mut() {
+            let mut only = Vec::new();
+            for attempt in attempts.drain(index..).flatten() {
+                match attempt {
+                    Attempt::Deferred(d) => defer.push(d),
+                    Attempt::Model(t) => only.push(seat_name(&t)),
+                }
+            }
+            if !only.is_empty() {
+                let sticky = active_sticky.take().filter(|s| only.contains(s));
+                defer.push(Deferred { combo: model_str.clone(), context: member_context.clone(), nest: Nest { only: Some(only), sticky, ..nest.clone() } });
+            }
+            handed_off = true;
+            break;
+        }
+        let attempt = attempts[index].take();
+        index += 1;
+        let more = nest.more || index < attempts.len();
+        let target = match attempt {
+            Some(Attempt::Model(target)) => target,
+            Some(Attempt::Deferred(d)) => {
+                let mut inner = body.clone();
+                inner["model"] = json!(d.combo);
+                let resp = Box::pin(handle_chat_nested(inner, headers, endpoint_path, executor, Arc::clone(&hooks), d.context, Nest { more, ..d.nest }, None)).await;
+                if resp.status().is_success() { return resp; }
+                last_status = resp.status().as_u16();
+                last_error = format!("Nested combo {} failed", d.combo);
+                continue;
+            }
+            None => continue,
+        };
+        let seat = seat_name(&target);
+        let member = member_context.as_ref().map(|c| c.0.clone()).unwrap_or_else(|| seat.clone());
         let mut excluded = HashSet::new();
         let cap = if is_combo { crate::services::member_failover::resolve_combo_member_attempt_cap(&settings, &target.provider, &target.model) } else { None };
         let mut failures = 0usize;
@@ -550,13 +641,17 @@ async fn handle_chat_nested(
             inner["model"] = json!(target.model);
             // Variant fallback: keep the outer requested name (upstream injectModelName || modelStr).
             let inject = member_context.as_ref().map(|c| c.0.clone()).unwrap_or_else(|| model_str.clone());
-            let resp = Box::pin(handle_chat_nested(inner, headers, endpoint_path, executor, Arc::clone(&hooks), Some((inject, None)), true)).await;
+            let mut later = Vec::new();
+            let put_off = ranked && index <= capable && (defer.is_some() || capable > 1);
+            let child = Nest { path: child_path.clone(), more, ..Default::default() };
+            let resp = Box::pin(handle_chat_nested(inner, headers, endpoint_path, executor, Arc::clone(&hooks), Some((inject, None)), child, put_off.then_some(&mut later))).await;
             if resp.status().is_success() { return resp; }
             last_status = resp.status().as_u16();
             last_error = format!("Nested combo {} failed", target.model);
-            continue;
-        }
-        loop {
+            let count = later.len();
+            attempts.splice(insert_at..insert_at, later.into_iter().map(|d| Some(Attempt::Deferred(d))));
+            insert_at += count;
+        } else { loop {
             if !crate::services::provider_breaker::global().lock().map(|mut b| b.gate(&target.provider, Some(&target.model), now_ms())).unwrap_or(true) { break; }
             let pin = &settings["comboMemberPins"][&model_str][&member];
             let pin = member_context.as_ref().and_then(|c| c.1.as_deref()).or_else(|| pin.as_str().or_else(|| pin["id"].as_str()));
@@ -797,13 +892,17 @@ async fn handle_chat_nested(
                     continue;
                 }
             }
-        }
-        if active_sticky.as_deref() == Some(member.as_str()) {
+        } }
+        if active_sticky.as_deref() == Some(seat.as_str()) {
             if let Ok(mut store) = crate::services::systemone_router::sticky_store().lock() { store.clear(&model_str, Some(&session_id)); }
             active_sticky = None;
         }
     }
 
+    // The parent has more to try, and it takes any 2xx as the answer.
+    if last_flaky.is_some() && (handed_off || nest.more) {
+        return error_response(502, "Model returned an empty response");
+    }
     last_flaky.unwrap_or_else(|| upstream_error_response(last_status, &last_error, &last_headers))
 }
 
@@ -1022,6 +1121,76 @@ mod tests {
         });
         let response = handle_chat(json!({"model":"outer","stream":false,"messages":[{"role":"user","content":"hi"}]}), &HeaderMap::new(), Some("/v1/chat/completions"), &executor, Arc::new(Nested)).await;
         assert_eq!(response.status(), 200, "combo member that is itself a combo must not be dropped");
+    }
+
+    /// Runs a request for combo `main` and returns the providers tried, in order, and whether one answered.
+    async fn nested_media_route(combos: Value, down: &[&str], settings: Value, media: bool, session: &str) -> (Vec<String>, bool) {
+        struct Pool { combos: Value, down: Vec<String>, settings: Value, seen: Mutex<Vec<String>> }
+        impl ChatHooks for Pool {
+            fn get_credentials<'a>(&'a self, provider: &'a str, _: &'a str, excluded: &'a HashSet<String>) -> BoxFuture<'a, Option<Credentials>> {
+                Box::pin(async move {
+                    if !excluded.is_empty() { return None; }
+                    self.seen.lock().unwrap().push(provider.to_owned());
+                    (!self.down.iter().any(|d| d == provider)).then(|| test_creds("nested-media"))
+                })
+            }
+            fn get_combo_models<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> {
+                Box::pin(async move { serde_json::from_value(self.combos[name].clone()).ok() })
+            }
+            fn settings<'a>(&'a self) -> BoxFuture<'a, Value> { Box::pin(async { self.settings.clone() }) }
+        }
+        let audio = json!([{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]);
+        let executor = FakeExecutor::new(|_, _| Ok(ExecutorResponse { status: 200, headers: vec![], body: ExecutorBody::Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})), url: None, response_format: None }));
+        let pool = Arc::new(Pool { combos, down: down.iter().map(|d| d.to_string()).collect(), settings, seen: Mutex::new(vec![]) });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", session.parse().unwrap());
+        let body = json!({"model":"main","stream":false,"messages":[{"role":"user","content": if media { audio } else { json!("hello") }}]});
+        let response = handle_chat(body, &headers, Some("/v1/chat/completions"), &executor, pool.clone()).await;
+        let seen = pool.seen.lock().unwrap().clone();
+        (seen, response.status().is_success())
+    }
+
+    #[tokio::test]
+    async fn nested_combos_put_text_only_members_after_every_capable_one() {
+        // tests/unit/combo-autoswitch.test.js "nested chat dispatch"
+        const PRIMARY: &str = "primary/gemini-4-hydrogen";
+        const BACKUP: &str = "backup/gemini-4-hydrogen";
+        const TEXT: &str = "plain/deepseek-chat";
+        let fusion = |names: &[&str]| json!({"comboStrategies": names.iter().map(|n| (n.to_string(), json!({"fallbackStrategy":"fusion"}))).collect::<serde_json::Map<_, _>>()});
+        let second = "second/gemini-4-hydrogen";
+        let other = "other/deepseek-chat";
+        let cases: Vec<(&str, Value, Vec<&str>, Value, Vec<&str>, bool)> = vec![
+            ("two levels down", json!({"main":["outer",BACKUP],"outer":["pool"],"pool":[PRIMARY]}), vec![], json!({}), vec!["primary"], true),
+            ("sibling before text-only", json!({"main":["pool",BACKUP],"pool":[PRIMARY,TEXT]}), vec!["primary"], json!({}), vec!["primary","backup"], true),
+            ("text-only is still reached", json!({"main":["pool",BACKUP],"pool":[PRIMARY,TEXT]}), vec!["primary","backup"], json!({}), vec!["primary","backup","plain"], true),
+            ("deepest last resort first", json!({"main":["outer",BACKUP],"outer":["pool",other],"pool":[PRIMARY,TEXT]}), vec!["primary","backup","plain"], json!({}), vec!["primary","backup","plain","other"], true),
+            ("fusion member", json!({"main":["pool",BACKUP],"pool":[PRIMARY,TEXT]}), vec!["primary"], fusion(&["pool"]), vec!["primary","backup"], true),
+            ("fusion last resort", json!({"main":["pool",BACKUP],"pool":[PRIMARY,TEXT]}), vec!["primary","backup"], fusion(&["pool"]), vec!["primary","backup","plain"], true),
+            ("fusion child", json!({"main":["pool",BACKUP],"pool":["inner"],"inner":[PRIMARY,TEXT]}), vec!["primary"], fusion(&["pool"]), vec!["primary","backup"], true),
+            ("fusion panel runs it once", json!({"main":["outer",BACKUP],"outer":["pool"],"pool":["inner",second],"inner":[PRIMARY,TEXT]}), vec!["primary","second","backup"], fusion(&["pool"]), vec!["primary","second","backup","plain"], true),
+            ("nested fusion panels", json!({"main":["outer",BACKUP],"outer":["pool"],"pool":["inner",other],"inner":[PRIMARY,TEXT]}), vec!["primary","backup","plain"], fusion(&["outer","pool"]), vec!["primary","backup","plain","other"], true),
+            ("back edge", json!({"main":["pool",BACKUP],"pool":["main",PRIMARY]}), vec![], json!({}), vec!["primary"], true),
+        ];
+        for (name, combos, down, settings, expected, ok) in cases {
+            let (mut seen, success) = nested_media_route(combos, &down, settings, true, "nested-media").await;
+            if name == "fusion panel runs it once" { seen[..2].sort(); }
+            assert_eq!(seen, expected, "{name}");
+            assert_eq!(success, ok, "{name}");
+        }
+        let (seen, success) = nested_media_route(json!({"main":["loop"],"loop":["main"]}), &[], json!({}), false, "nested-loop").await;
+        assert!(seen.is_empty() && !success, "a cycle with no model must end");
+    }
+
+    #[tokio::test]
+    async fn failed_last_resort_leaves_its_own_smart_session() {
+        use crate::services::systemone_router::sticky_store;
+        let pool = vec!["primary/gemini-4-hydrogen".to_owned(), "plain/deepseek-chat".to_owned()];
+        sticky_store().lock().unwrap().set("sticky-pool", "media-failover", &pool[1], now_ms());
+        let settings = json!({"comboStrategies":{"sticky-pool":{"fallbackStrategy":"smart","smartPolicy":"strict"}}});
+        let combos = json!({"main":["sticky-pool","backup/gemini-4-hydrogen"],"sticky-pool":pool});
+        let (seen, _) = nested_media_route(combos, &["primary","backup","plain"], settings, true, "media-failover").await;
+        assert_eq!(seen, ["primary","backup","plain"]);
+        assert!(sticky_store().lock().unwrap().get("sticky-pool", "media-failover", &pool, now_ms()).is_none());
     }
 
     #[tokio::test]

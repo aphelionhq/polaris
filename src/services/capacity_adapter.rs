@@ -101,7 +101,7 @@ pub fn model_satisfies(model: &str, required: &[&str]) -> bool {
 }
 
 pub const DEFAULT_FALLBACK_MODEL: &str = "oc/mimo-v2.6-flash-free";
-const CAPS: [&str; 4] = ["vision", "pdf", "audioInput", "videoInput"];
+pub(crate) const CAPS: [&str; 4] = ["vision", "pdf", "audioInput", "videoInput"];
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapacityConfig {
     pub enabled: bool,

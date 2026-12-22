@@ -62,28 +62,41 @@ fn judge_prompt(answers: &[String]) -> String {
     format!("You are the JUDGE in a model-fusion panel. {} expert models independently answered the user's most recent request. Their responses are below, anonymized by source.\n\nDo NOT mention that multiple models were used, and do NOT refer to the sources. Produce ONE authoritative final answer addressed directly to the user.\n\nFirst, internally analyze the panel along these dimensions: consensus (points most sources agree on — treat as higher-confidence), contradictions (where they disagree — resolve with your own judgment), partial coverage, unique insights only one source surfaced, and blind spots every source missed. Then write the best possible final answer grounded in that analysis — more complete and correct than any single response, with no filler.\n\n=== PANEL RESPONSES ===\n{}\n=== END PANEL RESPONSES ===\n\nNow write the final answer to the user's original request.", answers.len(), panel)
 }
 
-pub(super) async fn fusion_chat(body: &Value, models: &[String], targets: &HashMap<String, ModelTarget>, settings: &Value, combo: &str, headers: &HeaderMap, endpoint: Option<&str>, executor: &dyn Executor, hooks: Arc<dyn ChatHooks>) -> Response {
+pub(super) async fn fusion_chat(body: &Value, models: &[String], targets: &HashMap<String, ModelTarget>, settings: &Value, combo: &str, headers: &HeaderMap, endpoint: Option<&str>, executor: &dyn Executor, hooks: Arc<dyn ChatHooks>, path: &[String], mut defer: Option<&mut Vec<Deferred>>) -> Response {
     if models.is_empty() { return error_response(400, "Fusion combo has no models"); }
-    let call = |member: String, mut request: Value| {
+    let deferring = defer.is_some();
+    // Returns the answer and, for a nested combo, the members it put off.
+    let call = |member: String, mut request: Value, deferring: bool| {
         let hooks = hooks.clone();
         let target = targets.get(&member).cloned().or_else(|| parse_model_target(&member));
         let pin = &settings["comboMemberPins"][combo][&member];
         let pin = pin.as_str().or_else(|| pin["id"].as_str()).map(str::to_owned);
         let inject = if member.contains('/') { combo.to_owned() } else { member.clone() };
         async move {
-            let Some(target) = target else { return error_response(400, "Invalid model format") };
-            request["model"] = json!(format!("{}/{}", target.provider, target.model));
-            handle_chat_inner(request, headers, endpoint, executor, hooks, Some((inject, pin))).await
+            let mut later = Vec::new();
+            let Some(target) = target else { return (error_response(400, "Invalid model format"), later) };
+            let nested = target.provider == NESTED_COMBO;
+            request["model"] = json!(if nested { target.model } else { format!("{}/{}", target.provider, target.model) });
+            let nest = Nest { path: if nested { path.to_vec() } else { vec![] }, ..Default::default() };
+            let context = Some((inject, pin.filter(|_| !nested)));
+            let response = handle_chat_nested(request, headers, endpoint, executor, hooks, context, nest, (nested && deferring).then_some(&mut later)).await;
+            (response, later)
         }
     };
-    if models.len() == 1 { return call(models[0].clone(), body.clone()).await; }
+    if models.len() == 1 {
+        let (response, mut later) = call(models[0].clone(), body.clone(), deferring).await;
+        if let Some(defer) = defer { defer.append(&mut later); }
+        return response;
+    }
     let cfg = &settings["comboStrategies"][combo]["fusionTuning"];
     let hard = Duration::from_millis(cfg["panelHardTimeoutMs"].as_u64().unwrap_or(90_000));
     let grace = Duration::from_millis(cfg["stragglerGraceMs"].as_u64().unwrap_or(8_000));
     let quorum = (cfg["minPanel"].as_u64().unwrap_or(2) as usize).clamp(2, models.len());
     // Futures are dropped on timeout, cancelling the underlying request.
-    let mut calls: Vec<_> = models.iter().map(|m| Some(Box::pin(call(m.clone(), panel_body(body))))).collect();
+    let mut calls: Vec<_> = models.iter().map(|m| Some(Box::pin(call(m.clone(), panel_body(body), deferring)))).collect();
     let mut results: Vec<Option<Response>> = (0..models.len()).map(|_| None).collect();
+    // One slot per seat, so parallel answers cannot reorder what the parent tries later.
+    let mut put_off: Vec<Vec<Deferred>> = models.iter().map(|_| Vec::new()).collect();
     let deadline = tokio::time::Instant::now() + hard;
     let mut deadline_grace = None;
     let mut settled = 0;
@@ -96,8 +109,9 @@ pub(super) async fn fusion_chat(body: &Value, models: &[String], targets: &HashM
             }
             std::task::Poll::Pending
         });
-        let Ok((i, response)) = tokio::time::timeout_at(until, next).await else { break };
+        let Ok((i, (response, later))) = tokio::time::timeout_at(until, next).await else { break };
         calls[i] = None;
+        put_off[i] = later;
         settled += 1;
         if response.status().is_success() { ok += 1; }
         results[i] = Some(response);
@@ -113,7 +127,10 @@ pub(super) async fn fusion_chat(body: &Value, models: &[String], targets: &HashM
         let answer = panel_text(&value);
         if !answer.is_empty() { answers.push((models[i].clone(), answer, value, Response::from_parts(parts, Body::from(bytes)))); }
     }
-    if answers.is_empty() { return error_response(503, "All fusion panel models failed"); }
+    if answers.is_empty() {
+        if let Some(defer) = defer.as_deref_mut() { defer.extend(put_off.into_iter().flatten()); }
+        return error_response(503, "All fusion panel models failed");
+    }
     if answers.len() == 1 {
         let (model, answer, value, response) = answers.pop().unwrap();
         if body["stream"] != true { return response; }
@@ -132,9 +149,15 @@ pub(super) async fn fusion_chat(body: &Value, models: &[String], targets: &HashM
     if !targets.contains_key(&judge) && !judge.contains('/') && let Some(backing) = hooks.variant_backing(&judge).await && let Some(t) = parse_model_target(&backing) {
         let mut targets = targets.clone();
         targets.insert(judge.clone(), t);
-        return Box::pin(fusion_judge(judge, request, &targets, settings, combo, headers, endpoint, executor, hooks)).await;
+        let response = Box::pin(fusion_judge(judge, request, &targets, settings, combo, headers, endpoint, executor, hooks)).await;
+        if let Some(defer) = defer { defer.extend(put_off.into_iter().flatten()); }
+        return response;
     }
-    call(judge, request).await
+    let seat = models.iter().position(|m| *m == judge);
+    let (response, later) = call(judge, request, deferring && seat.is_some()).await;
+    if let Some(seat) = seat { put_off[seat] = later; }
+    if let Some(defer) = defer { defer.extend(put_off.into_iter().flatten()); }
+    response
 }
 
 async fn fusion_judge(judge: String, mut request: Value, targets: &HashMap<String, ModelTarget>, settings: &Value, combo: &str, headers: &HeaderMap, endpoint: Option<&str>, executor: &dyn Executor, hooks: Arc<dyn ChatHooks>) -> Response {
@@ -142,7 +165,7 @@ async fn fusion_judge(judge: String, mut request: Value, targets: &HashMap<Strin
     let pin = &settings["comboMemberPins"][combo][&judge];
     let pin = pin.as_str().or_else(|| pin["id"].as_str()).map(str::to_owned);
     request["model"] = json!(format!("{}/{}", target.provider, target.model));
-    handle_chat_inner(request, headers, endpoint, executor, hooks, Some((judge, pin))).await
+    handle_chat_nested(request, headers, endpoint, executor, hooks, Some((judge, pin)), Nest::default(), None).await
 }
 
 #[cfg(test)]
