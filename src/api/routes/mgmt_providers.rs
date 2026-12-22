@@ -265,6 +265,9 @@ async fn list_connections(
     }
     .await;
     match result {
+        Ok(v) if q.get("include").is_some_and(|i| i == "models") => {
+            Json(json!({"connections":v,"liveModels":crate::services::model_sync::live_models_by_provider(&s.db).await})).into_response()
+        }
         Ok(v) => Json(json!({"connections":v})).into_response(),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -616,7 +619,7 @@ pub fn routes() -> Router<AppState> {
                 .put(update_connection)
                 .delete(delete_connection),
         )
-        .route("/api/providers/{id}/models", get(provider_models))
+        .route("/api/providers/{id}/models", get(provider_models).post(refresh_provider_models))
         .route(
             "/api/providers/{id}/overrides",
             get(get_overrides).put(put_overrides),
@@ -781,6 +784,14 @@ fn canonical_provider_id(id: &str) -> String {
 }
 
 async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    list_provider_models(s, id, false).await
+}
+
+async fn refresh_provider_models(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    list_provider_models(s, id, true).await
+}
+
+async fn list_provider_models(s: AppState, id: String, force: bool) -> Response {
     let conn = match connection(&s.db, &id).await {
         Ok(Some(c)) => c,
         Ok(None) => return err(StatusCode::NOT_FOUND, "Connection not found"),
@@ -792,6 +803,10 @@ async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> R
         }
     };
     let provider = conn["provider"].as_str().unwrap_or("");
+    let live_catalog = crate::services::model_sync::supports_live_catalog(provider);
+    if conn["isActive"] == false || (force && !live_catalog) {
+        return err(StatusCode::BAD_REQUEST, "No active catalog for this account");
+    }
     let psd = &conn["providerSpecificData"];
     if provider.starts_with("openai-compatible-") || provider.starts_with("anthropic-compatible-")
     {
@@ -827,25 +842,26 @@ async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> R
         return Json(json!({ "provider": provider, "models": [] })).into_response();
     }
 
-    let live = live_models(provider, &conn, true).await;
-    if let Some(mut models) = live.filter(|m| !m.is_empty()) {
-        if provider == "minimax" {
-            for m in &mut models {
-                if let Some(id) = m.get("id").and_then(Value::as_str).map(str::to_owned)
-                    && m.get("maxOutputTokens").is_none()
-                {
-                    let caps = crate::services::capabilities::get_capabilities_for_model(
-                        Some("minimax"),
-                        &id,
-                        Some("minimax"),
-                    );
-                    if caps.max_output > 0 {
-                        m["maxOutputTokens"] = json!(caps.max_output);
-                    }
+    let mut warning = None;
+    if live_catalog {
+        let mut entry = crate::services::model_sync::provider_catalog(&s.db, provider, force).await;
+        if entry["models"].as_array().is_some_and(|m| !m.is_empty()) {
+            if crate::services::model_sync::prefixes_ids(provider) {
+                for m in entry["models"].as_array_mut().into_iter().flatten() {
+                    m["id"] = json!(format!("{provider}/{}", m["id"].as_str().unwrap_or("")));
                 }
             }
+            return Json(json!({
+                "provider": provider,
+                "connectionId": id,
+                "models": entry["models"],
+                "syncedAt": entry["syncedAt"],
+                "unsaved": entry["unsaved"],
+                "warning": entry["warning"],
+            }))
+            .into_response();
         }
-        return Json(json!({ "provider": provider, "models": models })).into_response();
+        warning = entry["warning"].as_str().map(str::to_owned);
     }
     let models: Vec<Value> = crate::providers::lookup(provider)
         .map(|p| {
@@ -872,8 +888,8 @@ async fn provider_models(State(s): State<AppState>, Path(id): Path<String>) -> R
         })
         .unwrap_or_default();
     let mut out = json!({ "provider": provider, "models": models });
-    if provider == "minimax" {
-        out["warning"] = json!("Showing static MiniMax models because live model discovery failed or API key is missing.");
+    if let Some(warning) = warning {
+        out["warning"] = json!(format!("{warning} Showing the built-in list."));
     }
     Json(out).into_response()
 }

@@ -24,6 +24,7 @@ mod grok_cli;
 mod iflow;
 mod kimchi;
 mod kiro;
+mod long_decode;
 mod mimo_free;
 mod minimax_code;
 mod mistral;
@@ -322,7 +323,14 @@ mod relay_family_tests {
 
 /// Sends a translated request and leaves the upstream body unbuffered.
 /// The response exposes both `status()` and `bytes_stream()`, including on errors.
-pub async fn execute(
+pub async fn execute(client: &reqwest::Client, request: ExecutorRequest) -> anyhow::Result<reqwest::Response> {
+    match long_decode::max_hops(&request) {
+        0 => execute_once(client, request).await,
+        hops => long_decode::run(client, request, hops).await,
+    }
+}
+
+async fn execute_once(
     client: &reqwest::Client,
     mut request: ExecutorRequest,
 ) -> anyhow::Result<reqwest::Response> {

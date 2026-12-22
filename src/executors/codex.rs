@@ -3,7 +3,7 @@ const CODEX_DEFAULT_INSTRUCTIONS: &str = include_str!("codex_default_instruction
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-const CODEX_CLI_VERSION: &str = "0.177.1";
+pub(crate) const CODEX_CLI_VERSION: &str = "0.177.1";
 
 const RESPONSES_API_ALLOWLIST: &[&str] = &[
     "model",

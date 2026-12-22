@@ -712,7 +712,7 @@ pub(super) fn prepare(
             let config = inner.entry("generationConfig").or_insert_with(|| json!({}));
             if let Some(config) = config.as_object_mut() {
                 let wire_level = if level == "xhigh" { "high" } else { level };
-                let floor = match level { "minimal" => 4096, "low" => 8192, "medium" => 16384, _ => 65535 };
+                let floor = match level { "minimal" => 4096, "low" => 8192, "medium" => 16384, _ => MAX_ANTIGRAVITY_OUTPUT_TOKENS };
                 config.insert("thinkingConfig".into(), json!({"thinkingLevel":wire_level,"includeThoughts":wire_level != "minimal"}));
                 let current = config.get("maxOutputTokens").and_then(Value::as_i64).unwrap_or(0);
                 config.insert("maxOutputTokens".into(), json!(current.max(floor)));
@@ -725,8 +725,10 @@ pub(super) fn prepare(
     {
         strip_gemini4_sampling_params(gen_cfg, &resolved_model);
         if let Some(max_tok) = gen_cfg.get("maxOutputTokens").and_then(Value::as_i64) {
-            if max_tok > MAX_ANTIGRAVITY_OUTPUT_TOKENS {
-                gen_cfg.insert("maxOutputTokens".into(), json!(MAX_ANTIGRAVITY_OUTPUT_TOKENS));
+            let long = crate::services::capabilities::get_capabilities_for_model(Some("antigravity"), model, None).long_decode;
+            let cap = if long { super::long_decode::MAX_OUTPUT as i64 } else { MAX_ANTIGRAVITY_OUTPUT_TOKENS };
+            if max_tok > cap {
+                gen_cfg.insert("maxOutputTokens".into(), json!(cap));
             }
         }
     }

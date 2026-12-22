@@ -40,6 +40,8 @@ pub struct ModelCapabilities {
     pub thinking_levels: Option<Vec<&'static str>>,
     pub thinking_effort_supported: bool,
     pub long_decode: bool,
+    /// Tokens one non-streaming request returns, when lower than the usual 64K.
+    pub non_streaming_hop_tokens: Option<u64>,
     pub context_window: u64,
     pub max_output: u64,
 }
@@ -64,6 +66,7 @@ impl Default for ModelCapabilities {
             thinking_levels: None,
             thinking_effort_supported: false,
             long_decode: false,
+            non_streaming_hop_tokens: None,
             context_window: 200_000,
             max_output: 64_000,
         }
@@ -120,6 +123,9 @@ impl ModelCapabilities {
             }
             if self.long_decode {
                 m.insert("longDecode".into(), Value::Bool(true));
+            }
+            if let Some(tokens) = self.non_streaming_hop_tokens {
+                m.insert("nonStreamingHopTokens".into(), json!(tokens));
             }
         }
         obj
@@ -461,6 +467,10 @@ fn get_capabilities_inner(
             max_output: 200_000,
             ..Default::default()
         };
+    }
+
+    if use_catalog && let Some((c, _)) = crate::services::codebuddy_models::live(prov, model) {
+        return c;
     }
 
     if !prov.is_empty()

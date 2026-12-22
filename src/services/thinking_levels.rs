@@ -81,6 +81,7 @@ pub fn thinking_levels(provider: &str, model: &str, caps: &ModelCapabilities) ->
         .flatten()
         .map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
     let mut levels = from_registry
+        .or_else(|| crate::services::codebuddy_models::live(provider, base)?.1.as_ref().map(owned))
         .or_else(|| codebuddy.then(|| TABLES.codebuddy.get(base.rsplit('/').next()?)).flatten().map(owned))
         .or_else(|| caps.thinking_levels.as_ref().map(owned))
         .or_else(|| {

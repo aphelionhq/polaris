@@ -113,6 +113,7 @@ async fn serve() -> anyhow::Result<()> {
     services::thought_signature_store::init(pool.clone()).await;
     services::custom_caps_override::init(pool.clone());
     oauth::start_background_refresh(pool.clone());
+    services::model_sync::start(pool.clone());
 
     let listener = tokio::net::TcpListener::bind((config::host().as_str(), config::port())).await?;
     tracing::info!("listening on {}", listener.local_addr()?);

@@ -87,7 +87,7 @@ fn form(c: &Client, url: &str, fields: &[(&str, &str)]) -> Result<RequestBuilder
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(encoded.query().unwrap_or_default().to_owned()))
 }
-fn kimi_headers(r: RequestBuilder, id: &str) -> RequestBuilder {
+pub(crate) fn kimi_headers(r: RequestBuilder, id: &str) -> RequestBuilder {
     r.header("x-msh-platform", "9router")
         .header("x-msh-version", env!("CARGO_PKG_VERSION"))
         .header("x-msh-device-id", id)
