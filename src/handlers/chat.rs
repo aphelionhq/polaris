@@ -1194,6 +1194,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_namespaced_tools_round_trip_for_every_target() {
+        // tests/unit/openai-responses-namespaces.test.js, through the real handler
+        struct Creds;
+        impl ChatHooks for Creds {
+            fn get_credentials<'a>(&'a self, _: &'a str, _: &'a str, _: &'a HashSet<String>) -> BoxFuture<'a, Option<Credentials>> { Box::pin(async { Some(test_creds("namespace-round-trip")) }) }
+        }
+        let spawn = json!({"type":"function","name":"spawn_agent","description":"Spawn an agent","strict":true,"defer_loading":true,"parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}});
+        let exec = json!({"type":"custom","name":"exec","format":{"syntax":"lark","definition":"start: /.+/"}});
+        for (model, target) in [("openai/gpt-4o", "chat"), ("anthropic/claude-sonnet-4.6", "claude"), ("gemini/gemini-2.5-flash", "gemini")] {
+            for stream in [false, true] {
+                let executor = FakeExecutor::new(move |req, _| {
+                    let tools = match target { "gemini" => req.body["tools"][0]["functionDeclarations"].clone(), _ => req.body["tools"].clone() };
+                    let names: Vec<String> = tools.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).unwrap().to_owned()).collect();
+                    assert_eq!(names.len(), 2, "{target}: {tools}");
+                    assert!(names.iter().all(|n| n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')), "{names:?}");
+                    assert!(!tools.to_string().contains("defer_loading"));
+                    assert!(tools.to_string().contains("start: /.+/"), "the custom grammar must reach the model");
+                    let (spawn, exec) = (&names[0], &names[1]);
+                    let message = json!({"message":"test"});
+                    let input = json!({"input":"text(1);"});
+                    let (body, events) = match target {
+                        "claude" => (
+                            json!({"type":"message","role":"assistant","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"call_1","name":spawn,"input":message},{"type":"tool_use","id":"call_2","name":exec,"input":input}]}),
+                            vec![
+                                json!({"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":{"input_tokens":1}}}),
+                                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":spawn,"input":{}}}),
+                                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":message.to_string()}}),
+                                json!({"type":"content_block_stop","index":0}),
+                                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_2","name":exec,"input":{}}}),
+                                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+                                json!({"type":"content_block_stop","index":1}),
+                                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+                                json!({"type":"message_stop"}),
+                            ],
+                        ),
+                        "gemini" => {
+                            let body = json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_1","name":spawn,"args":message}},{"functionCall":{"id":"call_2","name":exec,"args":input}}]},"finishReason":"STOP"}]});
+                            (body.clone(), vec![body])
+                        }
+                        _ => {
+                            let calls = json!([{"index":0,"id":"call_1","type":"function","function":{"name":spawn,"arguments":message.to_string()}},{"index":1,"id":"call_2","type":"function","function":{"name":exec,"arguments":input.to_string()}}]);
+                            (json!({"choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}]}), vec![json!({"choices":[{"delta":{"tool_calls":calls}}]}), json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})])
+                        }
+                    };
+                    let body = if stream {
+                        let (tx, rx) = mpsc::channel(32);
+                        for event in events {
+                            let name = event["type"].as_str().map(|t| format!("event: {t}\n")).unwrap_or_default();
+                            tx.try_send(Ok(format!("{name}data: {event}\n\n").into())).unwrap();
+                        }
+                        ExecutorBody::Stream(rx)
+                    } else { ExecutorBody::Json(body) };
+                    Ok(ExecutorResponse { status: 200, headers: vec![], body, url: None, response_format: None })
+                });
+                let request = json!({"model":model,"stream":stream,
+                    "tools":[{"type":"namespace","name":"collaboration","tools":[spawn, null]},{"type":"tool_search"}],
+                    "input":[
+                        {"type":"custom_tool_call","namespace":"functions","name":"exec","call_id":"old","input":"x"},
+                        {"type":"custom_tool_call_output","call_id":"old","output":"ok"},
+                        {"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[exec]}]},
+                        {"role":"user","content":"Test"}]});
+                let response = handle_chat(request, &HeaderMap::new(), Some("/v1/responses"), &executor, Arc::new(Creds)).await;
+                let status = response.status();
+                let text = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+                assert_eq!(status, 200, "{target} stream={stream}: {text}");
+                let output = if stream {
+                    text.lines().filter_map(|l| l.strip_prefix("data: ")).filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .find(|e| e["type"] == "response.completed").unwrap_or_else(|| panic!("{target}: {text}"))["response"]["output"].clone()
+                } else { serde_json::from_str::<Value>(&text).unwrap()["output"].clone() };
+                let calls: Vec<&Value> = output.as_array().unwrap().iter().filter(|i| i["type"] != "message" && i["type"] != "reasoning").collect();
+                assert_eq!(calls.len(), 2, "{target} stream={stream}: {output}");
+                for (call, expected) in calls.iter().zip([
+                    json!({"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"call_1"}),
+                    json!({"type":"custom_tool_call","namespace":"functions","name":"exec","call_id":"call_2","input":"text(1);"}),
+                ]) {
+                    for (key, value) in expected.as_object().unwrap() { assert_eq!(call[key], *value, "{target} stream={stream} {key}: {output}"); }
+                }
+                assert_eq!(serde_json::from_str::<Value>(calls[0]["arguments"].as_str().unwrap()).unwrap(), json!({"message":"test"}));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn smart_combo_dispatches_selected_model() {
         struct Smart;
         impl ChatHooks for Smart {
