@@ -120,7 +120,12 @@ async fn insert_deployed_pool(
         .into_response()
 }
 
-const CF_RELAY_WORKER_CODE: &str = r#"export default {
+const CF_RELAY_WORKER_CODE: &str = r#"const DROP_HEADERS = new Set([
+  "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+  "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+  "content-length", "x-relay-target", "x-relay-path", "x-real-ip",
+]);
+export default {
   async fetch(request) {
     const target = request.headers.get("x-relay-target");
     const relayPath = request.headers.get("x-relay-path") || "/";
@@ -131,10 +136,12 @@ const CF_RELAY_WORKER_CODE: &str = r#"export default {
       });
     }
     const targetUrl = target.replace(/\/$/, "") + relayPath;
-    const headers = new Headers(request.headers);
-    headers.delete("x-relay-target");
-    headers.delete("x-relay-path");
-    headers.delete("host");
+    const headers = new Headers();
+    for (const [key, value] of request.headers) {
+      const name = key.toLowerCase();
+      if (DROP_HEADERS.has(name) || name.startsWith("cf-") || name.startsWith("x-forwarded-")) continue;
+      headers.set(key, value);
+    }
     const init = { method: request.method, headers };
     if (request.method !== "GET" && request.method !== "HEAD") {
       init.body = request.body;

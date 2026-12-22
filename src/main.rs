@@ -101,11 +101,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "polaris=info".into()),
-        )
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "polaris=info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(services::console_log::ConsoleLayer)
         .init();
 
     let url = db::database_url()?;

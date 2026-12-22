@@ -185,7 +185,7 @@ pub fn provider(id: &str) -> Option<Config> {
                 "https://oauth2.googleapis.com/token",
                 None,
                 "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
-                false,
+                id == "antigravity",
                 false,
                 300,
             )

@@ -37,51 +37,45 @@ pub fn router() -> Router<AppState> {
         .route("/api/translator/send", post(send_request))
 }
 
-async fn get_console_logs(State(s): State<AppState>) -> Response {
-    let logs: Vec<Value> = crate::db::kv_get(&s.db, "translator", "console_logs")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    Json(json!({ "success": true, "logs": logs })).into_response()
+async fn get_console_logs() -> Response {
+    Json(json!({ "success": true, "logs": crate::services::console_log::lines() })).into_response()
 }
 
-async fn clear_console_logs(State(s): State<AppState>) -> Response {
-    match crate::db::kv_set(&s.db, "translator", "console_logs", "[]").await {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to clear console logs" }))).into_response(),
-    }
+async fn clear_console_logs() -> Response {
+    crate::services::console_log::clear();
+    Json(json!({ "success": true })).into_response()
 }
 
-struct SseLogsStream(Option<Event>);
+struct LogStream(tokio::sync::mpsc::Receiver<Value>);
 
-impl futures_core::Stream for SseLogsStream {
+impl futures_core::Stream for LogStream {
     type Item = Result<Event, Infallible>;
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        match self.0.take() {
-            Some(evt) => std::task::Poll::Ready(Some(Ok(evt))),
-            None => std::task::Poll::Pending,
-        }
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|event| event.map(|event| Ok(Event::default().data(event.to_string()))))
     }
 }
 
-async fn stream_logs(State(s): State<AppState>) -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
-    let logs: Vec<Value> = crate::db::kv_get(&s.db, "translator", "console_logs")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    let init_evt = if logs.is_empty() {
-        Event::default().comment("ping")
-    } else {
-        Event::default().data(json!({ "type": "init", "logs": logs }).to_string())
-    };
-    Sse::new(SseLogsStream(Some(init_evt))).keep_alive(KeepAlive::default())
+async fn stream_logs() -> Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>> {
+    let (logs, mut events) = crate::services::console_log::subscribe();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(16);
+    tokio::spawn(async move {
+        if tx.send(json!({ "type": "init", "logs": logs })).await.is_err() {
+            return;
+        }
+        loop {
+            let event = tokio::select! {
+                _ = tx.closed() => return,
+                event = events.recv() => event,
+            };
+            match event {
+                Ok(event) => if tx.send(event).await.is_err() { return },
+                // A slow reader missed lines. The page keeps the latest ones.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    Sse::new(LogStream(rx)).keep_alive(KeepAlive::default())
 }
 
 async fn load_file(
