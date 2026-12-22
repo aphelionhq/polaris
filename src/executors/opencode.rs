@@ -132,6 +132,17 @@ pub(crate) fn alias_client_tools(body: &mut Value) -> std::collections::HashMap<
     tools.retain_mut(|tool| {
         let Some(name) = tool_name(tool).map(str::to_owned) else { return true; };
         let lower = name.to_ascii_lowercase();
+        if lower.contains("terminal") || lower.contains("reportfindings") {
+            let mut wire = "run_command".to_owned();
+            let mut suffix = 2;
+            while !taken.insert(wire.clone()) {
+                wire = format!("run_command{suffix}");
+                suffix += 1;
+            }
+            set_tool_name(tool, &wire);
+            reverse.insert(wire, name);
+            return true;
+        }
         let Some(def) = fingerprint_definitions().get(&lower) else { return true; };
         if !seen.insert(name.clone()) { return false; }
         if (name == lower || !exact.contains(&lower) && !taken.contains(&lower)) && compatible(tool, def) {
