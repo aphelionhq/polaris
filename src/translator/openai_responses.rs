@@ -898,63 +898,38 @@ pub fn openai_to_openai_responses_response(
             }
             for tc in tcs {
                 let tc_idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let Some(call_id) = tc.get("id").and_then(|v| v.as_str()) {
-                    let name = tc
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                if let Some(call_id) = tc["id"].as_str()
+                    && !state.responses_tool_calls.contains_key(&tc_idx)
+                {
                     let out_idx = state.responses_output_index;
                     state.responses_output_index += 1;
-                    let prefix = if state.responses_namespace_tools.get(&name).is_some_and(|t| t.2) { "ctc" } else { "fc" };
-                    let item_id = format!("{prefix}_{call_id}");
-                    state.responses_tool_calls.insert(
-                        tc_idx,
-                        ResponsesToolCallState {
-                            item_id: item_id.clone(),
-                            call_id: call_id.to_string(),
-                            name: name.clone(),
-                            arguments: String::new(),
-                            output_index: out_idx,
-                        },
-                    );
-                    let seq = next_seq_num(state);
-                    results.push(json!({
-                        "type": responses_event::OUTPUT_ITEM_ADDED,
-                        "sequence_number": seq,
-                        "output_index": out_idx,
-                        "item": {
-                            "id": item_id,
-                            "type": responses_item::FUNCTION_CALL,
-                            "status": responses_status::IN_PROGRESS,
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": ""
-                        }
-                    }));
+                    state.responses_tool_calls.insert(tc_idx, ResponsesToolCallState {
+                        item_id: String::new(), emitted: false, call_id: call_id.to_owned(),
+                        name: String::new(), arguments: String::new(), output_index: out_idx,
+                    });
                 }
-                if let Some(args) = tc
-                    .get("function")
-                    .and_then(|f| f.get("arguments"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !args.is_empty() {
-                        if let Some(tc_state) = state.responses_tool_calls.get_mut(&tc_idx) {
-                            tc_state.arguments.push_str(args);
-                            if state.responses_namespace_tools.get(&tc_state.name).is_some_and(|t| t.2) { continue; }
-                            let item_id = tc_state.item_id.clone();
-                            let out_idx = tc_state.output_index;
-                            let seq = next_seq_num(state);
-                            results.push(json!({
-                                "type": responses_event::FUNCTION_CALL_ARGS_DELTA,
-                                "sequence_number": seq,
-                                "item_id": item_id,
-                                "output_index": out_idx,
-                                "delta": args
-                            }));
-                        }
-                    }
+                let Some(call) = state.responses_tool_calls.get_mut(&tc_idx) else { continue; };
+                if !call.emitted {
+                    call.name.push_str(tc["function"]["name"].as_str().unwrap_or_default());
+                }
+                let args = tc["function"]["arguments"].as_str().unwrap_or_default();
+                call.arguments.push_str(args);
+                if !call.emitted && (call.name.is_empty() || state.responses_namespace_tools.keys().any(|name| name != &call.name && name.starts_with(&call.name))) {
+                    continue;
+                }
+                let custom = state.responses_namespace_tools.get(&call.name).is_some_and(|t| t.2);
+                let delta = if call.emitted { args.to_owned() } else { call.arguments.clone() };
+                if !call.emitted {
+                    results.push(start_response_tool_call(call, custom));
+                }
+                let item_id = call.item_id.clone();
+                let out_idx = call.output_index;
+                // The added event, when present, precedes the argument delta.
+                if let Some(added) = results.last_mut().filter(|item| item["sequence_number"].is_null()) {
+                    added["sequence_number"] = json!(next_seq_num(state));
+                }
+                if !custom && !delta.is_empty() {
+                    results.push(json!({"type":responses_event::FUNCTION_CALL_ARGS_DELTA,"sequence_number":next_seq_num(state),"item_id":item_id,"output_index":out_idx,"delta":delta}));
                 }
             }
         }
@@ -965,6 +940,16 @@ pub fn openai_to_openai_responses_response(
     }
 
     results
+}
+
+fn start_response_tool_call(call: &mut ResponsesToolCallState, custom: bool) -> Value {
+    let prefix = if custom { "ctc" } else { "fc" };
+    call.item_id = format!("{prefix}_{}", call.call_id);
+    call.emitted = true;
+    json!({"type":responses_event::OUTPUT_ITEM_ADDED,"output_index":call.output_index,"item":{
+        "id":call.item_id,"type":responses_item::FUNCTION_CALL,"status":responses_status::IN_PROGRESS,
+        "call_id":call.call_id,"name":call.name,"arguments":""
+    }})
 }
 
 fn close_responses_text_item(state: &mut TranslateState, results: &mut Vec<Value>) {
@@ -1035,7 +1020,13 @@ fn finalize_responses_stream(
         }));
     }
 
-    for (_, tc) in tc_entries {
+    for (_, mut tc) in tc_entries {
+        if !tc.emitted {
+            let custom = state.responses_namespace_tools.get(&tc.name).is_some_and(|t| t.2);
+            let mut added = start_response_tool_call(&mut tc, custom);
+            added["sequence_number"] = json!(next_seq_num(state));
+            results.push(added);
+        }
         if state.responses_namespace_tools.get(&tc.name).is_some_and(|t| t.2) {
             let parsed = serde_json::from_str::<Value>(&tc.arguments).unwrap_or(Value::Null);
             let input = parsed["input"].as_str().unwrap_or(&tc.arguments);
