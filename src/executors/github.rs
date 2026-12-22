@@ -6,7 +6,7 @@ pub(super) fn prepare(model: &str, body: &mut Value) -> anyhow::Result<()> {
         .as_object_mut()
         .context("GitHub request body must be an object")?;
     let model = model.to_ascii_lowercase();
-    if model.contains("gpt-5") || ["o1-", "o3-", "o4-"].iter().any(|s| model.contains(s)) {
+    if model.contains("gpt-5") || model.contains("gpt-6") || ["o1-", "o3-", "o4-"].iter().any(|s| model.contains(s)) {
         if let Some(value) = object.remove("max_tokens") {
             object.insert("max_completion_tokens".into(), value);
         }

@@ -717,6 +717,7 @@ pub fn should_use_mid_conversation_system(body: &Value, model: &str) -> bool {
     let supports_mid = lower.starts_with("claude-opus")
         || lower.starts_with("claude-fable")
         || lower.starts_with("claude-sonnet-5-5")
+        || lower.starts_with("claude-sonnet-5-6")
         || lower.starts_with("claude-haiku-5-5");
     has_system && has_tools && has_user_before && supports_mid
 }

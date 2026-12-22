@@ -15,6 +15,7 @@ fn candidates<'a>(quotas: &'a Value, model: &str) -> Vec<&'a Value> {
         "claude-opus-5-5" => keys.push("claude-opus-5-5-high"),
         "gemini-4-hydrogen" => keys.push("gemini-4-hydrogen-medium"),
         "gemini-4-carbon" => keys.push("gemini-4-carbon-medium"),
+        "gemini-helium" => keys.push("gemini-helium-high"),
         "gemini-4-argon" => keys.push("gemini-4-argon-high"),
         "gemini-3.8-flash" => keys.push("gemini-3.8-flash-medium"),
         "gemini-3.7-flash" => keys.push("gemini-3.7-flash-medium"),

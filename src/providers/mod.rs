@@ -189,25 +189,38 @@ pub fn upstream_model_id(provider: &str, model: &str, body: &serde_json::Value) 
         Some(i) if model.ends_with(')') => (model[..i].trim_end(), &model[i..]),
         _ => (model, ""),
     };
-    let norm = |v: &str| match v.trim().to_lowercase().as_str() {
-        "xhigh" | "max" => "high".to_string(),
-        "minimal" => "low".to_string(),
-        other => other.to_string(),
-    };
-    let mut tier = (!suffix.is_empty()).then(|| norm(&suffix[1..suffix.len() - 1]));
-    if tier.is_none() {
+    let mut level = suffix.trim_matches(['(', ')']).trim().to_lowercase();
+    if level.is_empty() {
         let effort = body["reasoning_effort"].as_str()
             .or(body["output_config"]["effort"].as_str())
             .or(body["reasoning"]["effort"].as_str());
-        tier = effort.filter(|s| !s.is_empty()).map(norm).or_else(|| {
-            body["thinking"]["budget_tokens"].as_f64().filter(|b| *b > 0.0).map(|b| {
-                if b > 16384.0 { "high" } else if b <= 4096.0 { "low" } else { "medium" }.to_string()
-            })
-        });
+        level = match effort.filter(|s| !s.is_empty()) {
+            Some(effort) => effort.trim().to_lowercase(),
+            None => match body["thinking"]["budget_tokens"].as_f64().filter(|b| *b > 0.0) {
+                Some(b) if b > 16384.0 => "high".into(),
+                Some(b) if b <= 4096.0 => "low".into(),
+                Some(_) => "medium".into(),
+                None => String::new(),
+            },
+        };
     }
+    // Tiers to try for a requested level, best first.
+    let tiers: Vec<&str> = match level.as_str() {
+        "" => vec![],
+        "xhigh" => vec!["xhigh", "high"],
+        "max" => vec!["max", "xhigh", "high"],
+        "minimal" => vec!["low"],
+        other => vec![other],
+    };
     let Some(p) = lookup(provider) else { return format!("{base}{suffix}") };
     let find = |id: &str| p.models.iter().find(|m| m.id == id);
-    let found = tier.as_ref().and_then(|t| find(&format!("{base}-{t}"))).or_else(|| find(base));
+    let hit = tiers.iter().enumerate().find_map(|(i, tier)| {
+        let entry = find(&format!("{base}-{tier}"))?;
+        // Above "high", only an entry whose wire id really carries that tier counts.
+        let wire = entry.metadata.get("upstreamModelId").and_then(|v| v.as_str()).unwrap_or("");
+        (i + 1 == tiers.len() || wire.ends_with(&format!("({tier})"))).then_some((entry, *tier))
+    });
+    let found = hit.map(|(entry, _)| entry).or_else(|| find(base));
     let Some(m) = found else { return format!("{base}{suffix}") };
     let resolved = m.metadata.get("upstreamModelId").and_then(|v| v.as_str()).unwrap_or(&m.id);
     let (rbase, preset) = match resolved.rfind('(') {
@@ -217,6 +230,11 @@ pub fn upstream_model_id(provider: &str, model: &str, body: &serde_json::Value) 
     let tail = if !suffix.is_empty() {
         suffix.to_string()
     } else if !preset.is_empty() {
+        // An explicitly tiered id such as gemini-4-hydrogen-xhigh keeps its own tier for max.
+        let own = preset.trim_matches(['(', ')']).trim().to_lowercase();
+        let tier = hit.map(|(_, tier)| tier)
+            .or_else(|| (tiers.len() > 1 || level == "minimal").then(|| tiers.iter().copied().find(|t| *t == own)).flatten())
+            .or(tiers.last().copied());
         tier.map(|t| format!("({t})")).unwrap_or_else(|| preset.to_string())
     } else {
         String::new()
@@ -239,6 +257,10 @@ mod upstream_id_tests {
         assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash", &json!({"reasoning_effort":"low"})), "gemini-3.8-flash-low(low)");
         assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash(high)", &b), "gemini-3.8-flash-high(high)");
         assert_eq!(upstream_model_id("antigravity", "unknown-x", &b), "unknown-x");
+        let max = json!({"reasoning_effort":"max"});
+        assert_eq!(upstream_model_id("antigravity", "gemini-4-hydrogen-xhigh", &max), "gemini-4-hydrogen-xhigh(xhigh)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-helium", &max), "gemini-helium-xhigh(xhigh)");
+        assert_eq!(upstream_model_id("antigravity", "gemini-3.8-flash", &max), "gemini-3.8-flash-high(high)");
     }
 
     #[test]
