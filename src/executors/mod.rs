@@ -95,6 +95,30 @@ fn compat_node_url(provider: &str, psd: Option<&Value>) -> String {
     format!("{}{path}", base_of("https://api.openai.com/v1"))
 }
 
+fn force_nemotron_nonempty_content(model: &str, body: &mut Value) {
+    if body["model"].as_str().filter(|id| !id.is_empty()).unwrap_or(model)
+        != "nvidia/nemotron-3.5-lightning-30b-a3b"
+    {
+        return;
+    }
+    if let Some(body) = body.as_object_mut() {
+        let kwargs = body.entry("chat_template_kwargs").or_insert(Value::Null);
+        if !kwargs.is_object() {
+            *kwargs = Value::Object(Default::default());
+        }
+        kwargs["force_nonempty_content"] = Value::Bool(true);
+    }
+}
+
+#[test]
+fn nemotron_nonempty_quirk_preserves_template_options() {
+    let mut body = serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}});
+    force_nemotron_nonempty_content("different", &mut body);
+    assert!(body["chat_template_kwargs"].get("force_nonempty_content").is_none());
+    force_nemotron_nonempty_content("nvidia/nemotron-3.5-lightning-30b-a3b", &mut body);
+    assert_eq!(body["chat_template_kwargs"], serde_json::json!({"enable_thinking": false, "force_nonempty_content": true}));
+}
+
 async fn compat_node(client: &reqwest::Client, request: &ExecutorRequest) -> anyhow::Result<reqwest::Response> {
     let url = reqwest::Url::parse(&compat_node_url(&request.provider, request.provider_specific_data.as_ref()))
         .context("invalid compatible-node baseUrl")?;
@@ -705,6 +729,9 @@ pub async fn execute(
         )? {
             builder = builder.header(name, value);
         }
+    }
+    if provider.id == "nvidia" {
+        force_nemotron_nonempty_content(&request.model, &mut request.body);
     }
     crate::translator::param_support::strip_unsupported_params(&provider.id, &request.model, &mut request.body);
     let claude_token = request

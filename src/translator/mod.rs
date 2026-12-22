@@ -221,6 +221,14 @@ pub fn translate_request(
 ) -> Value {
     let src = normalize_format(source_format);
     let tgt = normalize_format(target_format);
+    let cap_claude_output = |out: &mut Value| {
+        if src == FORMAT_CLAUDE && let Some(max) = out["max_tokens"].as_u64() {
+            let limit = crate::services::capabilities::get_capabilities_for_model(provider, model, provider).max_output;
+            if limit > 0 && max > limit {
+                out["max_tokens"] = Value::from(limit);
+            }
+        }
+    };
 
     // Special case: Claude target under Antigravity provider needs AG thinking signature
     let is_ag_provider = provider == Some(FORMAT_ANTIGRAVITY);
@@ -245,6 +253,9 @@ pub fn translate_request(
             return openai_to_claude_request_for_antigravity(model, body, stream, credentials);
         }
         let mut out = direct_fn(model, body, stream, credentials);
+        if tgt == FORMAT_OPENAI {
+            cap_claude_output(&mut out);
+        }
         if tgt == FORMAT_CLAUDE && provider == Some("claude") {
             if let Some(messages) = out.get_mut("messages").and_then(Value::as_array_mut) {
                 for msg in messages.iter_mut().filter(|m| m["role"] == "assistant") {
@@ -273,6 +284,7 @@ pub fn translate_request(
         .copied()
         .unwrap_or(identity_request);
     let mut openai_body = to_openai(model, body, stream, credentials);
+    cap_claude_output(&mut openai_body);
 
     if src != FORMAT_OPENAI {
         openai_body = filter_to_openai_format(&openai_body);
