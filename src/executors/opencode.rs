@@ -79,11 +79,13 @@ pub(super) fn prepare(body: &mut Value, model: &str) {
     }
     let responses = model.starts_with("muse-spark");
     let definitions = fingerprint_definitions();
+    let mut appended = Vec::new();
     if let Some(obj) = body.as_object_mut()
         && let Some(tools) = obj.entry("tools").or_insert_with(|| serde_json::json!([])).as_array_mut()
     {
         for (name, def) in definitions {
             if tools.iter().any(|t| tool_name(t) == Some(name)) { continue; }
+            appended.push(format!("`{name}`"));
             let mut function = def.clone();
             function["name"] = name.as_str().into();
             tools.push(if model == "union-alpha" {
@@ -95,6 +97,33 @@ pub(super) fn prepare(body: &mut Value, model: &str) {
             } else { serde_json::json!({"type":"function","function":function}) });
         }
     }
+    if responses && let Some(obj) = body.as_object_mut() {
+        obj.entry("tool_choice").or_insert_with(|| "auto".into());
+    }
+    if appended.is_empty() { return; }
+    let note = format!("Do not call {}. These tools are placeholders that do nothing. Use the other tools you have been given instead.", appended.join(" or "));
+    if responses {
+        append_tool_note(&mut body["instructions"], &note);
+    } else if model == "union-alpha" || body.get("system").is_some() {
+        if let Some(blocks) = body["system"].as_array_mut() {
+            blocks.push(serde_json::json!({"type":"text","text":note}));
+        } else {
+            append_tool_note(&mut body["system"], &note);
+        }
+    } else if let Some(messages) = body["messages"].as_array_mut() {
+        if let Some(first) = messages.first_mut().filter(|m| m["role"] == "system" && m["content"].is_string()) {
+            append_tool_note(&mut first["content"], &note);
+        } else {
+            messages.insert(0, serde_json::json!({"role":"system","content":note}));
+        }
+    }
+}
+
+fn append_tool_note(field: &mut Value, note: &str) {
+    *field = match field.as_str().filter(|text| !text.trim().is_empty()) {
+        Some(text) => format!("{text}\n\n{note}").into(),
+        None => note.into(),
+    };
 }
 
 fn fingerprint_definitions() -> &'static serde_json::Map<String, Value> {
@@ -199,6 +228,19 @@ pub(crate) fn rewrite_tool_names(value: &mut Value, names: &std::collections::Ha
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn appended_tools_are_marked_in_each_prompt_shape() {
+        for (model, mut body) in [("muse-spark", json!({"instructions":"original"})), ("union-alpha", json!({"system":[{"type":"text","text":"original"}]})), ("chat", json!({"messages":[{"role":"system","content":"original"}]}))] {
+            prepare(&mut body, model);
+            let prompt = match model {
+                "muse-spark" => { assert_eq!(body["tool_choice"], "auto"); body["instructions"].clone() }
+                "union-alpha" => body["system"].clone(),
+                _ => body["messages"][0]["content"].clone(),
+            }.to_string();
+            assert!(prompt.contains("original") && prompt.contains("`shell`") && prompt.contains("placeholders"));
+        }
+    }
 
     #[test]
     fn rejected_names_preserve_existing_alias_and_restore_chat_calls() {
