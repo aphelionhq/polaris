@@ -532,7 +532,7 @@ fn gemini_body_to_openai(body: &Value) -> Value {
                 let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 tool_calls.push(json!({
-                    "id": format!("call_{name}_{i}"),
+                    "id": fc["id"].as_str().filter(|id| !id.is_empty()).map_or_else(|| format!("call_{name}_{i}"), str::to_owned),
                     "type": "function",
                     "function": {
                         "name": name,
