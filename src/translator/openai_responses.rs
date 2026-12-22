@@ -86,6 +86,23 @@ pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
     }
 }
 
+#[test]
+fn namespace_alias_matches_history_choice_and_final_event() {
+    let mut body = json!({
+        "input": [{"type":"function_call","namespace":"files","name":"read","call_id":"c1"}],
+        "tools": [{"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}],
+        "tool_choice": {"type":"function","namespace":"files","name":"read"}
+    });
+    let map = flatten_namespace_tools(&mut body);
+    let name = &body["tools"][0]["name"];
+    assert_ne!(name, "read");
+    assert_eq!(body["input"][0]["name"], *name);
+    assert_eq!(body["tool_choice"]["name"], *name);
+    let mut event = json!({"type":"response.completed","response":{"output":[{"type":"function_call","name":name}]}});
+    restore_namespace_tools(&mut event, &map);
+    assert_eq!(event["response"]["output"][0], json!({"type":"function_call","name":"read","namespace":"files"}));
+}
+
 // ============================================================================
 // Request: OpenAI Responses -> OpenAI Chat Completions
 // ============================================================================
