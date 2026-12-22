@@ -1127,6 +1127,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn google_ai_reconnect_preserves_connection_and_refresh_token() {
+        let (_, db) = test_app().await;
+        let created = save_oauth_connection(&db, "google-ai-plan", "oauth", Some("old"), Some("refresh"), None, None, None, json!({})).await.unwrap();
+        let id = created["id"].as_str().unwrap();
+        reconnect_oauth_connection(&db, id, "google-ai-plan", Some("new"), None, None, None, None, json!({})).await.unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, data FROM providerConnections").fetch_all(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, id);
+        let data = crate::crypto::parse_data(&rows[0].1).unwrap();
+        assert_eq!(data["accessToken"], "new");
+        assert_eq!(data["refreshToken"], "refresh");
+    }
+
+    #[tokio::test]
     async fn cline_exchange_survives_missing_session_and_keeps_identity() {
         let (app, db) = test_app().await;
         let code = base64::engine::general_purpose::STANDARD.encode(r#"{"accessToken":"test-token","refreshToken":"test-refresh","email":"u@example.com","firstName":"User"}"#);
