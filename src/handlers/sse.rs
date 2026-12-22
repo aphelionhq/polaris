@@ -80,7 +80,7 @@ pub fn translate_sse_with_cloaking(
     source_format: String,
     tool_name_map: Option<crate::services::claude_cloak::ToolNameMap>,
 ) -> Body {
-    translate_sse_with_tool_maps(upstream_rx, target_format, source_format, tool_name_map, Default::default())
+    translate_sse_with_tool_maps(upstream_rx, target_format, source_format, tool_name_map, Default::default(), Default::default())
 }
 
 pub(crate) fn translate_sse_with_tool_maps(
@@ -89,6 +89,7 @@ pub(crate) fn translate_sse_with_tool_maps(
     source_format: String,
     tool_name_map: Option<crate::services::claude_cloak::ToolNameMap>,
     namespace_tools: crate::translator::openai_responses::NamespaceTools,
+    opencode_aliases: std::collections::HashMap<String, String>,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
@@ -169,6 +170,7 @@ pub(crate) fn translate_sse_with_tool_maps(
                                     return;
                                 }
                                 SseLine::Json(mut val) => {
+                                    crate::executors::opencode::rewrite_tool_names(&mut val, &opencode_aliases);
                                     if let Some(map) = &tool_name_map {
                                         crate::services::claude_cloak::decloak_stream_chunk(&mut val, map);
                                     }
@@ -224,6 +226,7 @@ pub(crate) fn translate_sse_with_tool_maps(
         if !raw_buf.is_empty() {
             let line = String::from_utf8_lossy(&raw_buf);
             if let Some(SseLine::Json(mut val)) = parse_sse_line(&line) {
+                crate::executors::opencode::rewrite_tool_names(&mut val, &opencode_aliases);
                 if let Some(map) = &tool_name_map {
                     crate::services::claude_cloak::decloak_stream_chunk(&mut val, map);
                 }

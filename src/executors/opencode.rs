@@ -81,10 +81,68 @@ pub(super) fn prepare(body: &mut Value, model: &str) {
     super::opencode_zen::prepare(body, responses);
 }
 
+// Names are request-local. Never serialize the reverse map upstream.
+pub(crate) fn alias_client_tools(body: &mut Value) -> std::collections::HashMap<String, String> {
+    let mut reverse = std::collections::HashMap::new();
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return reverse; };
+    let mut taken: std::collections::HashSet<_> = tools.iter().filter_map(tool_name).map(str::to_owned).collect();
+    for tool in tools {
+        let Some(name) = tool_name(tool).map(str::to_owned) else { continue; };
+        let lower = name.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "edit" | "glob" | "grep" | "read" | "shell") || name == lower { continue; }
+        let base = format!("{lower}_client");
+        let mut alias = base.clone();
+        let mut suffix = 2;
+        while !taken.insert(alias.clone()) { alias = format!("{base}{suffix}"); suffix += 1; }
+        set_tool_name(tool, &alias);
+        reverse.insert(alias, name);
+    }
+    let forward = reverse.iter().map(|(wire, original)| (original.clone(), wire.clone())).collect();
+    for key in ["input", "messages", "tool_choice"] {
+        if let Some(value) = body.get_mut(key) { rewrite_tool_names(value, &forward); }
+    }
+    reverse
+}
+
+fn tool_name(tool: &Value) -> Option<&str> {
+    tool["function"]["name"].as_str().or_else(|| tool["name"].as_str())
+}
+
+fn set_tool_name(tool: &mut Value, name: &str) {
+    if tool["function"].is_object() { tool["function"]["name"] = name.into(); }
+    else { tool["name"] = name.into(); }
+}
+
+pub(crate) fn rewrite_tool_names(value: &mut Value, names: &std::collections::HashMap<String, String>) {
+    if names.is_empty() { return; }
+    if matches!(value["type"].as_str(), Some("function" | "custom" | "function_call" | "custom_tool_call" | "tool_use" | "tool")) || value["function"].is_object() {
+        if let Some(name) = tool_name(value).and_then(|name| names.get(name)) { set_tool_name(value, name); }
+    }
+    if let Some(items) = value.as_array_mut() {
+        for item in items { rewrite_tool_names(item, names); }
+    } else {
+        for key in ["choices", "delta", "message", "tool_calls", "content", "content_block", "output", "item", "response", "data", "tools", "allowed_tools"] {
+            if let Some(child) = value.get_mut(key) { rewrite_tool_names(child, names); }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn opencode_alias_preserves_client_schema_and_round_trips() {
+        let mut body = json!({"tools":[{"type":"function","name":"Read","parameters":{"required":["file_path"]}},{"type":"function","name":"read_client"}],"input":[{"type":"function_call","name":"Read"}],"tool_choice":{"type":"allowed_tools","tools":[{"type":"function","name":"Read"}]}});
+        let aliases = alias_client_tools(&mut body);
+        assert_eq!(body["tools"][0]["parameters"]["required"], json!(["file_path"]));
+        assert_eq!(body["input"][0]["name"], "read_client2");
+        assert_eq!(body["tool_choice"]["tools"][0]["name"], "read_client2");
+        let mut event = json!({"response":{"output":[{"type":"function_call","name":"read_client2"}]}});
+        rewrite_tool_names(&mut event, &aliases);
+        assert_eq!(event["response"]["output"][0]["name"], "Read");
+    }
 
     #[test]
     fn conversation_session_is_deterministic_per_first_user_message() {

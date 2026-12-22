@@ -28,7 +28,7 @@ mod mimo_free;
 mod minimax_code;
 mod mistral;
 mod muse_web;
-mod opencode;
+pub(crate) mod opencode;
 mod opencode_go;
 mod opencode_zen;
 pub(crate) mod orcarouter;

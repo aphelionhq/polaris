@@ -1199,6 +1199,7 @@ pub async fn handle_chat_core(
         &options.provider,
         options.credentials.access_token.as_deref().filter(|s| !s.is_empty()).or(options.credentials.api_key.as_deref()),
     );
+    let opencode_aliases = if options.provider == "opencode" { crate::executors::opencode::alias_client_tools(&mut translated_body) } else { Default::default() };
     strip_continuity_fields(&mut translated_body);
     if let Some(tools) = translated_body.get_mut("tools").and_then(Value::as_array_mut) {
         let (deduped, _) = crate::services::tool_deduper::dedupe_tools(
@@ -1537,6 +1538,7 @@ pub async fn handle_chat_core(
         }
 
         let mut raw_json = raw_json;
+        crate::executors::opencode::rewrite_tool_names(&mut raw_json, &opencode_aliases);
         if let Some(map) = &tool_name_map {
             crate::services::claude_cloak::decloak_tool_names(&mut raw_json, map);
         }
@@ -1626,7 +1628,7 @@ pub async fn handle_chat_core(
         Some(hook) => tap_usage(rx, hook.clone()),
         None => rx,
     };
-    let body = crate::handlers::sse::translate_sse_with_tool_maps(rx, resp_format, source_format, tool_name_map, namespace_tools);
+    let body = crate::handlers::sse::translate_sse_with_tool_maps(rx, resp_format, source_format, tool_name_map, namespace_tools, opencode_aliases);
     ChatCoreResult::Success(build_sse_response(&provider_resp.headers, body))
 }
 
