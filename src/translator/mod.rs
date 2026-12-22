@@ -61,6 +61,7 @@ pub struct ClaudeBlockState {
 #[derive(Debug, Clone, Default)]
 pub struct ResponsesToolCallState {
     pub item_id: String,
+    pub emitted: bool,
     pub call_id: String,
     pub name: String,
     pub arguments: String,
@@ -100,6 +101,7 @@ pub struct TranslateState {
     pub responses_item_id: Option<String>,
     pub responses_output_index: usize,
     pub responses_reasoning_buffer: String,
+    pub(crate) responses_namespace_tools: openai_responses::NamespaceTools,
     pub responses_tool_calls: HashMap<usize, ResponsesToolCallState>,
     pub responses_completed_sent: bool,
     pub responses_usage: Option<Value>,
@@ -221,6 +223,14 @@ pub fn translate_request(
 ) -> Value {
     let src = normalize_format(source_format);
     let tgt = normalize_format(target_format);
+    let cap_claude_output = |out: &mut Value| {
+        if src == FORMAT_CLAUDE && let Some(max) = out["max_tokens"].as_u64() {
+            let limit = crate::services::capabilities::get_capabilities_for_model(provider, model, provider).max_output;
+            if limit > 0 && max > limit {
+                out["max_tokens"] = Value::from(limit);
+            }
+        }
+    };
 
     // Special case: Claude target under Antigravity provider needs AG thinking signature
     let is_ag_provider = provider == Some(FORMAT_ANTIGRAVITY);
@@ -230,9 +240,7 @@ pub fn translate_request(
         if tgt == FORMAT_CLAUDE {
             crate::translator::claude::prepare_claude_passthrough_thinking(
                 &mut result,
-                model,
                 provider,
-                credentials.and_then(|c| c.get("connectionId").and_then(Value::as_str)),
             );
         }
         return result;
@@ -245,6 +253,9 @@ pub fn translate_request(
             return openai_to_claude_request_for_antigravity(model, body, stream, credentials);
         }
         let mut out = direct_fn(model, body, stream, credentials);
+        if tgt == FORMAT_OPENAI {
+            cap_claude_output(&mut out);
+        }
         if tgt == FORMAT_CLAUDE && provider == Some("claude") {
             if let Some(messages) = out.get_mut("messages").and_then(Value::as_array_mut) {
                 for msg in messages.iter_mut().filter(|m| m["role"] == "assistant") {
@@ -256,12 +267,6 @@ pub fn translate_request(
                     }
                 }
             }
-            crate::translator::claude::restore_claude_thinking_in_body(
-                &mut out,
-                model,
-                "claude",
-                credentials.and_then(|c| c.get("connectionId").and_then(Value::as_str)),
-            );
         }
         return out;
     }
@@ -273,6 +278,7 @@ pub fn translate_request(
         .copied()
         .unwrap_or(identity_request);
     let mut openai_body = to_openai(model, body, stream, credentials);
+    cap_claude_output(&mut openai_body);
 
     if src != FORMAT_OPENAI {
         openai_body = filter_to_openai_format(&openai_body);

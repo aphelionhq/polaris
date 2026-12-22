@@ -40,6 +40,7 @@
       var box = document.getElementById("cl-box");
 
       var query = document.getElementById("cl-query"), level = document.getElementById("cl-level"), tag = document.getElementById("cl-tag");
+      var ICONS = {"❌": "ERROR", "⚠": "WARN", "ℹ": "INFO", "🔍": "DEBUG"};
       var rows = [], revision = 0;
       function render() {
         var q = query.value.trim().toLowerCase();
@@ -52,7 +53,7 @@
       function setRows(lines) {
         rows = lines.map(function (l) {
           var text = typeof l === "string" ? l : typeof l?.text === "string" ? l.text : JSON.stringify(l);
-          var severity = String(l?.level || text.match(/\b(ERROR|WARN|INFO|DEBUG|TRACE)\b/i)?.[1] || "").toUpperCase();
+          var severity = String(l?.level || ICONS[text.match(/^\[[\d:]+\] (❌|⚠|ℹ|🔍)/u)?.[1]] || text.match(/\b(ERROR|WARN|INFO|DEBUG|TRACE)\b/i)?.[1] || "").toUpperCase();
           return {text: text, level: severity, tag: l?.tag || text.match(/\[([A-Z][A-Z0-9_]*)\]/)?.[1] || ""};
         });
         var selected = tag.value;

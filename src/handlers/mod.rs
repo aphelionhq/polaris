@@ -52,6 +52,7 @@ pub struct ExecutorRequest {
     pub client_requested_streaming: bool,
     pub credentials: Credentials,
     pub provider_session_id: Option<String>,
+    pub replay: Option<std::sync::Arc<crate::services::replay::ReplayScope>>,
     pub client_tool: Option<String>,
 }
 

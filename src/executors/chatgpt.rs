@@ -1,6 +1,6 @@
 //! ChatGPT "Sign in with ChatGPT" (SIWC) plan-usage executor.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 pub const CHATGPT_ISSUER: &str = "https://auth.openai.com";
 pub const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
@@ -42,13 +42,14 @@ fn is_client_tool(t: &str) -> bool {
     matches!(t, "function" | "custom")
 }
 
-fn check_tools(tools: &Value, depth: usize) -> Result<(), String> {
+fn sanitize_tools(tools: &Value, depth: usize) -> Result<Vec<Value>, String> {
     if depth > 5 {
         return Err("Invalid ChatGPT tools.".to_string());
     }
     let Some(arr) = tools.as_array() else {
         return Err("Invalid ChatGPT tools.".to_string());
     };
+    let mut supported = Vec::new();
     for item in arr {
         let Some(obj) = item.as_object() else {
             return Err("Invalid ChatGPT tools.".to_string());
@@ -58,13 +59,12 @@ fn check_tools(tools: &Value, depth: usize) -> Result<(), String> {
             let sub = obj
                 .get("tools")
                 .ok_or_else(|| "Invalid ChatGPT tools.".to_string())?;
-            check_tools(sub, depth + 1)?;
-        } else if !is_hosted_tool(typ) && !is_client_tool(typ) {
-            let preview: String = typ.chars().take(60).collect();
-            return Err(format!("ChatGPT does not support tool type: {preview}"));
+            supported.extend(sanitize_tools(sub, depth + 1)?);
+        } else if is_hosted_tool(typ) || is_client_tool(typ) {
+            supported.push(item.clone());
         }
     }
-    Ok(())
+    Ok(supported)
 }
 
 pub fn has_chatgpt_plan_scope(psd: Option<&Value>) -> bool {
@@ -98,16 +98,15 @@ pub fn prepare_chatgpt_request(model: &str, source: &Value) -> Result<Value, Str
             let sub = obj
                 .get("tools")
                 .ok_or_else(|| "Invalid ChatGPT tools.".to_string())?;
-            check_tools(sub, 0)?;
+            obj.insert("tools".into(), Value::Array(sanitize_tools(sub, 0)?));
         }
         if obj.get("role").and_then(Value::as_str) == Some("system") {
             obj.insert("role".into(), json!("developer"));
         }
     }
 
-    if let Some(tools_val) = body.get("tools").cloned() {
-        check_tools(&tools_val, 0)?;
-        let arr = tools_val.as_array().cloned().unwrap_or_default();
+    if let Some(tools_val) = body.get("tools") {
+        let arr = sanitize_tools(tools_val, 0)?;
         let mut client_tools = Vec::new();
         let mut hosted_tools = Vec::new();
         for tool in arr {
@@ -230,16 +229,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_tool_types_and_checks_scope() {
-        let err = prepare_chatgpt_request(
+    fn strips_unsupported_tool_types_and_checks_scope() {
+        let request = prepare_chatgpt_request(
             "gpt-6.3-astra",
             &json!({
                 "input": "hello",
-                "tools": [{"type": "code_interpreter"}]
+                "tools": [{"type": "code_interpreter"}, {"type": "namespace", "tools": [{"type": "function", "name": "search"}]}]
             }),
         )
-        .unwrap_err();
-        assert!(err.contains("does not support tool type: code_interpreter"));
+        .unwrap();
+        assert_eq!(request["tools"], json!([]));
+        assert_eq!(request["input"][0]["tools"], json!([{"type": "function", "name": "search"}]));
         assert!(!has_chatgpt_plan_scope(Some(&json!({"scopes": ["openid", "profile"]}))));
         assert!(has_chatgpt_plan_scope(Some(&json!({"scopes": ["openid", "chatgpt.tokens.use.direct"]}))));
     }

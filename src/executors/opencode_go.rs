@@ -7,6 +7,7 @@ pub(super) fn is_responses(provider: &str, model: &str) -> bool {
         .and_then(Value::as_str)
         == Some("openai-responses")
         || model.starts_with("muse-spark")
+        || model.starts_with("muse-ember")
 }
 
 pub(super) fn prepare(body: &mut Value, model: &str) {

@@ -15,7 +15,6 @@ pub(super) const MISSING_PROJECT_ID_MSG: &str = "Missing Google projectId for th
 pub(super) const ANTIGRAVITY_PROMPT_REJECTED_MESSAGE: &str = "Antigravity rejected this request (upstream 429 RESOURCE_EXHAUSTED with no quota details, so this is not your quota). Antigravity refuses system prompts that carry certain third-party agent text. 9router rewrites the known strings (ANTIGRAVITY_PROMPT_REWRITES) and retries a refused prompt once with the system text moved into the first user turn, but this request was still refused.";
 const MAX_ANTIGRAVITY_OUTPUT_TOKENS: i64 = 64_000;
 
-const DEFAULT_THINKING_AG_SIGNATURE: &str = "EuwGCukGAXLI2nxwZIq54WWSoL/YN0P3TsDZ7zRnLi8g0S4aVr2HUGxvaHKySuY6HAVzcE0GPGjXrytLIldxthSvfxgUlJh6Qa9Z+Oj5QZBlYdg6HaJ6yuY5R7waE6rdwBsRf7Ft2j3DJ9rMi9qhWFqApewYtPhls3VHtuvND3l8Rm09+lbAXQs6KKWEWrxNLKTBkfpMgXhRERc/TQRMZu1twAablm6/Zk1tsYRvfWKLsNbeKF+CCojJdXJKvnR/8Ouuoa+Y2Ti20hcW7aZIIjZDFYPU//k6Ybmhg69J/imbFai2ckhfLaisqdDkdoIiBJScTOUvYqP6AE9d4MsydSC+UlhIMk4hoP76R8vUSCZRMkjOaDXstf/QoVZKbt94wyRZgAJ1G0BqI8L5ow86kLpA4wJEtxsRGymOE4bKUvApveBakYDNM9APkf+LbtbzWSseGjoZcSlycF9iN8Q2XNYKRrHbv3Lr5Y8JjdH/5y/6SHkNehTEZugaeGnSPSyCTWto1kQgHpxdWmhkLfJGNUGLmue7Mesj4TSms4J33mRpYVhNB/J333FCqIP0hr/E7BkkjEn7yZ4X7SQlh+xKPurapsnHRwiKmtsilmEFrnTE9iQr+pMr6M29qqFNv1tr5yumbaJw8JW9sB15tNsRv+dW6BjNanbsKz7HCgKUBc8tGy+7YuhXzAfViyRefcjK7eZW0Fbyt7AbybJTKz78W8NH7ye6LAwzOebXpeZ4D43fNIt8bKh26qgduSQv/7o+pAflkuqHZ99YWgHQ8h8OkZFi3eOiSYjsjhdZ/czWOdoPI/OnqIldzMPF5YlrKBLFX8VhRKVmqgsmWf5PHGulHhMkVlS+XG2UIseGy69ARa93D78Gsa+1n1kJr7EEB7Rh+27vUMxVYLdz1yMSvE5nalTAlg/ZeG8+XQ0cHuAI3KbQpHW2Q++RdXfm5JzD5WdJZUU+Zn8t8UUn85BH4RxZLeE0qJikgSsKoYVBc6YhiMjhPgkR95ReimY4Z0xCJdRo1gjexOFeODZMpQF6Yxnoic7IrdgsFA3iePTbFnPp3IAM1fAThWhXJUn3QInUOTd5o1qmTmn6REbL15g/JQNl+dqUoPkhleeb2V3kjqp1okmO3wMZbPknR3S1LZNmlS72/iBQUm+n2b/RCn4PjmM2";
 
 const REQUEST_BLACKLIST: &[&str] = &[
     "output_config",
@@ -31,7 +30,7 @@ pub fn default_endpoint() -> &'static str {
     DEFAULT_BASE_URL
 }
 
-pub(super) fn is_image_model(model: &str) -> bool {
+pub fn is_image_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.contains("image") || lower.contains("imagen")
 }
@@ -581,40 +580,9 @@ pub(super) fn prepare(
                 c_obj.insert("role".into(), json!("user"));
             }
             if let Some(parts) = c_obj.get("parts").and_then(Value::as_array).cloned() {
-                let mut first_fc_seen = false;
-                let mut filtered = Vec::new();
-                for p in parts {
-                    let Some(mut p_obj) = p.as_object().cloned() else {
-                        continue;
-                    };
-                    let has_fc = p_obj.contains_key("functionCall");
-                    if p_obj.get("thought").and_then(Value::as_bool) == Some(true) && !has_fc {
-                        continue;
-                    }
-                    if p_obj.contains_key("thoughtSignature")
-                        && !has_fc
-                        && !p_obj.contains_key("text")
-                    {
-                        continue;
-                    }
-                    if has_fc {
-                        let sig = p_obj.get("thoughtSignature").and_then(Value::as_str);
-                        let needs_restore = sig.is_none_or(crate::services::thought_signature_store::is_placeholder_signature);
-                        if needs_restore
-                            && let Some(call_id) = p_obj.get("functionCall").and_then(|fc| fc.get("id")).and_then(Value::as_str)
-                            && let Some(saved) = crate::services::thought_signature_store::get_thought_signature(call_id, Some(&session_id), Some(&resolved_model))
-                        {
-                            p_obj.insert("thoughtSignature".into(), json!(saved));
-                        } else if !p_obj.contains_key("thoughtSignature") && !first_fc_seen {
-                            p_obj.insert(
-                                "thoughtSignature".into(),
-                                json!(DEFAULT_THINKING_AG_SIGNATURE),
-                            );
-                        }
-                        first_fc_seen = true;
-                    }
-                    filtered.push(Value::Object(p_obj));
-                }
+                // Keep signed parts in their original position. Unsigned thought text cannot be replayed.
+                let filtered = parts.into_iter().filter(|p| p.is_object() && (p["thought"] != true
+                    || p.get("functionCall").is_some() || p.get("thoughtSignature").is_some() || p.get("thought_signature").is_some())).collect();
                 c_obj.insert("parts".into(), Value::Array(filtered));
             }
             new_contents.push(Value::Object(c_obj));
@@ -712,7 +680,7 @@ pub(super) fn prepare(
             let config = inner.entry("generationConfig").or_insert_with(|| json!({}));
             if let Some(config) = config.as_object_mut() {
                 let wire_level = if level == "xhigh" { "high" } else { level };
-                let floor = match level { "minimal" => 4096, "low" => 8192, "medium" => 16384, _ => 65535 };
+                let floor = match level { "minimal" => 4096, "low" => 8192, "medium" => 16384, _ => MAX_ANTIGRAVITY_OUTPUT_TOKENS };
                 config.insert("thinkingConfig".into(), json!({"thinkingLevel":wire_level,"includeThoughts":wire_level != "minimal"}));
                 let current = config.get("maxOutputTokens").and_then(Value::as_i64).unwrap_or(0);
                 config.insert("maxOutputTokens".into(), json!(current.max(floor)));
@@ -725,8 +693,10 @@ pub(super) fn prepare(
     {
         strip_gemini4_sampling_params(gen_cfg, &resolved_model);
         if let Some(max_tok) = gen_cfg.get("maxOutputTokens").and_then(Value::as_i64) {
-            if max_tok > MAX_ANTIGRAVITY_OUTPUT_TOKENS {
-                gen_cfg.insert("maxOutputTokens".into(), json!(MAX_ANTIGRAVITY_OUTPUT_TOKENS));
+            let long = crate::services::capabilities::get_capabilities_for_model(Some("antigravity"), model, None).long_decode;
+            let cap = if long { super::long_decode::MAX_OUTPUT as i64 } else { MAX_ANTIGRAVITY_OUTPUT_TOKENS };
+            if max_tok > cap {
+                gen_cfg.insert("maxOutputTokens".into(), json!(cap));
             }
         }
     }

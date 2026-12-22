@@ -101,18 +101,19 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "polaris=info".into()),
-        )
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "polaris=info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(services::console_log::ConsoleLayer)
         .init();
 
     let url = db::database_url()?;
     let pool = db::open(&url).await?;
-    services::thought_signature_store::init(pool.clone()).await;
+    services::replay::start_cleanup(pool.clone());
     services::custom_caps_override::init(pool.clone());
     oauth::start_background_refresh(pool.clone());
+    services::model_sync::start(pool.clone());
 
     let listener = tokio::net::TcpListener::bind((config::host().as_str(), config::port())).await?;
     tracing::info!("listening on {}", listener.local_addr()?);

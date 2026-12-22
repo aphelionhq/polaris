@@ -2,6 +2,7 @@
 use anyhow::{Context, bail};
 use serde_json::Value;
 mod antigravity;
+pub use antigravity::is_image_model as is_antigravity_image_model;
 pub(crate) mod azure;
 pub(crate) mod deepseek_web_done_terminator;
 pub(crate) mod bedrock;
@@ -24,11 +25,12 @@ mod grok_cli;
 mod iflow;
 mod kimchi;
 mod kiro;
+mod long_decode;
 mod mimo_free;
 mod minimax_code;
 mod mistral;
 mod muse_web;
-mod opencode;
+pub(crate) mod opencode;
 mod opencode_go;
 mod opencode_zen;
 pub(crate) mod orcarouter;
@@ -93,6 +95,30 @@ fn compat_node_url(provider: &str, psd: Option<&Value>) -> String {
     };
     let path = if responses { "/responses" } else { "/chat/completions" };
     format!("{}{path}", base_of("https://api.openai.com/v1"))
+}
+
+fn force_nemotron_nonempty_content(model: &str, body: &mut Value) {
+    if body["model"].as_str().filter(|id| !id.is_empty()).unwrap_or(model)
+        != "nvidia/nemotron-3.5-lightning-30b-a3b"
+    {
+        return;
+    }
+    if let Some(body) = body.as_object_mut() {
+        let kwargs = body.entry("chat_template_kwargs").or_insert(Value::Null);
+        if !kwargs.is_object() {
+            *kwargs = Value::Object(Default::default());
+        }
+        kwargs["force_nonempty_content"] = Value::Bool(true);
+    }
+}
+
+#[test]
+fn nemotron_nonempty_quirk_preserves_template_options() {
+    let mut body = serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}});
+    force_nemotron_nonempty_content("different", &mut body);
+    assert!(body["chat_template_kwargs"].get("force_nonempty_content").is_none());
+    force_nemotron_nonempty_content("nvidia/nemotron-3.5-lightning-30b-a3b", &mut body);
+    assert_eq!(body["chat_template_kwargs"], serde_json::json!({"enable_thinking": false, "force_nonempty_content": true}));
 }
 
 async fn compat_node(client: &reqwest::Client, request: &ExecutorRequest) -> anyhow::Result<reqwest::Response> {
@@ -322,7 +348,14 @@ mod relay_family_tests {
 
 /// Sends a translated request and leaves the upstream body unbuffered.
 /// The response exposes both `status()` and `bytes_stream()`, including on errors.
-pub async fn execute(
+pub async fn execute(client: &reqwest::Client, request: ExecutorRequest) -> anyhow::Result<reqwest::Response> {
+    match long_decode::max_hops(&request) {
+        0 => execute_once(client, request).await,
+        hops => long_decode::run(client, request, hops).await,
+    }
+}
+
+async fn execute_once(
     client: &reqwest::Client,
     mut request: ExecutorRequest,
 ) -> anyhow::Result<reqwest::Response> {
@@ -705,6 +738,9 @@ pub async fn execute(
         )? {
             builder = builder.header(name, value);
         }
+    }
+    if provider.id == "nvidia" {
+        force_nemotron_nonempty_content(&request.model, &mut request.body);
     }
     crate::translator::param_support::strip_unsupported_params(&provider.id, &request.model, &mut request.body);
     let claude_token = request
@@ -2235,7 +2271,8 @@ mod tests {
         assert!(!sys.contains("x-anthropic-billing-header"));
         let parts = body["request"]["contents"][0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
-        assert!(parts[0]["thoughtSignature"].is_string());
+        // services::replay adds signatures before the executor runs, so none is made up here.
+        assert!(parts[0].get("thoughtSignature").is_none());
         assert_eq!(
             body["request"]["tools"][0]["functionDeclarations"][0]["name"],
             "my_tool_"
