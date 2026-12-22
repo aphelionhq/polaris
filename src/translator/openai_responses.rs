@@ -139,6 +139,12 @@ pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
 }
 
 #[test]
+fn unknown_namespace_choice_is_rejected() {
+    let mut body = json!({"input":"hello","tool_choice":{"type":"function","namespace":"files","name":"missing"}});
+    assert_eq!(flatten_namespace_tools(&mut body), Err("Invalid namespaced tool choice"));
+}
+
+#[test]
 fn namespaced_custom_tool_stream_emits_raw_input() {
     let mut state = crate::translator::init_state(FORMAT_OPENAI_RESPONSES);
     state.responses_namespace_tools.insert("alias".into(), ("files".into(), "patch".into(), true));
