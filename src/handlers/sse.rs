@@ -75,10 +75,20 @@ pub fn translate_sse_to_body(
 }
 
 pub fn translate_sse_with_cloaking(
+    upstream_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    target_format: String,
+    source_format: String,
+    tool_name_map: Option<crate::services::claude_cloak::ToolNameMap>,
+) -> Body {
+    translate_sse_with_tool_maps(upstream_rx, target_format, source_format, tool_name_map, Default::default())
+}
+
+pub(crate) fn translate_sse_with_tool_maps(
     mut upstream_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     target_format: String,
     source_format: String,
     tool_name_map: Option<crate::services::claude_cloak::ToolNameMap>,
+    namespace_tools: crate::translator::openai_responses::NamespaceTools,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
@@ -98,7 +108,8 @@ pub fn translate_sse_with_cloaking(
             |state: &mut crate::translator::TranslateState, done_sent: &mut bool| -> Vec<Bytes> {
                 let mut frames = Vec::new();
                 let tail = translate_response(&target_format, &source_format, None, state);
-                for item in tail {
+                for mut item in tail {
+                    crate::translator::openai_responses::restore_namespace_tools(&mut item, &namespace_tools);
                     frames.push(Bytes::from(format_sse(&item, &source_format)));
                 }
                 if !*done_sent
@@ -180,7 +191,8 @@ pub fn translate_sse_with_cloaking(
                                         Some(&val),
                                         &mut state,
                                     );
-                                    for item in translated {
+                                    for mut item in translated {
+                    crate::translator::openai_responses::restore_namespace_tools(&mut item, &namespace_tools);
                                         let frame = Bytes::from(format_sse(&item, &source_format));
                                         if tx.send(Ok(frame)).await.is_err() {
                                             return;
@@ -219,7 +231,8 @@ pub fn translate_sse_with_cloaking(
                 }
                 let translated =
                     translate_response(&target_format, &source_format, Some(&val), &mut state);
-                for item in translated {
+                for mut item in translated {
+                    crate::translator::openai_responses::restore_namespace_tools(&mut item, &namespace_tools);
                     let frame = Bytes::from(format_sse(&item, &source_format));
                     if tx.send(Ok(frame)).await.is_err() {
                         return;

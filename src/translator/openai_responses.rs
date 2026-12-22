@@ -12,6 +12,80 @@ use crate::translator::schema::{
 };
 use crate::translator::{ResponsesToolCallState, TranslateState};
 
+pub(crate) type NamespaceTools = std::collections::HashMap<String, (String, String)>;
+
+pub(crate) fn flatten_namespace_tools(body: &mut Value) -> NamespaceTools {
+    use std::collections::{HashMap, HashSet};
+    let mut map = NamespaceTools::new();
+    let mut aliases = HashMap::new();
+    let mut tools = body["tools"].as_array().cloned().unwrap_or_default();
+    if let Some(input) = body["input"].as_array() {
+        tools.extend(input.iter().filter(|i| i["type"] == "additional_tools").filter_map(|i| i["tools"].as_array()).flatten().cloned());
+    }
+    let mut reserved: HashSet<String> = tools.iter().filter(|t| t["type"] != "namespace").filter_map(|t| t["function"]["name"].as_str().or_else(|| t["name"].as_str()).map(str::to_owned)).collect();
+    let mut alias = |ns: &str, name: &str| {
+        aliases.entry((ns.to_owned(), name.to_owned())).or_insert_with(|| {
+            let key = json!([ns, name]);
+            let label: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(28).collect();
+            for attempt in 0.. {
+                let hash = ring::digest::digest(&ring::digest::SHA256, format!("{key}:{attempt}").as_bytes());
+                let hex: String = hash.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect();
+                let candidate = format!("ns_{label}_{hex}");
+                if reserved.insert(candidate.clone()) { return candidate; }
+            }
+            unreachable!()
+        }).clone()
+    };
+    let mut flat = Vec::new();
+    for group in tools {
+        if group["type"] != "namespace" { flat.push(group); continue; }
+        let Some(ns) = group["name"].as_str().filter(|n| !n.trim().is_empty()) else { continue; };
+        let Some(children) = group["tools"].as_array() else { continue; };
+        for tool in children {
+            let Some(name) = tool["name"].as_str().filter(|n| !n.trim().is_empty()) else { continue; };
+            if tool["type"] != "function" { continue; }
+            let wire = alias(ns, name);
+            if map.insert(wire.clone(), (ns.to_owned(), name.to_owned())).is_none() {
+                let mut tool = tool.clone();
+                tool["name"] = json!(wire);
+                flat.push(tool);
+            }
+        }
+    }
+    let rewrite = |item: &mut Value, alias: &mut dyn FnMut(&str, &str) -> String| {
+        if let (Some(ns), Some(name)) = (item["namespace"].as_str(), item["name"].as_str()) {
+            let wire = alias(ns, name);
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("namespace");
+                obj.insert("name".into(), json!(wire));
+            }
+        }
+    };
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|i| i["type"] != "additional_tools");
+        for item in items.iter_mut().filter(|i| i["type"] == "function_call") { rewrite(item, &mut alias); }
+    }
+    if let Some(choice) = body.get_mut("tool_choice") { rewrite(choice, &mut alias); }
+    if let Some(obj) = body.as_object_mut() && (!flat.is_empty() || obj.contains_key("tools")) {
+        obj.insert("tools".into(), Value::Array(flat));
+    }
+    map
+}
+
+pub(crate) fn restore_namespace_tools(body: &mut Value, map: &NamespaceTools) {
+    if map.is_empty() { return; }
+    if body["type"] == "function_call" && let Some((ns, name)) = body["name"].as_str().and_then(|name| map.get(name)) {
+        body["namespace"] = json!(ns);
+        body["name"] = json!(name);
+    }
+    if let Some(items) = body.get_mut("output").and_then(Value::as_array_mut) {
+        for item in items { restore_namespace_tools(item, map); }
+    }
+    for key in ["item", "response"] {
+        if let Some(item) = body.get_mut(key) { restore_namespace_tools(item, map); }
+    }
+}
+
 // ============================================================================
 // Request: OpenAI Responses -> OpenAI Chat Completions
 // ============================================================================

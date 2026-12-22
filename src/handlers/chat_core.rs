@@ -1149,6 +1149,12 @@ pub async fn handle_chat_core(
     let passthrough = options.client_tool.as_deref().is_some_and(|client| {
         crate::services::client_detector::is_native_passthrough(client, &options.provider)
     });
+    let mut request_body = options.body.clone();
+    let namespace_tools = if source_format == FORMAT_OPENAI_RESPONSES && source_format != target_format && !passthrough {
+        crate::translator::openai_responses::flatten_namespace_tools(&mut request_body)
+    } else {
+        Default::default()
+    };
     let mut translated_body = if passthrough {
         let mut body = options.body.clone();
         if target_format == FORMAT_CLAUDE {
@@ -1164,7 +1170,7 @@ pub async fn handle_chat_core(
         &source_format,
         &target_format,
         &upstream_model,
-        &options.body,
+        &request_body,
         stream,
         Some(&creds_val),
         Some(&options.provider),
@@ -1532,6 +1538,8 @@ pub async fn handle_chat_core(
             raw_json
         };
 
+        crate::translator::openai_responses::restore_namespace_tools(&mut translated, &namespace_tools);
+
         if source_format == FORMAT_OPENAI
             && let Some(obj) = translated.as_object_mut()
         {
@@ -1609,7 +1617,7 @@ pub async fn handle_chat_core(
         Some(hook) => tap_usage(rx, hook.clone()),
         None => rx,
     };
-    let body = crate::handlers::sse::translate_sse_with_cloaking(rx, resp_format, source_format, tool_name_map);
+    let body = crate::handlers::sse::translate_sse_with_tool_maps(rx, resp_format, source_format, tool_name_map, namespace_tools);
     ChatCoreResult::Success(build_sse_response(&provider_resp.headers, body))
 }
 
