@@ -165,7 +165,7 @@ The image runs as a non-root user (uid 10001) and stores state in `/data`. Publi
 | `DATABASE_URL` | required | PostgreSQL connection URL (`POLARIS_DATABASE_URL` takes precedence). Tests use `TEST_DATABASE_URL`. |
 | `PORT` | `20127` | Listen port. |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only in containers or behind a firewall. |
-| `DATA_DIR` | `~/.9router` | Directory for `jwt-secret`, catalog overrides and supervised process state. |
+| `DATA_DIR` | `~/.9router` | Directory for `jwt-secret`, `auth/thinking-cache.key` (encrypts saved reasoning, created on first use), catalog overrides and supervised process state. |
 | `DASHBOARD_PASSWORD` | none | Dashboard login password. If unset, the password stored in the DB `settings` row is used. |
 | `JWT_SECRET` | `<DATA_DIR>/jwt-secret` | HMAC secret for dashboard session tokens. Use a long random value. |
 | `GEMINI_CLI_OAUTH_CLIENT_ID` / `_SECRET` | none | Google OAuth client for the `gemini-cli` provider. |
