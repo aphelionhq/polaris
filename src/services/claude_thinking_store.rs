@@ -5,6 +5,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
+#[derive(Clone, Debug)]
+pub struct ReplayContext {
+    pub db: sqlx::PgPool,
+    pub caller: String,
+}
+
+impl ReplayContext {
+    pub async fn remember_claude(&self, connection: &str, session: &str, model: &str, content: &[Value]) {
+        let Some(secret) = crate::crypto::key() else { return };
+        let Some((segments, _)) = collect_segments(content) else { return };
+        let model = normalize_model(model);
+        let scope = [self.caller.as_str(), connection, session, model.as_str()];
+        for segment in segments {
+            if let Some(tool) = content.iter().find(|b| b["type"] == "tool_use" && b["id"] == segment.tool_use_id) {
+                let _ = crate::db::write_replay(&self.db, &secret, &scope, "claude", &tool.to_string(), &json!(segment.blocks)).await;
+            }
+        }
+    }
+
+    pub async fn restore_claude(&self, connection: &str, session: &str, model: &str, body: &mut Value) {
+        let Some(secret) = crate::crypto::key() else { return };
+        if !matches!(body["thinking"]["type"].as_str(), Some("enabled" | "adaptive")) { return }
+        let Some(messages) = body["messages"].as_array_mut() else { return };
+        let model = normalize_model(model);
+        let scope = [self.caller.as_str(), connection, session, model.as_str()];
+        for message in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+            let Some(blocks) = message["content"].as_array_mut() else { continue };
+            if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))) { continue }
+            for i in (0..blocks.len()).rev() {
+                if blocks[i]["type"] == "tool_use"
+                    && let Some(Value::Array(saved)) = crate::db::read_replay(&self.db, &secret, &scope, "claude", &blocks[i].to_string()).await
+                {
+                    blocks.splice(i..i, saved);
+                }
+            }
+        }
+    }
+}
+
 pub const TTL_MS: u64 = 60 * 60 * 1000;
 pub const MAX_ENTRIES: usize = 1000;
 pub const MAX_ENTRY_CHARS: usize = 2 * 1024 * 1024;
@@ -531,6 +570,12 @@ impl ClaudeSseThinkingAssembler {
             }
             _ => {}
         }
+    }
+
+    pub fn into_content(mut self) -> Vec<Value> {
+        let rem = std::mem::take(&mut self.pending);
+        if !rem.trim().is_empty() { self.process_line(&rem); }
+        self.blocks.into_iter().filter(|b| !b.is_null()).collect()
     }
 
     pub fn finish(

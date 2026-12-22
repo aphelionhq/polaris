@@ -52,6 +52,7 @@ pub struct ExecutorRequest {
     pub client_requested_streaming: bool,
     pub credentials: Credentials,
     pub provider_session_id: Option<String>,
+    pub replay: Option<crate::services::claude_thinking_store::ReplayContext>,
     pub client_tool: Option<String>,
 }
 

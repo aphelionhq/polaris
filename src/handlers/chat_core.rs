@@ -89,6 +89,7 @@ pub struct ChatCoreOptions {
     pub user_agent: Option<String>,
     pub client_tool: Option<String>,
     pub provider_session_id: Option<String>,
+    pub replay: Option<crate::services::claude_thinking_store::ReplayContext>,
     /// Upper bound for upstream response headers. Exceeding it returns status 504.
     pub first_response_timeout: Option<std::time::Duration>,
     pub token_saver: Option<TokenSaverConfig>,
@@ -1301,7 +1302,8 @@ pub async fn handle_chat_core(
         stream,
         client_requested_streaming: client_requested_stream,
         credentials: options.credentials.clone(),
-        provider_session_id: options.provider_session_id.clone(),
+        provider_session_id: options.provider_session_id.clone().or_else(|| crate::services::systemone_router::client_session_id(&Default::default(), &options.body)),
+        replay: options.replay.clone(),
         client_tool: options.client_tool.clone(),
     };
 
@@ -1638,7 +1640,7 @@ mod header_tests {
                 body: json!({"stream":stream,"modalities":["text","image"],"messages":[{"role":"user","content":"draw"}]}),
                 provider: "antigravity".into(), model: "gemini-3.1-flash-image".into(),
                 credentials: Credentials::default(), source_format_override: None, endpoint_path: None, accept_header: None, user_agent: None,
-                client_tool: None, provider_session_id: None, first_response_timeout: None, token_saver: None, prompt_injections: vec![],
+                client_tool: None, provider_session_id: None, replay: None, first_response_timeout: None, token_saver: None, prompt_injections: vec![],
             };
             let ChatCoreResult::Success(response) = handle_chat_core(options, &Image, &ChatCoreHooks::default()).await else { panic!("request failed") };
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -1674,7 +1676,7 @@ mod header_tests {
                 provider: provider.into(), model: model.into(),
                 credentials: Credentials { access_token: Some("synthetic".into()), ..Default::default() },
                 source_format_override: None, endpoint_path: None, accept_header: None, user_agent: None,
-                client_tool: None, provider_session_id: None, first_response_timeout: None,
+                client_tool: None, provider_session_id: None, replay: None, first_response_timeout: None,
                 token_saver: Some(TokenSaverConfig { token_saver_enabled: true, headroom_enabled: true, headroom_url: url.clone(), headroom_timeout_ms: 3000, ..Default::default() }),
                 prompt_injections: vec![],
             };
@@ -1703,7 +1705,7 @@ mod header_tests {
                 provider: provider.into(), model: model.into(),
                 credentials: Credentials { access_token: Some("sk-ant-oat-synthetic".into()), ..Default::default() },
                 source_format_override: None, endpoint_path: None, accept_header: None, user_agent: None,
-                client_tool: None, provider_session_id: None, first_response_timeout: None,
+                client_tool: None, provider_session_id: None, replay: None, first_response_timeout: None,
                 token_saver: Some(TokenSaverConfig { token_saver_enabled:true, rtk_enabled:true, caveman_enabled:true, caveman_level:Some("full".into()), brief_level:Some("ultra".into()), ponytail_enabled:true, ponytail_level:Some("ultra".into()), ..Default::default() }),
                 prompt_injections: vec![json!({"mode":"chat","turns":[{"role":"user","content":"example question"},{"role":"assistant","content":"example answer"}]})],
             };
@@ -1856,7 +1858,7 @@ mod usage_cache_tests {
             accept_header: None,
             user_agent: None,
             client_tool: None,
-            provider_session_id: None,
+            provider_session_id: None, replay: None,
             first_response_timeout: None,
             token_saver: None,
             prompt_injections: vec![],
@@ -1877,7 +1879,7 @@ mod usage_cache_tests {
             accept_header: None,
             user_agent: None,
             client_tool: None,
-            provider_session_id: None,
+            provider_session_id: None, replay: None,
             first_response_timeout: None,
             token_saver: None,
             prompt_injections: vec![],
@@ -1897,7 +1899,7 @@ mod usage_cache_tests {
             accept_header: None,
             user_agent: None,
             client_tool: None,
-            provider_session_id: None,
+            provider_session_id: None, replay: None,
             first_response_timeout: None,
             token_saver: None,
             prompt_injections: vec![],

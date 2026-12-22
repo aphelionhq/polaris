@@ -916,6 +916,9 @@ pub(crate) struct Hooks {
     pub(crate) api_key_id: Option<String>,
 }
 impl ChatHooks for Hooks {
+    fn replay_context(&self) -> Option<crate::services::claude_thinking_store::ReplayContext> {
+        Some(crate::services::claude_thinking_store::ReplayContext { db: self.state.db.clone(), caller: self.api_key_id.clone()? })
+    }
     fn pair_enabled<'a>(&'a self, name: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let load = |key: &'static str| async move {

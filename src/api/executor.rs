@@ -58,7 +58,6 @@ impl Executor for HttpExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .is_none_or(|u| u.starts_with("https://api.anthropic.com"));
-            let client_tool = req.client_tool.clone();
             let connection_id = Some(req.credentials.connection_id.clone()).filter(|s| !s.is_empty());
             let mut proxy_builder = if relay {
                 Some(
@@ -110,6 +109,7 @@ impl Executor for HttpExecutor {
             let provider_name = req.provider.clone();
             let available_account_count = req.credentials.available_account_count;
             let session_id = req.body.get("request").and_then(|r| r.get("sessionId")).and_then(|v| v.as_str()).map(str::to_owned);
+            let replay = req.replay.clone().zip(connection_id.clone()).zip(req.provider_session_id.clone());
             let active_client = proxy_client.as_ref().unwrap_or(&self.client);
             let mut exec_req = crate::executors::ExecutorRequest {
                 provider: req.provider,
@@ -125,6 +125,9 @@ impl Executor for HttpExecutor {
                 raw_headers: req.credentials.raw_headers,
             };
             let buffers_json = !req.client_requested_streaming;
+            if provider_name == "claude" && let Some(((context, connection), session)) = &replay {
+                context.restore_claude(connection, session, &model, &mut exec_req.body).await;
+            }
             let mut codex_overload_attempt = 0usize;
             let (mut response, codex_prefix) = loop {
                 let resp = crate::executors::execute(active_client, exec_req.clone())
@@ -303,8 +306,6 @@ impl Executor for HttpExecutor {
             }
             let body = if req.stream {
                 let (tx, rx) = tokio::sync::mpsc::channel(16);
-                let conn_id_for_cap = connection_id.clone();
-                let client_tool_for_cap = client_tool.clone();
                 tokio::spawn(async move {
                     let mut response = response;
                     let is_antigravity = provider_name == "antigravity";
@@ -496,12 +497,9 @@ impl Executor for HttpExecutor {
                                     }
                                 }
                                 if let Some(asm) = claude_asm.take() {
-                                    asm.finish(
-                                        &provider_name,
-                                        &model,
-                                        conn_id_for_cap.as_deref(),
-                                        client_tool_for_cap.as_deref(),
-                                    );
+                                    if let Some(((context, connection), session)) = &replay {
+                                        context.remember_claude(connection, session, &model, &asm.into_content()).await;
+                                    }
                                 }
                                 break;
                             }
@@ -529,13 +527,11 @@ impl Executor for HttpExecutor {
                     && (200..300).contains(&status)
                     && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
                 {
-                    crate::services::claude_thinking_store::capture_claude_thinking_from_json(
-                        &provider_name,
-                        &model,
-                        connection_id.as_deref(),
-                        client_tool.as_deref(),
-                        &parsed,
-                    );
+                    if let Some(((context, connection), session)) = &replay
+                        && let Some(content) = parsed["content"].as_array()
+                    {
+                        context.remember_claude(connection, session, &model, content).await;
+                    }
                 }
                 if trae_ok {
                     ExecutorBody::Bytes(crate::executors::trae::decode_non_stream(&raw, &model))
@@ -868,7 +864,7 @@ mod relay_tests {
                 body: json!({"model":"test", "stream":stream}), stream,
                 client_requested_streaming: stream,
                 credentials: Credentials { api_key: Some("secret".into()), provider_specific_data: json!({"baseUrl":"https://example.com/v1", "vercelRelayUrl":format!("http://{addr}/relay")}), ..Default::default() },
-                provider_session_id: None, client_tool: None,
+                provider_session_id: None, replay: None, client_tool: None,
             }).await.unwrap();
             assert_eq!(response.status, 200);
             let bytes = match response.body {
@@ -909,7 +905,7 @@ mod relay_tests {
                     provider_specific_data: json!({"projectId":"p1","baseUrl":format!("http://{addr}")}),
                     ..Default::default()
                 },
-                provider_session_id: None,
+                provider_session_id: None, replay: None,
                 client_tool: None,
             })
             .await
