@@ -585,6 +585,16 @@ pub fn prepare(
         }
     }
 
+    if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut)
+        && reasoning.get("effort").and_then(Value::as_str) == Some("persistent")
+    {
+        if matches!(model.as_str(), "gpt-6.3-astra" | "gpt-6.3-astra[1m]") {
+            reasoning.insert("effort".into(), json!("disabled"));
+        } else {
+            reasoning.remove("effort");
+        }
+    }
+
     // ponytail: gpt-6.2 rejects none/minimal (400 "Supported values are: low..max"); clamp to low.
     // Extend the prefix list if other models start rejecting them too.
     if model.starts_with("gpt-6.2")
@@ -661,6 +671,15 @@ mod tests {
         assert_eq!(body["instructions"], "policy");
         assert_eq!(body["tools"][0]["name"], "skill_view");
         assert!(!headers.iter().any(|(key, _)| *key == "x-openai-internal-codex-responses-lite"));
+    }
+
+    #[test]
+    fn persistent_effort_is_only_sent_for_astra() {
+        for model in ["gpt-6.3-astra", "gpt-6.3-astra[1m]", "gpt-6.1-terra"] {
+            let mut body = json!({"model":model,"input":[],"reasoning":{"effort":"persistent"}});
+            prepare(&mut body, None).unwrap();
+            assert_eq!(body["reasoning"]["effort"].as_str(), model.starts_with("gpt-6.3-astra").then_some("disabled"));
+        }
     }
 
     #[test]
