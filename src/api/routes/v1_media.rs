@@ -958,6 +958,13 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["data"][0]["url"], "https://img.example/ok.png");
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT connectionId, promptTokens, completionTokens FROM usageHistory WHERE endpoint = '/v1/images/generations'",
+        )
+        .fetch_all(&db_img)
+        .await
+        .unwrap();
+        assert_eq!(rows, vec![("img-2".to_owned(), 0, 0)]);
 
         // 3. STT: 2 accounts (429 -> 200)
         let addr = spawn_mock_media_server(
