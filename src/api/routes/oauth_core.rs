@@ -1113,6 +1113,20 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn google_ai_manual_exchange_rejects_unknown_or_mismatched_state() {
+        let (app, db) = test_app().await;
+        for code in ["authorization-code", "http://localhost/callback?code=authorization-code&state=other"] {
+            let request = Request::post("/api/oauth/google-ai-plan/exchange")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code,"state":"unknown","redirectUri":"http://localhost/callback","codeVerifier":"untrusted"}).to_string()))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM providerConnections").fetch_one(&db).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn cline_exchange_survives_missing_session_and_keeps_identity() {
         let (app, db) = test_app().await;
         let code = base64::engine::general_purpose::STANDARD.encode(r#"{"accessToken":"test-token","refreshToken":"test-refresh","email":"u@example.com","firstName":"User"}"#);
