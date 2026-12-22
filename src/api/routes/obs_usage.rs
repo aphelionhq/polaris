@@ -1227,6 +1227,7 @@ fn is_usage_apikey_provider(p: &str) -> bool {
             | "vercel-ai-gateway"
             | "commandcode"
             | "orcarouter"
+            | "openrouter"
             | "ollama"
             | "codebuddy-cn"
             | "codebuddy-intl"

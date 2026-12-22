@@ -19,6 +19,7 @@ mod misc_extra;
 pub mod opencode_go;
 pub mod opencode_zen;
 pub mod opendesign;
+mod openrouter;
 pub mod orcarouter;
 pub mod xiaomi_mimo;
 pub mod zed;
@@ -131,6 +132,7 @@ pub async fn get_usage_for_provider(conn: &Value, proxy: &Value, force: bool) ->
             | "opencode-go"
             | "opencode-zen"
             | "opendesign-go"
+            | "openrouter"
             | "deepseek"
             | "groq"
             | "zed"
@@ -183,6 +185,7 @@ pub async fn get_usage_for_provider(conn: &Value, proxy: &Value, force: bool) ->
         }
         "google-ai-plan" => google_ai_plan::get_usage(&client, token).await,
         "opendesign-go" => opendesign::get_usage(&client, psd).await,
+        "openrouter" => openrouter::get_usage(&client, key).await,
         "claude" => {
             claude::get_usage(
                 &client,
