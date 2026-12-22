@@ -1139,7 +1139,7 @@ async fn usage_stream(State(state): State<AppState>) -> impl IntoResponse {
         loop {
             tokio::select! {
                 biased;
-                _ = tx.closed() => break;
+                _ = tx.closed() => break,
                 _ = interval.tick() => {
                     let data = if first {
                         first = false;
