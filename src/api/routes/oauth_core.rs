@@ -29,6 +29,9 @@ struct OAuthSession {
     config: Option<crate::oauth::Config>,
     nonce: Option<String>,
     retained_client_id: Option<String>,
+    google_result: std::sync::Arc<tokio::sync::OnceCell<(StatusCode, Value)>>,
+    reconnect_id: Option<String>,
+    google_code: std::sync::Arc<OnceLock<ring::digest::Digest>>,
 }
 
 static OAUTH_SESSIONS: OnceLock<Mutex<HashMap<String, OAuthSession>>> = OnceLock::new();
@@ -300,6 +303,48 @@ struct CallbackQuery {
     error_description: Option<String>,
 }
 
+async fn complete_google_callback(app: &AppState, state: &str, code: &str, reconnect: Option<&str>) -> Response {
+    let session = sessions().lock().ok().and_then(|map| {
+        map.get(state).filter(|session| session.provider == "google-ai-plan" && session.created_at.elapsed() < Duration::from_secs(900)).cloned()
+    });
+    let Some(session) = session else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid or expired OAuth state"}))).into_response();
+    };
+    if code.is_empty() || reconnect.is_some_and(|id| session.reconnect_id.as_deref().is_some_and(|retained| retained != id)) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Invalid Google AI callback fields"}))).into_response();
+    }
+    let fingerprint = digest(&SHA256, code.as_bytes());
+    let retained = session.google_code.get_or_init(|| fingerprint);
+    if retained.as_ref() != fingerprint.as_ref() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"OAuth code does not match the original callback"}))).into_response();
+    }
+    let app = app.clone();
+    let code = code.to_owned();
+    let reconnect = session.reconnect_id.clone().or_else(|| reconnect.map(str::to_owned));
+    // Keep the exchange alive if either HTTP caller disconnects.
+    let task = tokio::spawn(async move {
+        session.google_result.get_or_init(|| async {
+            if let Some(response) = reconnect_lookup_error(&app.db, "google-ai-plan", reconnect.as_deref()).await {
+                return google_callback_json(response).await;
+            }
+            match crate::oauth::google_ai_plan::complete_exchange(&code, &session.code_verifier, &session.redirect_uri, session.nonce.as_deref()).await {
+                Ok(tokens) => google_callback_json(finish_tokens_with_reconnect(&app, "google-ai-plan", tokens, reconnect.as_deref()).await).await,
+                Err(error) => (StatusCode::BAD_GATEWAY, json!({"error":error})),
+            }
+        }).await.clone()
+    });
+    let (status, body) = task.await.unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"OAuth exchange failed"})));
+    (status, Json(body)).into_response()
+}
+
+async fn google_callback_json(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    match axum::body::to_bytes(response.into_body(), 64 * 1024).await.ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
+        Some(body) => (status, body),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Invalid OAuth exchange response"})),
+    }
+}
+
 async fn oauth_callback(
     State(state_app): State<AppState>,
     Path(provider): Path<String>,
@@ -329,6 +374,9 @@ async fn oauth_callback(
         )
             .into_response();
     };
+    if provider == "google-ai-plan" {
+        return complete_google_callback(&state_app, state_val, code, None).await;
+    }
     let Some(session) = take_verified_session(state_val, &provider) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -343,23 +391,6 @@ async fn oauth_callback(
         )
             .into_response();
     };
-    if provider == "google-ai-plan" {
-        return match crate::oauth::google_ai_plan::complete_exchange(
-            code,
-            &session.code_verifier,
-            &session.redirect_uri,
-            session.nonce.as_deref(),
-        )
-        .await
-        {
-            Ok(tokens) => finish_tokens(&state_app, &provider, tokens).await,
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": e })),
-            )
-                .into_response(),
-        };
-    }
     if matches!(provider.as_str(), "chatgpt" | "chatgpt-plan" | "siwc") {
         return match crate::oauth::chatgpt::complete_exchange(
             code,
@@ -467,6 +498,9 @@ async fn oauth_get(
                             config: Some(cfg.clone()),
                             nonce: nonce.clone(),
                             retained_client_id,
+                            google_result: Default::default(),
+                            google_code: Default::default(),
+                            reconnect_id: params.get("reconnectConnectionId").cloned(),
                         },
                     );
                     Json(json!({
@@ -810,6 +844,9 @@ async fn oauth_post(
             }
 
             let state_val = payload.get("state").and_then(Value::as_str);
+            if provider == "google-ai-plan" {
+                return complete_google_callback(&state_app, state_val.unwrap_or(""), code, reconnect_id).await;
+            }
             let session = match state_val {
                 Some(st) if !st.is_empty() => match take_verified_session(st, &provider) {
                     Some(s) => Some(s),
@@ -895,38 +932,6 @@ async fn oauth_post(
                     Err(e) => (
                         StatusCode::BAD_GATEWAY,
                         Json(json!({"error":e.to_string()})),
-                    )
-                        .into_response(),
-                };
-            }
-            if provider == "google-ai-plan" {
-                let Some(v_str) = verifier.as_deref().filter(|s| !s.is_empty()) else {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "Missing PKCE codeVerifier" })),
-                    )
-                        .into_response();
-                };
-                return match crate::oauth::google_ai_plan::complete_exchange(
-                    code,
-                    v_str,
-                    &redirect_uri,
-                    session.as_ref().and_then(|s| s.nonce.as_deref()),
-                )
-                .await
-                {
-                    Ok(tokens) => {
-                        finish_tokens_with_reconnect(
-                            &state_app,
-                            &provider,
-                            tokens,
-                            reconnect_id,
-                        )
-                        .await
-                    }
-                    Err(e) => (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": e })),
                     )
                         .into_response(),
                 };
