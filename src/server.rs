@@ -941,7 +941,7 @@ pub(crate) struct Hooks {
 }
 impl ChatHooks for Hooks {
     fn replay_context(&self) -> Option<crate::services::replay::ReplayContext> {
-        Some(crate::services::replay::ReplayContext { db: self.state.db.clone(), secret: crate::crypto::key(), caller: self.api_key_id.clone(), account_changed: false })
+        Some(crate::services::replay::ReplayContext { db: self.state.db.clone(), secret: crate::services::replay::secret(), caller: self.api_key_id.clone(), account_changed: false })
     }
     fn pair_enabled<'a>(&'a self, name: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move {

@@ -1312,6 +1312,38 @@ fn merge_chat(message: &mut Value, delta: &Value) -> Option<()> {
     Some(())
 }
 
+/// Key for replay entries only, made on first use in the data directory. It never enters the database
+/// or a backup. Losing it costs saved reasoning, nothing else.
+pub fn secret() -> Option<[u8; 32]> {
+    static SECRET: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+    *SECRET.get_or_init(|| {
+        let dir = crate::services::process_supervisor::data_dir().join("auth");
+        load_secret(&dir).inspect_err(|error| tracing::warn!("reasoning replay is off, no key in {}: {error}", dir.display())).ok()
+    })
+}
+
+fn load_secret(dir: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Write;
+    use ring::rand::SecureRandom;
+    let path = dir.join("thinking-cache.key");
+    if !path.exists() {
+        std::fs::create_dir_all(dir)?;
+        let mut key = [0u8; 32];
+        ring::rand::SystemRandom::new().fill(&mut key).map_err(|_| std::io::Error::other("no random source"))?;
+        // Write aside, then link: another process either sees a whole key or none.
+        let temporary = dir.join(format!("thinking-cache.{}.tmp", crate::server::uuid_like()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&temporary)?.write_all(&key)?;
+        let linked = std::fs::hard_link(&temporary, &path);
+        let _ = std::fs::remove_file(&temporary);
+        linked.or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })?;
+    }
+    std::fs::read(&path)?.try_into().map_err(|_| std::io::Error::other("invalid key file"))
+}
+
 /// Hourly sweep. Writes also prune, so this only matters while the gateway is idle.
 pub fn start_cleanup(db: PgPool) {
     tokio::spawn(async move {

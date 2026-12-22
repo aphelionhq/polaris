@@ -409,3 +409,16 @@ async fn rejected_replay_is_retried_once_through_the_real_executor() {
         assert_eq!(*seen.lock().unwrap(), [false, true, false], "{} {status}", case.provider);
     }
 }
+
+#[test]
+fn key_file_is_private_stable_and_never_replaced() {
+    let dir = std::env::temp_dir().join(format!("polaris-replay-{}", crate::server::uuid_like()));
+    let key = load_secret(&dir).unwrap();
+    assert_eq!(load_secret(&dir).unwrap(), key);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join("thinking-cache.key")).unwrap().permissions()) & 0o777, 0o600);
+    std::fs::write(dir.join("thinking-cache.key"), b"short").unwrap();
+    assert!(load_secret(&dir).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

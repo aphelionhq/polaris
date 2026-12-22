@@ -1,4 +1,6 @@
-//! Recent log lines for the dashboard Console Log page, as `{line, level}` like upstream v0.6.5.
+//! Recent log lines for the dashboard Console Log page.
+//! Our dashboard is built from 9router-pro, which wants plain strings and reads the level from the icon
+//! (`src/lib/logLineParse.js`). 9router v0.6.5 sends `{line, level}` instead, and that page would crash here.
 //! Kept in memory only. A restart clears it.
 
 use std::collections::VecDeque;
@@ -23,8 +25,8 @@ fn buffer() -> std::sync::MutexGuard<'static, Buffer> {
     BUFFER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn push(line: String, level: &str) {
-    let entry = json!({ "line": line, "level": level });
+fn push(line: String) {
+    let entry = Value::String(line);
     let mut buffer = buffer();
     if buffer.lines.len() == MAX_LINES {
         buffer.lines.pop_front();
@@ -72,14 +74,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ConsoleLayer {
         let mut message = Message::default();
         event.record(&mut message);
         let meta = event.metadata();
-        let level = match *meta.level() {
-            tracing::Level::ERROR => "error",
-            tracing::Level::WARN => "warn",
-            tracing::Level::INFO => "info",
-            _ => "debug",
+        let icon = match *meta.level() {
+            tracing::Level::ERROR => "❌",
+            tracing::Level::WARN => "⚠️",
+            tracing::Level::INFO => "ℹ️",
+            _ => "🔍",
         };
-        let target = meta.target().rsplit("::").next().unwrap_or("polaris");
-        push(format!("[{}] [{target}] {}{}", chrono::Utc::now().format("%H:%M:%S"), message.text, message.fields), level);
+        let target = meta.target().rsplit("::").next().unwrap_or("polaris").to_uppercase();
+        push(format!("[{}] {icon} [{target}] {}{}", chrono::Utc::now().format("%H:%M:%S"), message.text, message.fields));
     }
 }
 
@@ -94,13 +96,12 @@ mod tests {
         tracing::subscriber::with_default(tracing_subscriber::registry().with(ConsoleLayer), || {
             tracing::warn!(target: "polaris::codex", attempt = 2, "retrying {}", "console-log-test");
         });
-        let entry = lines().into_iter().find(|e| e["line"].as_str().unwrap().contains("console-log-test")).unwrap();
-        assert_eq!(entry["level"], "warn");
-        assert!(entry["line"].as_str().unwrap().ends_with("[codex] retrying console-log-test attempt=2"));
+        let entry = lines().into_iter().find(|e| e.as_str().unwrap().contains("console-log-test")).unwrap();
+        assert!(entry.as_str().unwrap().ends_with("] ⚠️ [CODEX] retrying console-log-test attempt=2"));
         assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e["type"] == "line" && e["line"] == entry));
-        for i in 0..MAX_LINES + 5 { push(i.to_string(), "log"); }
+        for i in 0..MAX_LINES + 5 { push(i.to_string()); }
         assert_eq!(lines().len(), MAX_LINES);
         clear();
-        assert!(!lines().iter().any(|e| e["line"].as_str().unwrap().contains("console-log-test")));
+        assert!(!lines().iter().any(|e| e.as_str().unwrap().contains("console-log-test")));
     }
 }
