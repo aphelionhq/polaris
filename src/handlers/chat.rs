@@ -1044,6 +1044,26 @@ mod tests {
         assert_eq!(calls.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(), vec!["first", "second", "second"]);
     }
 
+    #[tokio::test]
+    async fn ambiguous_quota_and_auth_cool_entire_connection() {
+        struct Pool(&'static str);
+        impl ChatHooks for Pool {
+            fn get_credentials<'a>(&'a self, _: &'a str, _: &'a str, excluded: &'a HashSet<String>) -> BoxFuture<'a, Option<Credentials>> {
+                Box::pin(async move { (!excluded.contains(self.0)).then(|| test_creds(self.0)) })
+            }
+            fn get_combo_models<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Option<Vec<String>>> {
+                Box::pin(async { Some(vec!["openai/first".into(), "openai/second".into()]) })
+            }
+            fn on_account_error<'a>(&'a self, _: &'a str, _: &'a str, _: u16, _: &'a str) -> BoxFuture<'a, bool> { Box::pin(async { true }) }
+        }
+        for (id, status) in [("global-quota-test", 429), ("global-auth-test", 401)] {
+            let executor = FakeExecutor::new(move |_, _| Ok(ExecutorResponse { status, headers: vec![], body: ExecutorBody::Json(json!({"error":{"message":"rate limit"}})), url: None, response_format: None }));
+            let response = handle_chat(json!({"model":"global-cooldown-test","stream":false,"messages":[{"role":"user","content":"hi"}]}), &HeaderMap::new(), Some("/v1/chat/completions"), &executor, Arc::new(Pool(id))).await;
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(executor.calls.lock().unwrap().len(), 1);
+        }
+    }
+
     struct ComboHooks { strategy: &'static str, pair: bool }
     impl ChatHooks for ComboHooks {
         fn get_credentials<'a>(&'a self, _: &'a str, _: &'a str, _: &'a HashSet<String>) -> BoxFuture<'a, Option<Credentials>> { Box::pin(async { Some(test_creds("combo-new-tests")) }) }
