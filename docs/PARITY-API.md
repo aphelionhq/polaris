@@ -202,3 +202,5 @@ Status: `todo` not ported, `done` ported + oneshot test, `stub501` returns 501 `
 | /api/version | GET | done |
 | /api/version/shutdown | POST | done |
 | /api/version/update | POST | unsupported (self-replacing binary update; reinstall the release instead) |
+
+Explicit Google model-only quota violations cool only the named model. Ambiguous and account-level limits remain account scoped.
