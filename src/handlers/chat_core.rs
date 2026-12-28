@@ -104,7 +104,32 @@ pub enum ChatCoreResult {
         headers: Vec<(String, String)>,
         /// Upstream `retry-after` header, in seconds.
         retry_after: Option<u64>,
+        model_quota: bool,
     },
+}
+
+// Only Google quota violations explicitly scoped to this model may release other models.
+fn model_quota_only(body: &Value, model: &str) -> bool {
+    if body.pointer("/error/resets_at").is_some() || body.pointer("/error/resets_in_seconds").is_some() {
+        return false;
+    }
+    let Some(details) = body.pointer("/error/details").and_then(Value::as_array) else { return false };
+    let violations: Vec<_> = details.iter().filter(|d| d["@type"].as_str() == Some("type.googleapis.com/google.rpc.QuotaFailure"))
+        .flat_map(|d| d["violations"].as_array().into_iter().flatten()).collect();
+    !violations.is_empty() && violations.iter().all(|v| v.pointer("/quotaDimensions/model").and_then(Value::as_str) == Some(model))
+}
+
+#[test]
+fn model_quota_requires_every_violation_to_match_and_no_account_reset() {
+    let mut body = serde_json::json!({"error":{"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaDimensions":{"model":"first"}}]}]}});
+    assert!(model_quota_only(&body, "first"));
+    assert!(!model_quota_only(&body, "other"));
+    body["error"]["details"][0]["violations"].as_array_mut().unwrap().push(serde_json::json!({"quotaDimensions":{}}));
+    assert!(!model_quota_only(&body, "first"));
+    body["error"]["details"][0]["violations"].as_array_mut().unwrap().pop();
+    body["error"]["resets_in_seconds"] = serde_json::json!(60);
+    assert!(!model_quota_only(&body, "first"));
+    assert!(!model_quota_only(&serde_json::json!({"error":{"message":"rate limit"}}), "first"));
 }
 
 /// Detect request format from body structure (port of `detectFormat` in `open-sse/services/provider.js`).
@@ -1184,7 +1209,7 @@ pub async fn handle_chat_core(
             status: 400,
             message: msg,
             headers: vec![],
-            retry_after: None,
+            retry_after: None, model_quota: false,
         };
     }
     let upstream_model = strip_thinking_suffix(&options.model).to_string();
@@ -1206,7 +1231,7 @@ pub async fn handle_chat_core(
         match crate::translator::openai_responses::flatten_namespace_tools(&mut request_body) {
             Ok(map) => map,
             Err(message) => return ChatCoreResult::Error {
-                status: 400, message: message.into(), headers: vec![], retry_after: None,
+                status: 400, message: message.into(), headers: vec![], retry_after: None, model_quota: false,
             },
         }
     } else {
@@ -1384,7 +1409,7 @@ pub async fn handle_chat_core(
                     status: 504,
                     message: format!("No first response within {}s", limit.as_secs()),
                     headers: vec![],
-                    retry_after: None,
+                    retry_after: None, model_quota: false,
                 };
             }
         },
@@ -1397,7 +1422,7 @@ pub async fn handle_chat_core(
                 status: 502,
                 message: err,
                 headers: vec![],
-                retry_after: None,
+                retry_after: None, model_quota: false,
             };
         }
     };
@@ -1476,6 +1501,7 @@ pub async fn handle_chat_core(
             message,
             headers,
             retry_after,
+            model_quota: status == 429 && body_json.as_ref().is_some_and(|body| model_quota_only(body, &options.model)),
         };
     }
 
@@ -1497,7 +1523,7 @@ pub async fn handle_chat_core(
                         status: err_status,
                         message,
                         headers: provider_resp.headers,
-                        retry_after: None,
+                        retry_after: None, model_quota: false,
                     };
                 }
             }
@@ -1509,7 +1535,7 @@ pub async fn handle_chat_core(
         if resp_format != FORMAT_OPENAI_RESPONSES && let Some(folded) = parse_sse_to_openai_response(&text, &options.model) {
             if let Some(err) = folded.get("error").filter(|_| folded.get("choices").is_none()) {
                 let message = err["message"].as_str().map(str::to_owned).unwrap_or_else(|| err.to_string());
-                return ChatCoreResult::Error { status: 502, message, headers: provider_resp.headers, retry_after: None };
+                return ChatCoreResult::Error { status: 502, message, headers: provider_resp.headers, retry_after: None, model_quota: false };
             }
             provider_resp.body = ExecutorBody::Json(folded);
         } else {
@@ -1547,7 +1573,7 @@ pub async fn handle_chat_core(
                         status: 502,
                         message: "Invalid JSON response from upstream".to_string(),
                         headers: provider_resp.headers,
-                        retry_after: None,
+                        retry_after: None, model_quota: false,
                     };
                 }
             }
@@ -1565,7 +1591,7 @@ pub async fn handle_chat_core(
                                 status: err_status,
                                 message,
                                 headers: provider_resp.headers,
-                                retry_after: None,
+                                retry_after: None, model_quota: false,
                             };
                         }
                     }
@@ -1589,7 +1615,7 @@ pub async fn handle_chat_core(
                         status: 502,
                         message: "Invalid streaming body for non-stream request".to_string(),
                         headers: provider_resp.headers,
-                        retry_after: None,
+                        retry_after: None, model_quota: false,
                     };
                 }
             }
@@ -1639,11 +1665,11 @@ pub async fn handle_chat_core(
     if options.provider == "antigravity" && provider_resp.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("content-type") && value.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))) {
         let bytes = match read_body_bytes(provider_resp.body).await {
             Ok(bytes) => bytes,
-            Err(message) => return ChatCoreResult::Error { status: 502, message, headers: provider_resp.headers, retry_after: None },
+            Err(message) => return ChatCoreResult::Error { status: 502, message, headers: provider_resp.headers, retry_after: None, model_quota: false },
         };
         provider_resp.body = match serde_json::from_slice(&bytes) {
             Ok(value) => ExecutorBody::Json(value),
-            Err(_) => return ChatCoreResult::Error { status: 502, message: "Invalid JSON response from upstream".to_string(), headers: provider_resp.headers, retry_after: None },
+            Err(_) => return ChatCoreResult::Error { status: 502, message: "Invalid JSON response from upstream".to_string(), headers: provider_resp.headers, retry_after: None, model_quota: false },
         };
     }
 
@@ -1665,7 +1691,7 @@ pub async fn handle_chat_core(
                 status: 502,
                 message: format!("upstream non-SSE ({}): {ct_lower}", provider_resp.status),
                 headers: provider_resp.headers,
-                retry_after: None,
+                retry_after: None, model_quota: false,
             };
         }
     }

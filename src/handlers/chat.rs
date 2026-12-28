@@ -675,7 +675,8 @@ async fn handle_chat_nested(
                 break;
             };
 
-            if cooldowns.is_cooling(&creds.connection_id) {
+            let model_cooldown = format!("model:{}:{}:{}", creds.connection_id.len(), creds.connection_id, target.model);
+            if cooldowns.is_cooling(&creds.connection_id) || cooldowns.is_cooling(&model_cooldown) {
                 excluded.insert(creds.connection_id.clone());
                 continue;
             }
@@ -767,6 +768,7 @@ async fn handle_chat_nested(
                 ChatCoreResult::Success(resp) => {
                     let resp = with_pending(resp, pending);
                     cooldowns.clear(&conn_id);
+                    cooldowns.clear(&model_cooldown);
                     let resp = if targets_len > 1 && body["stream"] == true {
                         let (resp, empty) = peek_combo_response(resp).await;
                         if empty {
@@ -813,6 +815,7 @@ async fn handle_chat_nested(
                     message,
                     headers,
                     retry_after,
+                    model_quota,
                 } => {
                     pending.fail();
                     drop(pending);
@@ -873,15 +876,19 @@ async fn handle_chat_nested(
                         return upstream_error_response(status, &message, &last_headers);
                     }
                     if status >= 500 && let Ok(mut b) = crate::services::provider_breaker::global().lock() { b.failure(&target.provider, &conn_id, Some(&target.model), now_ms()); }
+                    let cooldown_key = if model_quota && claude_reset_ms.is_none() { &model_cooldown } else { &conn_id };
+                    if model_quota && claude_reset_ms.is_none() && let Some(seconds) = retry_after {
+                        verdict = Verdict::Fixed(Duration::from_secs(seconds));
+                    }
                     match verdict {
-                        Verdict::Fixed(d) => cooldowns.set(&conn_id, d),
+                        Verdict::Fixed(d) => cooldowns.set(cooldown_key, d),
                         Verdict::Quota { reset_ms } => {
                             let d = Duration::from_millis(reset_ms.saturating_sub(now_ms()));
                             let uncapped = target.provider == "claude" || target.provider == "antigravity";
-                            cooldowns.set(&conn_id, if uncapped { d } else { d.min(MAX_RATE_LIMIT_COOLDOWN) });
+                            cooldowns.set(cooldown_key, if uncapped { d } else { d.min(MAX_RATE_LIMIT_COOLDOWN) });
                         }
                         Verdict::Backoff => {
-                            cooldowns.backoff(&conn_id);
+                            cooldowns.backoff(cooldown_key);
                         }
                         Verdict::Overload => cooldowns.set(&conn_id, TRANSIENT_COOLDOWN),
                         Verdict::RequestScoped => cooldowns.set(&conn_id, TRANSIENT_COOLDOWN),
@@ -1011,6 +1018,30 @@ mod tests {
             access_token: Some("tok-initial".to_string()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn model_quota_allows_other_model_on_same_connection() {
+        struct Pool;
+        impl ChatHooks for Pool {
+            fn get_credentials<'a>(&'a self, _: &'a str, _: &'a str, excluded: &'a HashSet<String>) -> BoxFuture<'a, Option<Credentials>> {
+                Box::pin(async move { (!excluded.contains("model-quota-regression")).then(|| test_creds("model-quota-regression")) })
+            }
+            fn get_combo_models<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> {
+                Box::pin(async move { (name == "quota-regression").then(|| vec!["openai/first".into(), "openai/second".into()]) })
+            }
+            fn on_account_error<'a>(&'a self, _: &'a str, _: &'a str, _: u16, _: &'a str) -> BoxFuture<'a, bool> { Box::pin(async { true }) }
+        }
+        let executor = FakeExecutor::new(|req, _| {
+            let (status, body) = if req.model == "first" { (429, json!({"error":{"message":"model quota exceeded for model first","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaDimensions":{"model":"first"}}]}]}})) } else { (200, json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})) };
+            Ok(ExecutorResponse { status, headers: vec![("retry-after".into(), "120".into())], body: ExecutorBody::Json(body), url: None, response_format: None })
+        });
+        let hooks: Arc<dyn ChatHooks> = Arc::new(Pool);
+        let request = json!({"model":"quota-regression","stream":false,"messages":[{"role":"user","content":"hi"}]});
+        assert_eq!(handle_chat(request.clone(), &HeaderMap::new(), Some("/v1/chat/completions"), &executor, Arc::clone(&hooks)).await.status(), 200);
+        assert_eq!(handle_chat(request, &HeaderMap::new(), Some("/v1/chat/completions"), &executor, hooks).await.status(), 200);
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(), vec!["first", "second", "second"]);
     }
 
     struct ComboHooks { strategy: &'static str, pair: bool }
