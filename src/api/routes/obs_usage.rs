@@ -1234,7 +1234,7 @@ fn is_usage_apikey_provider(p: &str) -> bool {
     )
 }
 
-async fn usage_connection(
+pub(super) async fn usage_connection(
     State(state): State<AppState>,
     Path(connection_id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,

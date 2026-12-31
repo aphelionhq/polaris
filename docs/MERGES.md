@@ -78,3 +78,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #83 | `PLS-083/chore-bump-1-5-0` | chore(release): bump version to 1.5.0 | 2026-12-29 |
 | #84 | `PLS-084/fix-key-usage-by-id` | fix(api): count usage stored under the key id in /v1/usage | 2026-12-31 |
 | #85 | `PLS-085/chore-bump-1-6-0` | chore(release): bump version to 1.6.0 | 2026-12-31 |
+| #86 | `PLS-086/feat-account-usage` | feat(api): quota of every Codex account for listed keys, 1.7.0 | 2026-12-31 |
