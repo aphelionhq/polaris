@@ -112,12 +112,15 @@ pub(crate) mod test_support {
         .execute(&pool)
         .await
         .unwrap();
-        let state = AppState::new(
-            pool.clone(),
+        (super::v1().with_state(state(pool.clone())), pool)
+    }
+
+    pub fn state(pool: PgPool) -> AppState {
+        AppState::new(
+            pool,
             Arc::new(crate::api::executor::HttpExecutor::with_client(reqwest::Client::new())),
             None,
-        );
-        (super::v1().with_state(state), pool)
+        )
     }
 
     pub async fn call(app: Router, req: Request<Body>) -> (StatusCode, Value) {

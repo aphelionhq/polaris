@@ -2,7 +2,7 @@
 //! Auth is handled by the v1 middleware; the key is re-read from headers to scope rows.
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -15,7 +15,9 @@ use sqlx::PgPool;
 use crate::server::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v1/usage", get(usage))
+    Router::new()
+        .route("/v1/usage", get(usage))
+        .route("/v1/usage/accounts", get(accounts))
 }
 
 #[derive(Deserialize)]
@@ -132,6 +134,69 @@ async fn usage_by_hour(pool: &PgPool, key_id: &str, key: &str, since: DateTime<U
         .collect())
 }
 
+/// Id and name of an active key.
+async fn caller(pool: &PgPool, key: &str) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, id) FROM apiKeys WHERE key = $1 AND isActive = 1
+         AND (expiresAt IS NULL OR expiresAt > $2)",
+    )
+    .bind(key)
+    .bind(crate::db::now_iso())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Quota left on every active Codex account. It shows account emails, so only the keys named in
+/// USAGE_ACCOUNT_KEYS (names, comma separated) may read it. Unset: nobody.
+async fn accounts(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let allowed = std::env::var("USAGE_ACCOUNT_KEYS").unwrap_or_default();
+    accounts_for(s, header_key(&headers), &allowed).await
+}
+
+async fn accounts_for(s: AppState, key: Option<String>, allowed: &str) -> Response {
+    let name = match key {
+        Some(key) => caller(&s.db, &key).await.map(|(_, name)| name),
+        None => None,
+    };
+    let Some(name) = name else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"Invalid or expired API key"}))).into_response();
+    };
+    if !allowed.split(',').any(|a| a.trim() == name) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"This key may not read account usage"}))).into_response();
+    }
+    let rows: Vec<(String, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT id, name, email FROM providerConnections
+         WHERE provider = 'codex' AND authType = 'oauth' AND COALESCE(isActive, 1) = 1 ORDER BY priority, id",
+    )
+    .fetch_all(&s.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"Failed to fetch accounts"}))).into_response(),
+    };
+    // At once, as each account is a call to OpenAI. The order stays that of the list.
+    let mut readers = tokio::task::JoinSet::new();
+    let mut accounts = vec![Value::Null; rows.len()];
+    for (i, (id, name, email)) in rows.into_iter().enumerate() {
+        let state = s.clone();
+        readers.spawn(async move {
+            let response = super::obs_usage::usage_connection(State(state), Path(id.clone()), Query(Default::default())).await;
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap_or_default();
+            let usage: Value = serde_json::from_slice(&body).unwrap_or_default();
+            (i, json!({
+                "id": id, "name": name, "email": email, "plan": usage["plan"], "quotas": usage["quotas"],
+                "error": usage.get("error").or_else(|| usage.get("message")),
+            }))
+        });
+    }
+    while let Some(Ok((i, account))) = readers.join_next().await {
+        accounts[i] = account;
+    }
+    Json(json!({"accounts": accounts})).into_response()
+}
+
 async fn usage(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -145,18 +210,7 @@ async fn usage(
         Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error":"since must be an RFC 3339 time"}))).into_response(),
     };
     let (limit, offset) = clamp_page(&page);
-    let now_str = crate::db::now_iso();
-    let caller: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, COALESCE(name, id) FROM apiKeys WHERE key = $1 AND isActive = 1
-         AND (expiresAt IS NULL OR expiresAt > $2)",
-    )
-    .bind(&key)
-    .bind(&now_str)
-    .fetch_optional(&s.db)
-    .await
-    .ok()
-    .flatten();
-    let Some((key_id, name)) = caller else {
+    let Some((key_id, name)) = caller(&s.db, &key).await else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"Invalid or expired API key"}))).into_response();
     };
     let result = async {
@@ -186,6 +240,42 @@ mod tests {
         assert_eq!(clamp_page(&p(Some("0"), Some("-3"))), (50, 0));
         assert_eq!(clamp_page(&p(Some("999"), Some("7"))), (200, 7));
         assert_eq!(clamp_page(&p(Some("abc"), None)), (50, 0));
+    }
+
+    #[tokio::test]
+    async fn accounts_need_a_listed_key_and_list_active_codex_accounts() {
+        let (router, db) = app().await;
+        let get = || Request::get("/v1/usage/accounts").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap();
+        assert_eq!(call(router, get()).await.0, StatusCode::FORBIDDEN, "closed unless configured");
+        // No token: the reader answers without calling OpenAI.
+        for (id, provider, active) in [("c1", "codex", 1), ("c2", "codex", 0), ("c3", "claude", 1)] {
+            sqlx::query("INSERT INTO providerConnections(id,provider,authType,name,email,isActive,data,createdAt,updatedAt) VALUES($1,$2,'oauth','n','a@b.c',$3,'{}','x','x')")
+                .bind(id)
+                .bind(provider)
+                .bind(active as i64)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let name: String = sqlx::query_scalar("SELECT COALESCE(name, id) FROM apiKeys WHERE key = 'sk-test'").fetch_one(&db).await.unwrap();
+        let ask = |key: Option<&str>, allowed: String| {
+            let (state, key) = (crate::api::routes::test_support::state(db.clone()), key.map(str::to_owned));
+            async move {
+                let r = accounts_for(state, key, &allowed).await;
+                let status = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+        assert_eq!(ask(None, name.clone()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(ask(Some("nope"), name.clone()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(ask(Some("sk-test"), format!("{name}x")).await.0, StatusCode::FORBIDDEN);
+        let (status, v) = ask(Some("sk-test"), format!("other, {name}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let list = v["accounts"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((&list[0]["id"], &list[0]["email"]), (&json!("c1"), &json!("a@b.c")));
+        assert!(list[0]["error"].is_string());
     }
 
     #[tokio::test]
