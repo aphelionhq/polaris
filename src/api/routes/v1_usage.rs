@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -21,6 +22,8 @@ pub fn router() -> Router<AppState> {
 struct Page {
     limit: Option<String>,
     offset: Option<String>,
+    /// RFC 3339. Adds `hours`: usage per UTC hour and model from then on.
+    since: Option<String>,
 }
 
 /// Mirrors the JS clamp: limit in 1..=200 (default 50), offset >= 0 (default 0).
@@ -54,12 +57,14 @@ fn header_key(h: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn scoped_usage(pool: &PgPool, key: &str, limit: i64, offset: i64) -> sqlx::Result<Value> {
+/// Rows hold `apiKeys.id`, and the raw key in rows from before ids were stored.
+async fn scoped_usage(pool: &PgPool, key_id: &str, key: &str, limit: i64, offset: i64) -> sqlx::Result<Value> {
     let (count, prompt, completion, cost): (i64, i64, i64, f64) = sqlx::query_as(
         "SELECT COUNT(*)::bigint, COALESCE(SUM(COALESCE(promptTokens,0)),0)::bigint,
                 COALESCE(SUM(COALESCE(completionTokens,0)),0)::bigint, COALESCE(SUM(COALESCE(cost,0)),0)::double precision
-         FROM usageHistory WHERE apiKey = $1",
+         FROM usageHistory WHERE apiKey IN ($1, $2)",
     )
+    .bind(key_id)
     .bind(key)
     .fetch_one(pool)
     .await?;
@@ -76,8 +81,9 @@ async fn scoped_usage(pool: &PgPool, key: &str, limit: i64, offset: i64) -> sqlx
     )> = sqlx::query_as(
         "SELECT timestamp, provider, model, connectionId, endpoint,
                 promptTokens, completionTokens, cost, status
-         FROM usageHistory WHERE apiKey = $1 ORDER BY id DESC LIMIT $2 OFFSET $3",
+         FROM usageHistory WHERE apiKey IN ($1, $2) ORDER BY id DESC LIMIT $3 OFFSET $4",
     )
+    .bind(key_id)
     .bind(key)
     .bind(limit)
     .bind(offset)
@@ -107,6 +113,25 @@ async fn scoped_usage(pool: &PgPool, key: &str, limit: i64, offset: i64) -> sqlx
     }))
 }
 
+async fn usage_by_hour(pool: &PgPool, key_id: &str, key: &str, since: DateTime<Utc>) -> sqlx::Result<Value> {
+    let rows: Vec<(String, Option<String>, i64, i64, i64, f64)> = sqlx::query_as(
+        "SELECT LEFT(timestamp, 13) || ':00:00Z', model, COUNT(*)::bigint, COALESCE(SUM(promptTokens),0)::bigint,
+                COALESCE(SUM(completionTokens),0)::bigint, COALESCE(SUM(cost),0)::double precision
+         FROM usageHistory WHERE apiKey IN ($1, $2) AND timestamp >= $3 GROUP BY 1, 2 ORDER BY 1, 2",
+    )
+    .bind(key_id)
+    .bind(key)
+    .bind(since.to_rfc3339_opts(SecondsFormat::Millis, true))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(hour, model, count, prompt, completion, cost)| {
+            json!({"hour": hour, "model": model, "count": count, "promptTokens": prompt, "completionTokens": completion, "cost": cost})
+        })
+        .collect())
+}
+
 async fn usage(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -115,10 +140,14 @@ async fn usage(
     let Some(key) = header_key(&headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"API key required"}))).into_response();
     };
+    let since = match page.since.as_deref().map(DateTime::parse_from_rfc3339).transpose() {
+        Ok(since) => since.map(|t| t.with_timezone(&Utc)),
+        Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error":"since must be an RFC 3339 time"}))).into_response(),
+    };
     let (limit, offset) = clamp_page(&page);
     let now_str = crate::db::now_iso();
-    let name: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT COALESCE(name, id) FROM apiKeys WHERE key = $1 AND isActive = 1
+    let caller: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(name, id) FROM apiKeys WHERE key = $1 AND isActive = 1
          AND (expiresAt IS NULL OR expiresAt > $2)",
     )
     .bind(&key)
@@ -127,14 +156,19 @@ async fn usage(
     .await
     .ok()
     .flatten();
-    let Some(Some(name)) = name else {
+    let Some((key_id, name)) = caller else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"Invalid or expired API key"}))).into_response();
     };
-    match scoped_usage(&s.db, &key, limit, offset).await {
-        Ok(mut page) => {
-            page["key"] = json!(name);
-            Json(page).into_response()
+    let result = async {
+        let mut page = scoped_usage(&s.db, &key_id, &key, limit, offset).await?;
+        page["key"] = json!(name);
+        if let Some(since) = since {
+            page["hours"] = usage_by_hour(&s.db, &key_id, &key, since).await?;
         }
+        Ok::<_, sqlx::Error>(page)
+    };
+    match result.await {
+        Ok(page) => Json(page).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"Failed to fetch usage"}))).into_response(),
     }
 }
@@ -147,7 +181,7 @@ mod tests {
 
     #[test]
     fn clamps_page() {
-        let p = |l: Option<&str>, o: Option<&str>| Page { limit: l.map(Into::into), offset: o.map(Into::into) };
+        let p = |l: Option<&str>, o: Option<&str>| Page { limit: l.map(Into::into), offset: o.map(Into::into), since: None };
         assert_eq!(clamp_page(&p(None, None)), (50, 0));
         assert_eq!(clamp_page(&p(Some("0"), Some("-3"))), (50, 0));
         assert_eq!(clamp_page(&p(Some("999"), Some("7"))), (200, 7));
@@ -176,6 +210,69 @@ mod tests {
         assert_eq!(v["rows"].as_array().unwrap().len(), 1);
         assert_eq!(v["rows"][0]["promptTokens"], 3);
         assert!(!v.to_string().contains("sk-test"));
+    }
+
+    /// Usage rows store `apiKeys.id`. Only rows from before that hold the raw key.
+    #[tokio::test]
+    async fn counts_rows_stored_under_the_key_id() {
+        let (router, db) = app().await;
+        for (key, tokens, id) in [("k1", 5, "r1"), ("sk-test", 3, "r2"), ("other", 9, "r3")] {
+            sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,promptTokens,requestId) VALUES('2026-01-01T00:00:00.000Z',$1,$2,$3)")
+                .bind(key)
+                .bind(tokens)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let (status, v) = call(
+            router,
+            Request::get("/v1/usage").header("authorization", "Bearer sk-test").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["totals"]["count"], 2);
+        assert_eq!(v["totals"]["promptTokens"], 8);
+        assert_eq!(v["rows"].as_array().unwrap().len(), 2);
+        assert!(v.get("hours").is_none());
+    }
+
+    #[tokio::test]
+    async fn since_adds_usage_per_hour_and_model() {
+        let (router, db) = app().await;
+        for (ts, key, model, tokens, id) in [
+            ("2026-01-01T09:59:59.000Z", "k1", "a", 1, "r1"),
+            ("2026-01-01T10:00:00.000Z", "k1", "a", 2, "r2"),
+            ("2026-01-01T10:30:00.000Z", "sk-test", "a", 4, "r3"),
+            ("2026-01-01T10:30:00.000Z", "k1", "b", 8, "r4"),
+            ("2026-01-01T11:00:00.000Z", "k1", "a", 16, "r5"),
+            ("2026-01-01T11:00:00.000Z", "other", "a", 32, "r6"),
+        ] {
+            sqlx::query("INSERT INTO usageHistory(timestamp,apiKey,model,promptTokens,completionTokens,cost,requestId) VALUES($1,$2,$3,$4,1,0.5,$5)")
+                .bind(ts)
+                .bind(key)
+                .bind(model)
+                .bind(tokens)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let get = |since: &str| {
+            Request::get(format!("/v1/usage?since={since}")).header("authorization", "Bearer sk-test").body(Body::empty()).unwrap()
+        };
+        let (status, v) = call(router.clone(), get("2026-01-01T17:00:00%2B07:00")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            v["hours"],
+            json!([
+                {"hour":"2026-01-01T10:00:00Z","model":"a","count":2,"promptTokens":6,"completionTokens":2,"cost":1.0},
+                {"hour":"2026-01-01T10:00:00Z","model":"b","count":1,"promptTokens":8,"completionTokens":1,"cost":0.5},
+                {"hour":"2026-01-01T11:00:00Z","model":"a","count":1,"promptTokens":16,"completionTokens":1,"cost":0.5},
+            ])
+        );
+        let (status, _) = call(router, get("yesterday")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

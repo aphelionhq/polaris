@@ -191,7 +191,7 @@ Status: `todo` not ported, `done` ported + oneshot test, `stub501` returns 501 `
 | /api/v1 | (verify manually) | done |
 | /api/v1/search | POST | done |
 | /api/v1/systemone | POST | done |
-| /api/v1/usage | GET | done |
+| /api/v1/usage | GET | done. Also takes `since` (RFC 3339), which adds `hours`: usage per UTC hour and model |
 | /api/v1/videos/[id] | GET | done |
 | /api/v1/videos/edits | POST | done |
 | /api/v1/videos/extensions | POST | done |
