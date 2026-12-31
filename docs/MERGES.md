@@ -77,3 +77,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #82 | `PLS-082/fix-per-model-quota` | fix(routing): scope explicit model quota cooldowns | 2026-12-29 |
 | #83 | `PLS-083/chore-bump-1-5-0` | chore(release): bump version to 1.5.0 | 2026-12-29 |
 | #84 | `PLS-084/fix-key-usage-by-id` | fix(api): count usage stored under the key id in /v1/usage | 2026-12-31 |
+| #85 | `PLS-085/chore-bump-1-6-0` | chore(release): bump version to 1.6.0 | 2026-12-31 |
