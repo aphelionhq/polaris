@@ -876,7 +876,8 @@ async fn handle_chat_nested(
                         return upstream_error_response(status, &message, &last_headers);
                     }
                     if status >= 500 && let Ok(mut b) = crate::services::provider_breaker::global().lock() { b.failure(&target.provider, &conn_id, Some(&target.model), now_ms()); }
-                    let cooldown_key = if model_quota && claude_reset_ms.is_none() { &model_cooldown } else { &conn_id };
+                    let unsupported_model = target.provider == "codex" && routing::classify::is_codex_unsupported_model(&message);
+                    let cooldown_key = if unsupported_model || model_quota && claude_reset_ms.is_none() { &model_cooldown } else { &conn_id };
                     if model_quota && claude_reset_ms.is_none() && let Some(seconds) = retry_after {
                         verdict = Verdict::Fixed(Duration::from_secs(seconds));
                     }
@@ -1042,6 +1043,29 @@ mod tests {
         assert_eq!(handle_chat(request, &HeaderMap::new(), Some("/v1/chat/completions"), &executor, hooks).await.status(), 200);
         let calls = executor.calls.lock().unwrap();
         assert_eq!(calls.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(), vec!["first", "second", "second"]);
+    }
+
+    #[tokio::test]
+    async fn codex_unsupported_model_allows_other_model_on_same_connection() {
+        struct Pool;
+        impl ChatHooks for Pool {
+            fn get_credentials<'a>(&'a self, _: &'a str, _: &'a str, excluded: &'a HashSet<String>) -> BoxFuture<'a, Option<Credentials>> {
+                Box::pin(async move { (!excluded.contains("codex-unsupported-regression")).then(|| test_creds("codex-unsupported-regression")) })
+            }
+            fn on_account_error<'a>(&'a self, _: &'a str, _: &'a str, _: u16, _: &'a str) -> BoxFuture<'a, bool> { Box::pin(async { true }) }
+        }
+        let executor = FakeExecutor::new(|req, _| {
+            let (status, body) = if req.model == "gpt-good" { (200, json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})) } else { (400, json!({"detail": format!("The '{}' model is not supported when using Codex with a ChatGPT account.", req.model)})) };
+            Ok(ExecutorResponse { status, headers: vec![], body: ExecutorBody::Json(body), url: None, response_format: Some(FORMAT_OPENAI.into()) })
+        });
+        let hooks: Arc<dyn ChatHooks> = Arc::new(Pool);
+        for (model, status) in [("cx/gpt-bad", 400), ("cx/gpt-good", 200), ("cx/gpt-bad", 503)] {
+            let request = json!({"model":model,"stream":false,"messages":[{"role":"user","content":"hi"}]});
+            let response = handle_chat(request, &HeaderMap::new(), Some("/v1/chat/completions"), &executor, Arc::clone(&hooks)).await;
+            assert_eq!(response.status().as_u16(), status, "{model}");
+        }
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(), vec!["gpt-bad", "gpt-good"]);
     }
 
     #[tokio::test]

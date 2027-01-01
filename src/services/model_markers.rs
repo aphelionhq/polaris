@@ -1,12 +1,17 @@
 pub fn strip_model_context_marker(model: &str) -> (&str, Option<&'static str>) {
-    let trimmed = model.trim();
-    if trimmed
-        .get(trimmed.len().saturating_sub(4)..)
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("[1m]"))
+    let mut name = model.trim();
+    let mut marker = None;
+    // Clients that add their own marker to a "[1m]" model ID send it twice.
+    while let Some((base, suffix)) = name
+        .len()
+        .checked_sub(4)
+        .and_then(|at| name.split_at_checked(at))
+        && suffix.eq_ignore_ascii_case("[1m]")
     {
-        return (&trimmed[..trimmed.len() - 4], Some("1m"));
+        name = base;
+        marker = Some("1m");
     }
-    (model, None)
+    (if marker.is_some() { name } else { model }, marker)
 }
 
 #[cfg(test)]
@@ -20,5 +25,9 @@ mod tests {
         );
         assert_eq!(strip_model_context_marker(" claude "), (" claude ", None));
         assert_eq!(strip_model_context_marker("é"), ("é", None));
+        assert_eq!(
+            strip_model_context_marker("gpt[1m][1m]"),
+            ("gpt", Some("1m"))
+        );
     }
 }
