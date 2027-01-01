@@ -13,7 +13,7 @@
 [![Last Commit](https://img.shields.io/github/last-commit/aphelion31/polaris/develop?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/commits/develop)
 [![Release](https://img.shields.io/github/v/release/aphelion31/polaris?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/releases)
 [![Rust](https://img.shields.io/badge/backend-Rust%20(Axum%20%2B%20sqlx)-orange?style=flat-square&logo=rust)](Cargo.toml)
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square)](LICENSE)
 
 [Quick start](#quick-start) · [Configuration](#configuration) · [Documentation](#documentation--development) · [Star history](#star-history)
 
@@ -223,4 +223,6 @@ GITHUB_TOKEN="$(gh auth token)" python3 .github/scripts/generate_stars.py
 
 ## License
 
-[MIT](LICENSE).
+Copyright 2026 Aphelion Cordova. Licensed under the [Apache License 2.0](LICENSE). Releases published before this change remain available under the MIT License.
+
+9Router code is MIT licensed, and its notice is kept in [`LICENSE-9ROUTER`](LICENSE-9ROUTER).
