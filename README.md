@@ -9,9 +9,9 @@
   Axum + PostgreSQL + embedded dashboard with OpenAI, Anthropic, Gemini, and Responses compatibility — zero Node.js.
 </p>
 
-[![CI](https://github.com/aphelion31/polaris/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/aphelion31/polaris/actions/workflows/ci.yml)
-[![Last Commit](https://img.shields.io/github/last-commit/aphelion31/polaris/develop?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/commits/develop)
-[![Release](https://img.shields.io/github/v/release/aphelion31/polaris?style=flat-square&logo=github)](https://github.com/aphelion31/polaris/releases)
+[![CI](https://github.com/aphelionhq/polaris/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/aphelionhq/polaris/actions/workflows/ci.yml)
+[![Last Commit](https://img.shields.io/github/last-commit/aphelionhq/polaris/develop?style=flat-square&logo=github)](https://github.com/aphelionhq/polaris/commits/develop)
+[![Release](https://img.shields.io/github/v/release/aphelionhq/polaris?style=flat-square&logo=github)](https://github.com/aphelionhq/polaris/releases)
 [![Rust](https://img.shields.io/badge/backend-Rust%20(Axum%20%2B%20sqlx)-orange?style=flat-square&logo=rust)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
