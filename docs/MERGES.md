@@ -80,3 +80,4 @@ One line per merge, added in the PR itself right before it is merged (`develop` 
 | #85 | `PLS-085/chore-bump-1-6-0` | chore(release): bump version to 1.6.0 | 2026-12-31 |
 | #86 | `PLS-086/feat-account-usage` | feat(api): quota of every Codex account for listed keys, 1.7.0 | 2026-12-31 |
 | #88 | `PLS-088/docs-apache-license` | docs: change the license to Apache 2.0 | 2027-01-01 |
+| #89 | `PLS-089/fix-codex-model-cooldown` | fix(routing): keep one refused Codex model from freezing accounts | 2027-01-01 |
