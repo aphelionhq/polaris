@@ -58,7 +58,7 @@ def render(days):
 
 
 if __name__ == "__main__":
-    days = fetch_days(os.environ.get("GITHUB_REPOSITORY", "aphelion31/polaris"), os.environ["GITHUB_TOKEN"])
+    days = fetch_days(os.environ.get("GITHUB_REPOSITORY", "aphelionhq/polaris"), os.environ["GITHUB_TOKEN"])
     svg = render(days)
     output = Path(__file__).resolve().parents[2] / "docs/assets/stars.svg"
     output.parent.mkdir(parents=True, exist_ok=True)
